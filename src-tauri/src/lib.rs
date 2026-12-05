@@ -56,6 +56,20 @@ const MIN_WINDOW_HEIGHT: f64 = 520.0;
 #[cfg(desktop)]
 static LAST_WINDOW_STATE_SAVE_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Last known maximized state. Kept in sync by the window-event handler
+/// (observed on every Resized/Moved) and the top-bar maximize button
+/// (intent). Saves consult this instead of trusting `is_maximized()` alone:
+/// tao applies maximize/unmaximize asynchronously (PostMessage to the
+/// event-loop thread), so right after the user clicks maximize the live
+/// query can still read false — and a quit in that gap would record the
+/// wrong state. That is the fresh-install hole: with no earlier save on
+/// disk, the quit save is the only record, and it can land before the
+/// maximize applies. Seeded from the restored record at startup, because
+/// a maximized restore fires no Resized event (build() maximizes before
+/// the event handler is attached).
+#[cfg(desktop)]
+static WINDOW_STATE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+
 /// Persisted main-window geometry. The stored rectangle is the *restore*
 /// rectangle: while the window is maximized we keep it untouched and only
 /// flip `maximized` (outer_position/inner_size report the maximized
@@ -137,10 +151,19 @@ fn save_window_state(app: &AppHandle, win: &tauri::Window) {
   if !(scale > 0.0) || !scale.is_finite() {
     return;
   }
-  if win.is_maximized().unwrap_or(false) {
-    // Maximized: keep the last stored restore rectangle, only flip the flag.
-    // If nothing was ever stored, fall back to the default rectangle (the
-    // load-time validation still applies on the next start).
+  // Maximized state comes from the tracked flag (intent + observation),
+  // not the live query alone: tao applies maximize/unmaximize
+  // asynchronously, so right after a click the live query can still report
+  // the pre-click state, and a save in that gap would record the wrong
+  // flag. Intent wins over the live query: only when the tracker says
+  // maximized do we write true.
+  let intent_maximized = WINDOW_STATE_MAXIMIZED.load(Ordering::Relaxed);
+  let live_maximized = win.is_maximized().unwrap_or(false);
+  if intent_maximized {
+    // Maximized (or becoming maximized): keep the last stored restore
+    // rectangle, only flip the flag. If nothing was ever stored, fall back
+    // to the default rectangle (the load-time validation still applies on
+    // the next start).
     let mut state: WindowState = std::fs::read_to_string(&path)
       .ok()
       .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -155,6 +178,34 @@ fn save_window_state(app: &AppHandle, win: &tauri::Window) {
     if let Ok(json) = serde_json::to_string(&state) {
       let _ = std::fs::write(&path, json);
     }
+    return;
+  }
+  if live_maximized {
+    // Intent says restored but the window is (still) maximized: an
+    // unmaximize is in flight, or a maximize applied that the tracker has
+    // not seen yet. Keep the stored restore rectangle and flip the flag
+    // to false — never store the live (maximized) geometry as the restore
+    // rectangle.
+    let mut state: WindowState = std::fs::read_to_string(&path)
+      .ok()
+      .and_then(|raw| serde_json::from_str(&raw).ok())
+      .unwrap_or(WindowState {
+        x: 0.0,
+        y: 0.0,
+        width: DEFAULT_WINDOW_WIDTH,
+        height: DEFAULT_WINDOW_HEIGHT,
+        maximized: false,
+      });
+    state.maximized = false;
+    if let Ok(json) = serde_json::to_string(&state) {
+      let _ = std::fs::write(&path, json);
+    }
+    return;
+  }
+  // Steady restored state: record the live geometry. A minimized window
+  // reports (-32000, -32000) as its position, which the load-time monitor
+  // check would reject — skip the write and keep the stored record.
+  if win.is_minimized().unwrap_or(false) {
     return;
   }
   let Ok(pos) = win.outer_position() else {
@@ -528,9 +579,16 @@ async fn window_control(
         let max = win.is_maximized().unwrap_or(false);
         if max {
           win.unmaximize().map_err(|e| format!("还原窗口失败: {e}"))?;
+          WINDOW_STATE_MAXIMIZED.store(false, Ordering::Relaxed);
         } else {
           win.maximize().map_err(|e| format!("最大化失败: {e}"))?;
+          WINDOW_STATE_MAXIMIZED.store(true, Ordering::Relaxed);
         }
+        // Record the intent immediately: the maximize/unmaximize applies
+        // asynchronously, so a quit before it lands would otherwise
+        // record the pre-click state. The save reads the tracked flag,
+        // not the live query, so it cannot be undone by the lag.
+        save_window_state(&app, &win);
       }
       "close" => {
         win.close().map_err(|e| format!("关闭窗口失败: {e}"))?;
@@ -1233,6 +1291,15 @@ pub fn run() {
           .build(app)?;
 
         let restored_state = load_window_state(app.handle());
+        // Seed the tracked maximized flag from the restored record: a
+        // maximized restore fires no Resized event (build() maximizes
+        // before the event handler below is attached), so without this
+        // the flag would read false for the whole session and a quit
+        // would record the window as restored.
+        WINDOW_STATE_MAXIMIZED.store(
+          restored_state.map(|s| s.maximized).unwrap_or(false),
+          Ordering::Relaxed,
+        );
         let (init_w, init_h) = restored_state
           .map(|s| (s.width, s.height))
           .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
@@ -1263,9 +1330,10 @@ pub fn run() {
 
         // Same color for the webview itself (WebView2 default background):
         // without it the window flashes stark white until index.html
-        // paints, which against a black desktop reads as a white-black
-        // flash. The black around the rect in the screenshots is the
-        // desktop wallpaper, not the app; the white rect is the webview.
+        // paints. The white rect is the restore-size webview inside the
+        // maximized window; the black around it is the uncovered window
+        // background — both now paint in the UI color, so the size snap
+        // on a maximized relaunch is invisible.
         let manager_builder =
           tauri::webview::WebviewBuilder::new("manager", tauri::WebviewUrl::App("index.html".into()))
             .background_color(tauri::window::Color(245, 245, 245, 255))
@@ -1306,6 +1374,14 @@ pub fn run() {
           tauri::WindowEvent::Resized(_)
           | tauri::WindowEvent::Moved(_)
           | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            // Keep the tracked maximized flag in sync with what the window
+            // actually is (covers Win+Up, Snap, double-click title bar —
+            // anything that is not the top-bar button). The flag is
+            // already synced by tao when this event fires, so the read
+            // here is accurate.
+            if let Some(w) = app_for_resize.get_window("main") {
+              WINDOW_STATE_MAXIMIZED.store(w.is_maximized().unwrap_or(false), Ordering::Relaxed);
+            }
             let app_inner = app_for_resize.clone();
             let mgr_inner = Arc::clone(&mgr_for_resize);
             tauri::async_runtime::spawn(async move {
