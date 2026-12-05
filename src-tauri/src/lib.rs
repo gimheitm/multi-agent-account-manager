@@ -1263,10 +1263,24 @@ pub fn run() {
                 || (cfg!(dev) && url.host_str() == Some("localhost"))
             });
 
+        // Size the child from the live window, not the saved restore rect:
+        // when restoring maximized, build() already maximized the window,
+        // so the restore rect (e.g. 1240x800) is smaller than the window and
+        // the manager webview would float in a black frame until the
+        // post-build layout pass resizes it. That is the white-rect-on-black
+        // flash seen on a maximized relaunch. Falls back to the restore rect
+        // if the live size cannot be read.
+        let (child_w, child_h) =
+          match (main_window.inner_size(), main_window.scale_factor()) {
+            (Ok(size), Ok(scale)) if scale > 0.0 && scale.is_finite() => {
+              (size.width as f64 / scale, size.height as f64 / scale)
+            }
+            _ => (init_w, init_h),
+          };
         let _manager_wv = main_window.add_child(
           manager_builder,
           tauri::LogicalPosition::new(0.0, 0.0),
-          tauri::LogicalSize::new(init_w, init_h),
+          tauri::LogicalSize::new(child_w, child_h),
         )?;
         #[cfg(windows)]
         platform::lock_windows_manager_webview_zoom(&_manager_wv);
