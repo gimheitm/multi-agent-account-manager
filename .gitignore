@@ -20,5 +20,3 @@ src-tauri/plugins/account-session/ios/.build
 keystore.properties
 .wrangler/
 promo-video/
-
-src-tauri/binaries
