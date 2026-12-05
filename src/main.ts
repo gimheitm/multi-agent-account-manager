@@ -238,6 +238,8 @@ type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
 const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   muse: { src: "/logos/muse.png", fullBleed: true },
   hark: { src: "/logos/hark.svg", fullBleed: false, monoDark: true },
+  doubao: { src: "/logos/doubao.png", fullBleed: true },
+  today: { src: "/logos/today.png", fullBleed: true },
 };
 
 const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
