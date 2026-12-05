@@ -23,13 +23,157 @@ use sync_bundle::{
   ExportSyncBundleResponse, LanSyncShareInfo, WebDavPushResult, WebDavTestResult,
 };
 #[cfg(desktop)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 use updater::{InstallUpdateOutcome, InstallUpdateRequest, UpdateCheckResult};
 
 #[cfg(desktop)]
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+// Main-window geometry persistence ("window-state.json" in the app data dir).
+// The window is restored after a full quit + relaunch: maximized or not, plus
+// the restore rectangle (position + size in logical pixels) the user set.
+// The manager child webview is laid out from the live window size, so a
+// restored size is applied to it via one recompute after build (see setup).
+#[cfg(desktop)]
+const WINDOW_STATE_FILE: &str = "window-state.json";
+#[cfg(desktop)]
+const WINDOW_STATE_SAVE_THROTTLE_MS: u64 = 500;
+#[cfg(desktop)]
+const DEFAULT_WINDOW_WIDTH: f64 = 1240.0;
+#[cfg(desktop)]
+const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
+#[cfg(desktop)]
+const MIN_WINDOW_WIDTH: f64 = 760.0;
+#[cfg(desktop)]
+const MIN_WINDOW_HEIGHT: f64 = 520.0;
+
+/// Unix millis of the last window-state write. Moved/Resized save at most
+/// once per `WINDOW_STATE_SAVE_THROTTLE_MS`; real exits always save
+/// immediately (CloseRequested and the tray quit action), so the throttled
+/// save is only a crash / kill fallback.
+#[cfg(desktop)]
+static LAST_WINDOW_STATE_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Persisted main-window geometry. The stored rectangle is the *restore*
+/// rectangle: while the window is maximized we keep it untouched and only
+/// flip `maximized` (outer_position/inner_size report the maximized
+/// geometry, not the restore rectangle).
+#[cfg(desktop)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct WindowState {
+  x: f64,
+  y: f64,
+  width: f64,
+  height: f64,
+  maximized: bool,
+}
+
+#[cfg(desktop)]
+fn window_state_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+  app
+    .path()
+    .app_data_dir()
+    .ok()
+    .map(|dir| dir.join(WINDOW_STATE_FILE))
+}
+
+#[cfg(desktop)]
+fn window_state_now_ms() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+#[cfg(desktop)]
+fn load_window_state(app: &AppHandle) -> Option<WindowState> {
+  let path = window_state_path(app)?;
+  let raw = std::fs::read_to_string(path).ok()?;
+  let state: WindowState = serde_json::from_str(&raw).ok()?;
+  if !state.x.is_finite()
+    || !state.y.is_finite()
+    || !state.width.is_finite()
+    || !state.height.is_finite()
+    || state.width < MIN_WINDOW_WIDTH
+    || state.height < MIN_WINDOW_HEIGHT
+  {
+    return None;
+  }
+  // The saved top-left corner must fall inside a monitor that exists right
+  // now; if the monitor was unplugged since the state was saved, drop the
+  // whole record and fall back to the default window instead of opening
+  // off-screen.
+  let monitors = app.available_monitors().ok()?;
+  let on_screen = monitors.iter().any(|m| {
+    let scale = m.scale_factor();
+    if !(scale > 0.0) || !scale.is_finite() {
+      return false;
+    }
+    let mx = m.position().x as f64 / scale;
+    let my = m.position().y as f64 / scale;
+    let mw = m.size().width as f64 / scale;
+    let mh = m.size().height as f64 / scale;
+    state.x >= mx && state.x < mx + mw && state.y >= my && state.y < my + mh
+  });
+  if !on_screen {
+    return None;
+  }
+  Some(state)
+}
+
+#[cfg(desktop)]
+fn save_window_state(app: &AppHandle, win: &tauri::Window) {
+  let Some(path) = window_state_path(app) else {
+    return;
+  };
+  if let Some(parent) = path.parent() {
+    let _ = std::fs::create_dir_all(parent);
+  }
+  let Ok(scale) = win.scale_factor() else {
+    return;
+  };
+  if !(scale > 0.0) || !scale.is_finite() {
+    return;
+  }
+  if win.is_maximized().unwrap_or(false) {
+    // Maximized: keep the last stored restore rectangle, only flip the flag.
+    // If nothing was ever stored, fall back to the default rectangle (the
+    // load-time validation still applies on the next start).
+    let mut state: WindowState = std::fs::read_to_string(&path)
+      .ok()
+      .and_then(|raw| serde_json::from_str(&raw).ok())
+      .unwrap_or(WindowState {
+        x: 0.0,
+        y: 0.0,
+        width: DEFAULT_WINDOW_WIDTH,
+        height: DEFAULT_WINDOW_HEIGHT,
+        maximized: false,
+      });
+    state.maximized = true;
+    if let Ok(json) = serde_json::to_string(&state) {
+      let _ = std::fs::write(&path, json);
+    }
+    return;
+  }
+  let Ok(pos) = win.outer_position() else {
+    return;
+  };
+  let Ok(size) = win.inner_size() else {
+    return;
+  };
+  let state = WindowState {
+    x: pos.x as f64 / scale,
+    y: pos.y as f64 / scale,
+    width: size.width as f64 / scale,
+    height: size.height as f64 / scale,
+    maximized: false,
+  };
+  if let Ok(json) = serde_json::to_string(&state) {
+    let _ = std::fs::write(&path, json);
+  }
+}
 
 #[tauri::command]
 async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
@@ -1066,6 +1210,11 @@ pub fn run() {
           .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),
             "tray_quit" => {
+              // exit(0) ends the process directly: the window never gets a
+              // CloseRequested, so persist the state here first.
+              if let Some(win) = app_handle.get_window("main") {
+                save_window_state(app_handle, &win);
+              }
               QUIT_REQUESTED.store(true, Ordering::SeqCst);
               app_handle.exit(0);
             }
@@ -1083,10 +1232,20 @@ pub fn run() {
           })
           .build(app)?;
 
-        let main_window_builder = tauri::window::WindowBuilder::new(app, "main")
+        let restored_state = load_window_state(app.handle());
+        let (init_w, init_h) = restored_state
+          .map(|s| (s.width, s.height))
+          .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
+        let mut main_window_builder = tauri::window::WindowBuilder::new(app, "main")
           .title(APP_TITLE)
-          .inner_size(1240.0, 800.0)
-          .min_inner_size(760.0, 520.0);
+          .inner_size(init_w, init_h)
+          .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+        if let Some(state) = restored_state {
+          main_window_builder = main_window_builder.position(state.x, state.y);
+          if state.maximized {
+            main_window_builder = main_window_builder.maximized(true);
+          }
+        }
         #[cfg(target_os = "macos")]
         let main_window_builder = main_window_builder
           .title_bar_style(tauri::TitleBarStyle::Overlay)
@@ -1107,7 +1266,7 @@ pub fn run() {
         let _manager_wv = main_window.add_child(
           manager_builder,
           tauri::LogicalPosition::new(0.0, 0.0),
-          tauri::LogicalSize::new(1240.0, 800.0),
+          tauri::LogicalSize::new(init_w, init_h),
         )?;
         #[cfg(windows)]
         platform::lock_windows_manager_webview_zoom(&_manager_wv);
@@ -1123,6 +1282,22 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
               mgr_inner.recompute_desktop_bounds(&app_inner).await;
             });
+            // Throttled best-effort save (crash / kill fallback): at most
+            // once per 500ms, so a drag does not write the file on every
+            // event. Real exits save immediately (CloseRequested below and
+            // the tray quit action), so this only needs to stay fresh.
+            let now = window_state_now_ms();
+            if now.saturating_sub(LAST_WINDOW_STATE_SAVE_MS.load(Ordering::Relaxed))
+              >= WINDOW_STATE_SAVE_THROTTLE_MS
+            {
+              LAST_WINDOW_STATE_SAVE_MS.store(now, Ordering::Relaxed);
+              let app_save = app_for_resize.clone();
+              tauri::async_runtime::spawn(async move {
+                if let Some(win) = app_save.get_window("main") {
+                  save_window_state(&app_save, &win);
+                }
+              });
+            }
           }
           tauri::WindowEvent::Focused(focused) if *focused => {
             let app_inner = app_for_resize.clone();
@@ -1132,14 +1307,35 @@ pub fn run() {
             });
           }
           tauri::WindowEvent::CloseRequested { api, .. } => {
-            if !QUIT_REQUESTED.load(Ordering::SeqCst) && mgr_for_resize.minimize_to_tray_enabled() {
-              api.prevent_close();
-              if let Some(win) = app_for_resize.get_window("main") {
+            // Save immediately, on both paths: hiding to the tray (tray
+            // minimize on) and really closing (tray minimize off). The
+            // tray-quit action saves again before exit(0); this covers the
+            // X button closing the window outright.
+            if let Some(win) = app_for_resize.get_window("main") {
+              save_window_state(&app_for_resize, &win);
+              if !QUIT_REQUESTED.load(Ordering::SeqCst)
+                && mgr_for_resize.minimize_to_tray_enabled()
+              {
+                api.prevent_close();
                 let _ = win.hide();
               }
             }
           }
           _ => {}
+        });
+
+        // The restored window may be maximized, and the maximize happens
+        // during build() — before the event handler above is attached — so
+        // no Resized event will fix up the child webviews. Run one layout
+        // pass explicitly once the window exists; it reads the live window
+        // size and sizes the manager webview (and any warm account webview)
+        // to fill it.
+        let app_for_layout = app.handle().clone();
+        let mgr_for_layout = Arc::clone(&session_mgr);
+        tauri::async_runtime::spawn(async move {
+          mgr_for_layout
+            .recompute_desktop_bounds(&app_for_layout)
+            .await;
         });
       }
 
