@@ -1239,11 +1239,17 @@ pub fn run() {
           })
           .build(app)?;
 
-        let main_window = tauri::window::WindowBuilder::new(app, "main")
+        let main_window_builder = tauri::window::WindowBuilder::new(app, "main")
           .title(APP_TITLE)
           .inner_size(1240.0, 800.0)
-          .min_inner_size(760.0, 520.0)
-          .build()?;
+          .min_inner_size(760.0, 520.0);
+        #[cfg(target_os = "macos")]
+        let main_window_builder = main_window_builder
+          .title_bar_style(tauri::TitleBarStyle::Overlay)
+          .hidden_title(true);
+        #[cfg(windows)]
+        let main_window_builder = main_window_builder.decorations(false);
+        let main_window = main_window_builder.build()?;
 
         let manager_builder =
           tauri::webview::WebviewBuilder::new("manager", tauri::WebviewUrl::App("index.html".into()))
