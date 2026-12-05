@@ -711,8 +711,6 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
               self.mainWebView?.load(URLRequest(url: logoutUrl))
             } else if spec.providerId == "hark", let loginUrl = URL(string: "https://app.hark.com/login") {
               self.mainWebView?.load(URLRequest(url: loginUrl))
-            } else if spec.providerId == "cue", let loginUrl = URL(string: "https://cue.im/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=https%3A%2F%2Fcue.im%2Flogin-success%3FdesktopAgents%3D1%26agentsScheme%3Dcue") {
-              self.mainWebView?.load(URLRequest(url: loginUrl))
             }
           }
           self.hasConfirmedAuth = false
@@ -746,7 +744,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if (window.__maamNetHooked) return;
     window.__maamNetHooked = true;
     const initHost = (location.hostname || '').toLowerCase();
-    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im');
+    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com');
     const authCheck = window.__maamAuthCheck || { status: 'unknown', checkedAt: 0, inflight: false };
     window.__maamAuthCheck = authCheck;
     const markAuthInvalid = () => {
@@ -914,14 +912,14 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         p.then((res) => {
           try {
             const parsedUrl = new URL(reqUrl || '', location.origin);
-            const path = (parsedUrl.origin === location.origin || parsedUrl.hostname === 'api.manus.im') ? parsedUrl.pathname : '';
-            if (res.status === 401 && (path.startsWith('/api/') || parsedUrl.hostname === 'api.manus.im')) {
+            const path = parsedUrl.origin === location.origin ? parsedUrl.pathname : '';
+            if (res.status === 401 && path.startsWith('/api/')) {
               if (initHost.endsWith('muse.ai') && path !== '/api/auth/check' && path !== '/api/client-version') {
                 if (typeof window.__maamVerifySession === 'function') window.__maamVerifySession(true);
               } else {
                 markAuthInvalid();
               }
-            } else if (res.ok && (path === '/api/client-version' || path === '/api/auth/check' || path === '/api/profile' || path === '/api/billing/summary' || path === '/user.v1.UserService/UserInfo' || path.startsWith('/agents.v1.AgentsService/') || path.startsWith('/api/chat'))) markAuthOk();
+            } else if (res.ok && (path === '/api/client-version' || path === '/api/auth/check' || path === '/api/profile' || path === '/api/billing/summary' || path.startsWith('/api/chat'))) markAuthOk();
             const ct = (res.headers && res.headers.get('content-type')) || '';
             if (!ct.includes('event-stream') && (ct.includes('json') || ct.includes('text'))) {
               res.clone().text().then(inspectText).catch(() => {});
@@ -949,34 +947,6 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           const r = await origFetch.call(window, '/api/profile', { credentials: 'include', cache: 'no-store' });
           if (r && r.status === 401) { markAuthInvalid(); return; }
           if (r && r.ok) { r.clone().text().then(inspectText).catch(() => {}); markAuthOk(); return; }
-        } else if (initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im')) {
-          const mTok = (document.cookie || '').match(/(?:^|;\s*)(?:cue_session_id|session_id)=([^;]+)/);
-          const tok = mTok ? decodeURIComponent(mTok[1]).trim() : '';
-          if (!tok) { markAuthInvalid(); return; }
-          const r = await origFetch.call(window, 'https://api.manus.im/user.v1.UserService/UserInfo', {
-            method: 'POST',
-            credentials: 'include',
-            cache: 'no-store',
-            headers: {
-              'Content-Type': 'application/json',
-              'Connect-Protocol-Version': '1',
-              'x-product-name': 'manus-agents',
-              'x-client-type': 'web',
-              authorization: 'Bearer ' + tok
-            },
-            body: '{}'
-          });
-          if (r && (r.status === 401 || r.status === 403)) { markAuthInvalid(); return; }
-          if (r && r.ok) {
-            const j = await r.json().catch(() => null);
-            if (j && j.userId) {
-              if (typeof j.email === 'string' && j.email.includes('@')) window.__maamApiEmail = j.email.trim().toLowerCase();
-              markAuthOk();
-              return;
-            }
-            markAuthInvalid();
-            return;
-          }
         }
         authCheck.checkedAt = Date.now();
       } catch (_) { authCheck.checkedAt = Date.now(); } finally { authCheck.inflight = false; }
@@ -1010,7 +980,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     const host = (location.hostname || '').toLowerCase();
     const path = (location.pathname || '').toLowerCase();
     const isMetaCenter = host === 'accountscenter.meta.com';
-    const isPrimary = host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im');
+    const isPrimary = host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com');
     const isExtLogin = host === 'meta.com' || host.endsWith('.meta.com') || host === 'facebook.com' || host.endsWith('.facebook.com') || host === 'appleid.apple.com';
     const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[autocomplete*="email" i], input[inputmode="email"], input[inputmode="numeric"], input[name*="email" i], input[name*="phone" i], input[name*="code" i], input[name*="otp" i], input[id*="email" i], input[id*="code" i], input[id*="otp" i], input[maxlength="1"], input[maxlength="6"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i], input[placeholder*="code" i], input[aria-label*="邮箱"], input[aria-label*="验证码"], input[aria-label*="email" i], input[aria-label*="code" i]');
     const hasLoginInput = Array.from(loginInputs).some((i) => !i.disabled && !i.readOnly && i.getBoundingClientRect().width > 20);
@@ -1019,7 +989,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     const hasComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some((el) => !el.disabled && !el.readOnly && el.getBoundingClientRect().width > 100);
     const bodyText = (document.body && document.body.innerText) || '';
     const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin)@/i;
-    const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
+    const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|meta\.com|facebook\.com)$/i;
     const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
     if (isExtLogin) {
       if (isMetaCenter && document.readyState !== 'loading') {
@@ -1031,17 +1001,6 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     if (!isPrimary || document.readyState !== 'complete') {
       return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
-    }
-    if (host === 'cue.im' || host.endsWith('.cue.im')) {
-      const hasCueTok = /(?:^|;\s*)(?:cue_session_id|session_id)=[^;]+/.test(document.cookie || '');
-      if (path === '/' || path === '') {
-        if (!hasCueTok) {
-          location.replace('/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=' + encodeURIComponent('https://cue.im/login-success?desktopAgents=1&agentsScheme=cue'));
-          return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
-        }
-        location.replace('/login-success?desktopAgents=1&agentsScheme=cue');
-        return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
-      }
     }
     if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
       return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });

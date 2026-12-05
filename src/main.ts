@@ -4,7 +4,7 @@ import "./styles.css";
 import type {
   AccountKey,
   AccountRecord,
-  CueDirectChatRecord,
+  DirectChatRecord,
   DirectUploadAttachment,
   DownloadNoticeEvent,
   ExternalAgentKind,
@@ -207,13 +207,11 @@ type ModalMode =
       error?: string;
     }
   | { kind: "update" }
-  | { kind: "cue-auth"; providerId?: ProviderId; uuid: string };
+  | { kind: "direct-chat"; providerId?: ProviderId; uuid: string };
 
-let cueStageBusy = false;
-let cueTokenDraft = "";
-let cueStageError = "";
-let cueShowTokenPaste = false;
-let cueDirectSending = false;
+let directStageBusy = false;
+let directStageError = "";
+let directSending = false;
 let harkStageBusy = false;
 let harkStageError = "";
 let directSearchOpen = false;
@@ -229,7 +227,7 @@ type DirectDraftAttachment = {
   dataBase64?: string;
   previewDataUrl?: string;
 };
-const cueDirectDrafts: Record<string, string> = {};
+const directDrafts: Record<string, string> = {};
 const directAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 
 type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
@@ -237,7 +235,6 @@ type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
 const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   muse: { src: "/logos/muse.png", fullBleed: true },
   hark: { src: "/logos/hark.svg", fullBleed: false, monoDark: true },
-  cue: { src: "/logos/cue.png", fullBleed: true },
 };
 
 const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
@@ -1830,7 +1827,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   .map((acc) => {
                     const key = `${acc.providerId}:${acc.uuid}`;
                     const checked = selectedKeySet.has(key.toLowerCase());
-                    const providerLabel = acc.providerId === "muse" ? "Muse" : acc.providerId === "hark" ? "Hark" : acc.providerId === "cue" ? "Cue" : acc.providerId;
+                    const providerLabel = acc.providerId === "muse" ? "Muse" : acc.providerId === "hark" ? "Hark" : acc.providerId;
                     const authLabel = acc.authState === "authenticated" ? "已登录" : "未登录";
                     return `
                       <label class="sync-account-pick-item">
@@ -2046,7 +2043,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-hint">开启后，未配独立代理或共用同一代理的同平台账号仅保持当前活跃窗口，切号自动释放旧窗口；关闭则恢复全部后台预热保活。</div>
           ` : ""}
           <label class="setting-row">
-            <span class="setting-label">启用协议直连加速（Hark / Muse / Cue，失败自动回退 WebView）</span>
+            <span class="setting-label">启用协议直连加速（Hark / Muse，失败自动回退 WebView）</span>
             <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
           </label>
           ${!isMobile ? `
@@ -2687,14 +2684,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
-  if (modal.kind === "cue-auth") {
-    const cueModal = modal;
-    const modalPid = cueModal.providerId ?? "cue";
+  if (modal.kind === "direct-chat") {
+    const directModal = modal;
+    const modalPid = directModal.providerId ?? "";
     const fullscreenOverlay = isMobilePlatform(state.platform)
       ? "direct-fullscreen-overlay"
       : "";
     if (modalPid === "api" || modalPid === "cli") {
-      const ext = (state.externalAgents ?? []).find((e) => e.id === cueModal.uuid);
+      const ext = (state.externalAgents ?? []).find((e) => e.id === directModal.uuid);
       if (!ext) return "";
       return `
         <div class="${modalOverlayClass()} ${fullscreenOverlay}" role="dialog" aria-modal="true">
@@ -2703,7 +2700,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `;
     }
     const acc = state.accounts.find(
-      (a) => a.providerId === modalPid && a.uuid === cueModal.uuid
+      (a) => a.providerId === modalPid && a.uuid === directModal.uuid
     );
     if (!acc) return "";
     const accProvider = state.providers.find((p) => p.id === acc.providerId) ?? provider;
@@ -3032,8 +3029,9 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     });
   }
 
-  for (const chat of state.cueDirectChats ?? []) {
-    const pid = (chat.providerId ?? "cue") as ProviderId;
+  for (const chat of state.directChats ?? []) {
+    const pid = chat.providerId;
+    if (!pid) continue;
     const lastMsg = chat.messages[chat.messages.length - 1];
     if (!lastMsg) continue;
     const preview =
@@ -3564,8 +3562,7 @@ function renderDownloadToast(): string {
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   if (!acc || acc.authState !== "authenticated") return false;
   return (
-    acc.providerId === "cue" ||
-    ((acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat))
+    (acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat)
   );
 }
 
@@ -3668,8 +3665,8 @@ async function exportConversationMarkdown(
 }
 
 function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): string {
-  const directChat: CueDirectChatRecord | undefined = (state.cueDirectChats ?? []).find(
-    (c) => (c.providerId ?? "cue") === cfg.providerId && c.accountUuid === cfg.uuid
+  const directChat: DirectChatRecord | undefined = (state.directChats ?? []).find(
+    (c) => c.providerId === cfg.providerId && c.accountUuid === cfg.uuid
   );
   const allMessages = directChat?.messages ?? [];
   const q = directSearchQuery.trim().toLowerCase();
@@ -3681,7 +3678,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       )
     : allMessages;
   const draftKey = `${cfg.providerId}:${cfg.uuid}`;
-  const draftVal = cueDirectDrafts[draftKey] ?? "";
+  const draftVal = directDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
   const supportsBinaryUpload = cfg.providerId === "hark" || cfg.providerId === "muse";
   const hasBusyMsg = allMessages.some(
@@ -3786,10 +3783,10 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                         ${msg.pendingApproval.options
                           .map(
                             (opt) =>
-                              `<button class="btn mini-test-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-approve-msg-id="${escapeHtml(msg.id)}" data-approve-decision="${escapeHtml(opt.decision)}" type="button" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(opt.label)}</button>`
+                              `<button class="btn mini-test-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-approve-msg-id="${escapeHtml(msg.id)}" data-approve-decision="${escapeHtml(opt.decision)}" type="button" ${directStageBusy ? "disabled" : ""}>${escapeHtml(opt.label)}</button>`
                           )
                           .join("")}
-                        ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>切回网页端处理</button>` : ""}
+                        ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${directStageBusy ? "disabled" : ""}>切回网页端处理</button>` : ""}
                       </div>
                     </div>`
                   : "";
@@ -3798,8 +3795,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   ? `<div class="group-error-box">
                       ${msg.error ? `<span>${escapeHtml(msg.error)}</span>` : ""}
                       <div class="direct-error-inline-actions">
-                        <button class="btn mini-test-btn" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>重试</button>
-                        ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>切回网页端处理</button>` : ""}
+                        <button class="btn mini-test-btn" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${directStageBusy ? "disabled" : ""}>重试</button>
+                        ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${directStageBusy ? "disabled" : ""}>切回网页端处理</button>` : ""}
                       </div>
                     </div>`
                   : "";
@@ -3838,8 +3835,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const canNewTopic = allMessages.length > 0 || Boolean(directChat?.threadUrl);
   const wrapTag = cfg.isModal ? "div" : "main";
   const wrapClass = cfg.isModal
-    ? "modal-card cue-stage-modal cue-direct-modal"
-    : "group-chat-stage cue-direct-stage";
+    ? "modal-card direct-modal"
+    : "group-chat-stage direct-stage";
   const attachRowHtml =
     attached.length > 0
       ? `<div class="direct-attach-row">${attached
@@ -3862,26 +3859,26 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       : `给 ${cfg.displayName} 发消息（支持拖入代码/文本文件，Enter 发送，Shift+Enter 换行）`;
 
   return `
-    <${wrapTag} class="${wrapClass}" data-direct-provider="${escapeHtml(cfg.providerId)}" data-cue-uuid="${escapeHtml(cfg.uuid)}">
-      <div class="group-chat-header cue-direct-header">
-        <div class="cue-direct-identity">
+    <${wrapTag} class="${wrapClass}" data-direct-provider="${escapeHtml(cfg.providerId)}" data-direct-uuid="${escapeHtml(cfg.uuid)}">
+      <div class="group-chat-header direct-header">
+        <div class="direct-identity">
           ${!isMobile && !cfg.isModal ? renderDesktopPaneToggleGroup() : ""}
           ${isMobile && cfg.isModal ? `<button id="modal-cancel-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" aria-label="返回">←</button>` : ""}
           ${cfg.avatarHtml}
-          <div class="cue-direct-title-col">
-            <div class="cue-direct-title-row">
-              <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
+          <div class="direct-title-col">
+            <div class="direct-title-row">
+              <span class="direct-name">${escapeHtml(cfg.displayName)}</span>
               ${cfg.badgeHtml}
             </div>
-            <div class="cue-direct-sub">${cfg.subHtml}</div>
+            <div class="direct-sub">${cfg.subHtml}</div>
           </div>
         </div>
-        <div class="group-header-actions cue-direct-actions">
+        <div class="group-header-actions direct-actions">
           <button id="direct-search-toggle-btn" class="btn ${directSearchOpen ? "primary" : ""}" type="button" title="搜索当前对话">${ICON_SEARCH}</button>
           <button id="direct-export-md-btn" class="btn" type="button" title="导出为 Markdown" ${allMessages.length === 0 ? "disabled" : ""}>${ICON_EXPORT}</button>
-          <button id="cue-direct-new-topic-btn" class="btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>新对话</button>
+          <button id="direct-new-topic-btn" class="btn" type="button" ${!canNewTopic || directStageBusy ? "disabled" : ""}>新对话</button>
           ${cfg.extraHeaderActionsHtml}
-          <button id="cue-goto-group-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>群聊</button>
+          <button id="direct-goto-group-btn" class="btn" type="button" ${directStageBusy ? "disabled" : ""}>群聊</button>
           ${cfg.logoutBtnHtml ?? ""}
           ${cfg.isModal && !isMobile ? `<button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="关闭">✕</button>` : ""}
         </div>
@@ -3896,15 +3893,15 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           : ""
       }
       ${cfg.drawerHtml ?? ""}
-      ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(cueStageError)}</div>` : ""}
+      ${directStageError ? `<div class="update-error-box direct-err" role="alert">${escapeHtml(directStageError)}</div>` : ""}
       <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${msgsHtml}</div>
-      <div class="group-composer cue-direct-composer">
+      <div class="group-composer direct-composer">
         ${attachRowHtml}
         <input id="direct-file-input" type="file"${fileAcceptAttr} multiple hidden />
         <div class="group-input-row">
-          <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
+          <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${directSending ? "disabled" : ""}>+</button>
           <textarea
-            id="cue-direct-input"
+            id="direct-input"
             class="group-chat-input"
             rows="${isMobile ? 1 : 2}"
             maxlength="20000"
@@ -3912,8 +3909,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           >${escapeHtml(draftVal)}</textarea>
           ${
             hasBusyMsg
-              ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}">停止</button>`
-              : `<button id="cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""}>${cueDirectSending ? "发送中…" : "发送"}</button>`
+              ? `<button id="direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}">停止</button>`
+              : `<button id="direct-send-btn" class="btn primary group-send-btn" type="button" ${directSending ? "disabled" : ""}>${directSending ? "发送中…" : "发送"}</button>`
           }
         </div>
       </div>
@@ -3927,7 +3924,7 @@ function renderExternalDirectStageCard(
   isModal: boolean
 ): string {
   const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
-  const badgeHtml = `<span class="cue-proto-pill ok">${ext.kind === "openai_api" ? "OpenAI API 直连" : "本地 CLI 直连"}</span>`;
+  const badgeHtml = `<span class="direct-proto-pill ok">${ext.kind === "openai_api" ? "OpenAI API 直连" : "本地 CLI 直连"}</span>`;
   const subLabel =
     ext.kind === "openai_api"
       ? `${ext.model} · ${ext.baseUrl}`
@@ -3940,7 +3937,7 @@ function renderExternalDirectStageCard(
     avatarHtml,
     badgeHtml,
     subHtml: `<span>${escapeHtml(subLabel)}</span>`,
-    extraHeaderActionsHtml: `<button id="ext-direct-edit-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>配置</button>`,
+    extraHeaderActionsHtml: `<button id="ext-direct-edit-btn" class="btn" type="button" ${directStageBusy ? "disabled" : ""}>配置</button>`,
     emptyTitle: `${ext.name} 单聊已就绪`,
     emptyDesc:
       ext.kind === "openai_api"
@@ -3951,18 +3948,14 @@ function renderExternalDirectStageCard(
   });
 }
 
+// 原生单聊卡片：仅用于已登录的 Hark / Muse 轻量协议账号。
+// 调用方保证 authState === "authenticated"（见 usesNativeDirectStage 及 direct-chat 弹窗的调用点）。
 function renderNativeDirectStageCard(
   state: ManagerSnapshot,
   provider: ProviderInfo,
   acc: AccountRecord,
   isModal: boolean
 ): string {
-  const isCue = acc.providerId === "cue";
-  const supportsNativeSheet =
-    state.platform === "macos" ||
-    state.platform === "windows" ||
-    state.platform === "ios";
-  const isAuthed = acc.authState === "authenticated";
   const cookieInfo = formatCookieExpiry(acc);
   const boundPool = acc.proxyPoolId
     ? (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId)
@@ -3970,130 +3963,53 @@ function renderNativeDirectStageCard(
   const effectiveProxy = boundPool
     ? `代理池：${boundPool.name}`
     : acc.proxyUrl ?? "";
-  const avatarHtml = acc.avatarUrl
-    ? `<img src="${escapeHtml(acc.avatarUrl)}" alt="" class="cue-stage-avatar-img" />`
-    : `<div class="stage-logo-tile">${renderProviderLogo(provider)}</div>`;
+  const authBadge = `<span class="direct-proto-pill ok">轻量协议模式</span>`;
 
-  const authBadge = isAuthed
-    ? `<span class="cue-proto-pill ok">${isCue ? "协议通道已连接" : "轻量协议模式"}</span>`
-    : `<span class="cue-proto-pill warn">待授权登录</span>`;
-
-  const pasteSection =
-    isCue && (!isAuthed || cueShowTokenPaste)
-      ? `
-        <div class="cue-token-box">
-          <div class="cue-token-head">
-            <span>粘贴 Cue Token / 回调 URL / Cookie</span>
-            ${isAuthed ? `<button id="cue-toggle-paste-btn" class="mini-link-btn" type="button">收起</button>` : ""}
-          </div>
-          <textarea id="cue-token-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="粘贴 cue://...token=...、cue_session_id 或 Cookie JSON" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueTokenDraft)}</textarea>
-          <div class="cue-token-actions">
-            <button id="cue-import-token-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "验证中..." : "验证并写入"}</button>
-          </div>
-        </div>
-      `
+  const headerAvatar = acc.avatarUrl
+    ? `<img src="${escapeHtml(acc.avatarUrl)}" alt="" class="direct-avatar" />`
+    : `<div class="direct-logo">${renderProviderLogo(provider)}</div>`;
+  const quotaLabel = acc.quotaDetail
+    ? [
+        acc.quotaDetail.planLabel,
+        acc.quotaDetail.planSubtext || acc.quotaDetail.planValue,
+        acc.quotaDetail.extraValue ? `额外 ${acc.quotaDetail.extraValue}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : acc.quotaText && acc.quotaText !== "协议已连接"
+      ? acc.quotaText
       : "";
-
-  if (isAuthed) {
-    const headerAvatar = acc.avatarUrl
-      ? `<img src="${escapeHtml(acc.avatarUrl)}" alt="" class="cue-direct-avatar" />`
-      : `<div class="cue-direct-logo">${renderProviderLogo(provider)}</div>`;
-    const cueQuotaLabel = acc.quotaDetail
-      ? [
-          acc.quotaDetail.planLabel,
-          acc.quotaDetail.planSubtext || acc.quotaDetail.planValue,
-          acc.quotaDetail.extraValue ? `额外 ${acc.quotaDetail.extraValue}` : "",
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : acc.quotaText && acc.quotaText !== "协议已连接"
-        ? acc.quotaText
-        : "";
-    const cueQuotaTitle = acc.quotaDetail?.extraSubtext || cueQuotaLabel;
-    const subHtml = [
-      cookieInfo
-        ? `<span class="cue-sub-pill ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.detailText)}">${escapeHtml(cookieInfo.shortText)}</span>`
-        : "",
-      cueQuotaLabel
-        ? `<span class="cue-sub-pill" title="${escapeHtml(cueQuotaTitle)}">${escapeHtml(cueQuotaLabel)}</span>`
-        : "",
-      effectiveProxy ? `<span>代理：${escapeHtml(effectiveProxy)}</span>` : "",
-    ]
-      .filter(Boolean)
-      .join("");
-    const extraActions = `
-      <button id="cue-refresh-status-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "校验中..." : "刷新"}</button>
-      ${
-        isCue
-          ? `
-            <button id="cue-browser-login-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>重授</button>
-            <button id="cue-toggle-paste-btn" class="btn" type="button">Token</button>
-          `
-          : `<button id="direct-switch-webview-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>切回网页端</button>`
-      }
-    `;
-
-    return renderDirectChatShell(state, {
-      providerId: acc.providerId,
-      uuid: acc.uuid,
-      displayName: acc.alias,
-      avatarHtml: headerAvatar,
-      badgeHtml: authBadge,
-      subHtml,
-      extraHeaderActionsHtml: extraActions,
-      drawerHtml:
-        isCue && cueShowTokenPaste ? `<div class="cue-direct-drawer">${pasteSection}</div>` : "",
-      emptyTitle: `${provider.shortName} 原生${isCue ? "" : "轻量"}单聊已就绪`,
-      emptyDesc: isCue
-        ? "直接发送消息即可与当前账号一对一对话，支持流式协议回复；也可切到左侧「群聊」多模型协同。"
-        : "当前已关闭右侧网页视图以节省内存并避免跳转遮挡；涉及授权确认或复杂网页操作时，可随时点击右上角「切回网页端」。",
-      isModal,
-      canSwitchWebView: !isCue,
-      logoutBtnHtml: isCue
-        ? `<button id="cue-logout-btn" class="btn danger-outline" type="button" ${cueStageBusy ? "disabled" : ""}>退出</button>`
-        : "",
-    });
-  }
-
-  const primaryActions = supportsNativeSheet
-    ? `
-        <div class="cue-stage-actions">
-          <button id="cue-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "正在等待默认浏览器授权..." : "打开默认浏览器登录"}</button>
-          <button id="cue-open-ext-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>手动打开登录页</button>
-        </div>
-      `
-    : `
-        <div class="cue-stage-actions">
-          <button id="cue-open-ext-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>打开系统浏览器登录</button>
-        </div>
-      `;
-
-  return `
-    <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-cue-uuid="${escapeHtml(acc.uuid)}">
-      ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">Cue 协议账号</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="关闭">✕</button></div>` : ""}
-      ${avatarHtml}
-      <div class="cue-stage-heading">
-        <div class="placeholder-title">${escapeHtml(acc.alias)}</div>
-        ${authBadge}
-      </div>
-      <div class="placeholder-desc">
-        ${
-          supportsNativeSheet
-            ? state.platform === "ios"
-              ? "Cue 无网页端应用；点击下方按钮将拉起系统授权弹窗，完成后自动回传凭据。"
-              : "Cue 无网页端应用；点击下方按钮将在系统默认浏览器新建标签页授权（可复用 Chrome 已登录的 Google 账号），完成后自动回传凭据。"
-            : "Cue 无网页端应用；请先点击打开系统浏览器完成登录，再粘贴 cue_session_id 或回调链接接入协议通道。"
-        }
-      </div>
-      <div class="cue-meta-rows">
-        ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
-        ${effectiveProxy ? `<div class="modal-hint">协议代理：<code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
-      </div>
-      ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(cueStageError)}</div>` : ""}
-      ${primaryActions}
-      ${pasteSection}
-    </div>
+  const quotaTitle = acc.quotaDetail?.extraSubtext || quotaLabel;
+  const subHtml = [
+    cookieInfo
+      ? `<span class="direct-sub-pill ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.detailText)}">${escapeHtml(cookieInfo.shortText)}</span>`
+      : "",
+    quotaLabel
+      ? `<span class="direct-sub-pill" title="${escapeHtml(quotaTitle)}">${escapeHtml(quotaLabel)}</span>`
+      : "",
+    effectiveProxy ? `<span>代理：${escapeHtml(effectiveProxy)}</span>` : "",
+  ]
+    .filter(Boolean)
+    .join("");
+  const extraActions = `
+    <button id="direct-refresh-status-btn" class="btn" type="button" ${directStageBusy ? "disabled" : ""}>${directStageBusy ? "校验中..." : "刷新"}</button>
+    <button id="direct-switch-webview-btn" class="btn" type="button" ${directStageBusy ? "disabled" : ""}>切回网页端</button>
   `;
+
+  return renderDirectChatShell(state, {
+    providerId: acc.providerId,
+    uuid: acc.uuid,
+    displayName: acc.alias,
+    avatarHtml: headerAvatar,
+    badgeHtml: authBadge,
+    subHtml,
+    extraHeaderActionsHtml: extraActions,
+    emptyTitle: `${provider.shortName} 原生轻量单聊已就绪`,
+    emptyDesc:
+      "当前已关闭右侧网页视图以节省内存并避免跳转遮挡；涉及授权确认或复杂网页操作时，可随时点击右上角「切回网页端」。",
+    isModal,
+    canSwitchWebView: true,
+  });
 }
 
 // v0.4.0 renderDesktopPaneToggleGroup 降维版：双栏两个按钮（导航/列表）合并为一个“左栏”
@@ -4124,7 +4040,7 @@ function renderWindowsCaptionControls(platform: ManagerSnapshot["platform"]): st
 // 删掉的部分：群成员网格及调整按钮、群共享上下文之外的群操作（导出/清空/删除，
 // v0.3.0 里对应按钮是 #group-export-md-btn / #group-clear-msgs-btn，不在抽屉里）、
 // 额度详情面板 renderQuotaDetailPanel（只留 quotaText 一行）、
-// cue / xiaodou 专属按钮（v0.3.0 无 xiaodou，且 cue 退出逻辑不在抽屉职责内）。
+// xiaodou 专属按钮（v0.3.0 无 xiaodou）。
 // 留下的按钮全部复用 v0.3.0 已有绑定：data-desktop-pin-id / data-rename-uuid /
 // data-toggle-lightweight-uuid / data-copy-cookie-uuid / data-reload-uuid /
 // data-relogin-uuid / data-remove-uuid，另加 #drawer-group-edit-btn / #drawer-ext-edit-btn
@@ -4257,7 +4173,6 @@ function renderDesktopDetailDrawer(
               : ""
           }
           ${
-            acc.providerId !== "cue" &&
             (supportsAccountProxy(state.platform) || isMobilePlatform(state.platform))
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">复制 Cookie</button>`
               : ""
@@ -4275,7 +4190,7 @@ function renderDesktopDetailDrawer(
 // renderGroupRightStage 不动（仍返回 <main class="right-placeholder">，与 v0.4.0
 // 嵌套在 .wx-stage-primary 里的写法一致），只是在外层包一层 .wx-stage 舞台：
 // 网页隔离账号走带 52px 顶栏（.wx-stage-header）的分支，其余走原生/占位分支。
-// 差异：hasTopHeader 按 v0.3.0 既有的头类名判断（cue-direct-header / group-chat-header，
+// 差异：hasTopHeader 按 v0.3.0 既有的头类名判断（direct-header / group-chat-header，
 // v0.4.0 的 wx-direct-header / wx-group-header 在 v0.3.0 里不存在）。
 function renderDesktopStageArea(
   state: ManagerSnapshot,
@@ -4348,7 +4263,7 @@ function renderDesktopStageArea(
   const hasTarget = isGroupsView ? Boolean(activeGroup) : Boolean(activeAcc || activeExt);
   const stageBodyHtml = isGroupsView ? renderGroupRightStage(state) : renderRightStage(state, provider);
   const hasTopHeader =
-    stageBodyHtml.includes("cue-direct-header") || stageBodyHtml.includes("group-chat-header");
+    stageBodyHtml.includes("direct-header") || stageBodyHtml.includes("group-chat-header");
   return `
     <main class="wx-stage">
       <div class="wx-stage-split">
@@ -4402,54 +4317,6 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
     }
   }
 
-  if (provider.id === "cue" && state.activeAccount?.providerId === "cue") {
-    const activeCue = state.accounts.find(
-      (a) => a.providerId === "cue" && a.uuid === state.activeAccount?.uuid
-    );
-    if (activeCue) {
-      if (activeCue.authState === "authenticated") {
-        return renderNativeDirectStageCard(state, provider, activeCue, false);
-      }
-      if (state.cueBrowserWaitingUuid === activeCue.uuid) {
-        return `
-          <main class="right-placeholder">
-            <div class="stage-card cue-stage-card" data-cue-uuid="${escapeHtml(activeCue.uuid)}">
-              <div class="stage-logo-orbit">
-                <span class="stage-orbit-ring"></span>
-                <div class="stage-logo-tile">${renderProviderLogo(provider)}</div>
-              </div>
-              <div class="placeholder-title">正在等待系统浏览器完成 Google 授权…</div>
-              <div class="placeholder-desc">请在默认浏览器中选择 Google 账号并确认返回「叠号」，授权完成后将自动接入原生协议单聊。</div>
-              <div class="progress-track"><div class="progress-bar"></div></div>
-              ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(cueStageError)}</div>` : ""}
-              <div class="cue-stage-actions">
-                <button id="cue-cancel-waiting-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>返回登录页</button>
-                <button id="cue-browser-login-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>重新打开默认浏览器</button>
-                <button id="cue-toggle-paste-btn" class="btn" type="button">粘贴 Token</button>
-              </div>
-              ${
-                cueShowTokenPaste
-                  ? `
-                    <div class="cue-token-box">
-                      <div class="cue-token-head">
-                        <span>粘贴 Cue Token / 回调 URL / Cookie</span>
-                        <button id="cue-toggle-paste-btn-close" class="mini-link-btn" type="button">收起</button>
-                      </div>
-                      <textarea id="cue-token-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="粘贴 cue://...token=...、cue_session_id 或 Cookie JSON" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueTokenDraft)}</textarea>
-                      <div class="cue-token-actions">
-                        <button id="cue-import-token-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "验证中..." : "验证并写入"}</button>
-                      </div>
-                    </div>
-                  `
-                  : ""
-              }
-            </div>
-          </main>
-        `;
-      }
-    }
-  }
-
   if (state.selectedProviderId === "hark") {
     const activeHark = state.accounts.find(
       (a) => a.providerId === "hark" && a.uuid === state.activeAccount?.uuid
@@ -4457,15 +4324,15 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
     if (activeHark && state.harkBrowserWaitingUuid === activeHark.uuid) {
       return `
         <main class="right-placeholder">
-          <div class="stage-card cue-stage-card" data-hark-uuid="${escapeHtml(activeHark.uuid)}">
-            <div class="cue-stage-spinner">
+          <div class="stage-card auth-stage-card" data-hark-uuid="${escapeHtml(activeHark.uuid)}">
+            <div>
               <div class="stage-logo-tile">${renderProviderLogo(provider)}</div>
             </div>
             <div class="placeholder-title">正在等待系统浏览器完成授权…</div>
             <div class="placeholder-desc">请在默认浏览器中选择登录账号，授权完成后将自动同步会话并返回「叠号」。</div>
             <div class="progress-track"><div class="progress-bar"></div></div>
             ${harkStageError ? `<div class="update-error-box" role="alert">${escapeHtml(harkStageError)}</div>` : ""}
-            <div class="cue-stage-actions">
+            <div class="stage-actions">
               <button id="hark-cancel-waiting-btn" class="btn primary" type="button" ${harkStageBusy ? "disabled" : ""}>返回登录页</button>
               <button id="hark-reopen-browser-btn" class="btn" type="button" ${harkStageBusy ? "disabled" : ""}>重新打开默认浏览器</button>
             </div>
@@ -4577,7 +4444,6 @@ const ALL_MENTION_KEYWORDS = ["全体成员", "所有人", "全体", "all"];
 function memberProviderTag(providerId: string): string {
   if (providerId === "muse") return "Muse";
   if (providerId === "hark") return "Hark";
-  if (providerId === "cue") return "Cue";
   if (providerId === "api") return "API";
   if (providerId === "cli") return "CLI";
   return providerId;
@@ -5088,7 +4954,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="stage-card">
           <div class="stage-logo-tile group-stage-icon">${ICON_GROUP}</div>
           <div class="placeholder-title">创建你的跨服务 AI 群聊</div>
-          <div class="placeholder-desc">支持 Muse / Hark / Cue 网页账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流、A2A 接力与独立会话绑定。</div>
+          <div class="placeholder-desc">支持 Muse / Hark 网页账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流、A2A 接力与独立会话绑定。</div>
           <div class="stage-card-actions">
             <button id="stage-create-group-btn" class="btn primary" type="button">+ 创建群聊</button>
           </div>
@@ -5566,9 +5432,8 @@ function render(): void {
     "ext-agent-workdir-input",
     "group-chat-input",
     "group-search-input",
-    "cue-direct-input",
+    "direct-input",
     "direct-search-input",
-    "cue-token-input",
     "mobile-contact-search",
   ]);
   const accountInputSelection =
@@ -5785,7 +5650,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       (k) => k.providerId === targetPid && k.uuid === uuid
     );
     if (usesNativeDirectStage(targetAccount)) {
-      cueStageError = "";
+      directStageError = "";
     }
     const ok = await callCommand(
       "switch_account",
@@ -5799,18 +5664,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         (a) => a.providerId === targetPid && a.uuid === uuid
       );
       if (usesNativeDirectStage(refreshed)) {
-        await setModal({ kind: "cue-auth", providerId: targetPid, uuid });
+        await setModal({ kind: "direct-chat", providerId: targetPid, uuid });
       }
     }
   };
 
   const openExternalDirectSession = async (ext: ExternalAgentRecord) => {
     const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
-    cueStageError = "";
+    directStageError = "";
     viewMode = "provider";
     const ok = await callCommand("switch_account", { providerId: pid, uuid: ext.id }, null);
     if (ok) {
-      await setModal({ kind: "cue-auth", providerId: pid, uuid: ext.id });
+      await setModal({ kind: "direct-chat", providerId: pid, uuid: ext.id });
     }
   };
 
@@ -6382,7 +6247,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           (a) => a.providerId === pid && a.uuid === uuid
         );
         if (usesNativeDirectStage(refreshed)) {
-          await setModal({ kind: "cue-auth", providerId: pid as ProviderId, uuid });
+          await setModal({ kind: "direct-chat", providerId: pid as ProviderId, uuid });
         }
       }
     });
@@ -7643,12 +7508,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
   document.querySelector("#stage-add-btn")?.addEventListener("click", openAddModal);
 
-  const cueAuthModal = modal.kind === "cue-auth" ? modal : null;
+  const directChatModal = modal.kind === "direct-chat" ? modal : null;
   const activeDirectTarget = (() => {
-    if (cueAuthModal) {
-      const pid = cueAuthModal.providerId ?? "cue";
+    if (directChatModal) {
+      const pid = directChatModal.providerId ?? "";
       if (pid === "api" || pid === "cli") {
-        const ext = (state.externalAgents ?? []).find((e) => e.id === cueAuthModal.uuid);
+        const ext = (state.externalAgents ?? []).find((e) => e.id === directChatModal.uuid);
         return ext
           ? {
               providerId: pid as ProviderId,
@@ -7659,7 +7524,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             }
           : null;
       }
-      const acc = state.accounts.find((a) => a.providerId === pid && a.uuid === cueAuthModal.uuid);
+      const acc = state.accounts.find((a) => a.providerId === pid && a.uuid === directChatModal.uuid);
       return acc
         ? {
             providerId: acc.providerId,
@@ -7689,7 +7554,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         a.uuid === state.activeAccount?.uuid
     );
     if (!candidate) return null;
-    if (candidate.providerId === "cue" || usesNativeDirectStage(candidate)) {
+    if (usesNativeDirectStage(candidate)) {
       return {
         providerId: candidate.providerId,
         uuid: candidate.uuid,
@@ -7702,20 +7567,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   })();
 
   if (activeDirectTarget) {
-    const activeCueUuid = activeDirectTarget.uuid;
+    const activeDirectUuid = activeDirectTarget.uuid;
     const activeDirectPid = activeDirectTarget.providerId;
-    const activeDraftKey = `${activeDirectPid}:${activeCueUuid}`;
-    const runCueStageAction = async (fn: () => Promise<void>) => {
-      if (cueStageBusy) return;
-      cueStageBusy = true;
-      cueStageError = "";
+    const activeDraftKey = `${activeDirectPid}:${activeDirectUuid}`;
+    const runDirectStageAction = async (fn: () => Promise<void>) => {
+      if (directStageBusy) return;
+      directStageBusy = true;
+      directStageError = "";
       rerenderPreservingScroll();
       try {
         await fn();
       } catch (err) {
-        cueStageError = String(err);
+        directStageError = String(err);
       } finally {
-        cueStageBusy = false;
+        directStageBusy = false;
         rerenderPreservingScroll();
       }
     };
@@ -7740,8 +7605,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     });
     document.querySelector("#direct-export-md-btn")?.addEventListener("click", () => {
-      const chat = (state.cueDirectChats ?? []).find(
-        (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
+      const chat = (state.directChats ?? []).find(
+        (c) => c.providerId === activeDirectPid && c.accountUuid === activeDirectUuid
       );
       if (!chat || chat.messages.length === 0) return;
       void exportConversationMarkdown(
@@ -7749,7 +7614,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         `${activeDirectTarget.displayName} 单聊记录`,
         chat.messages,
         (err) => {
-          cueStageError = err;
+          directStageError = err;
           rerenderPreservingScroll();
         }
       );
@@ -7757,8 +7622,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelectorAll<HTMLButtonElement>("[data-copy-direct-msg-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const mid = btn.dataset.copyDirectMsgId;
-        const chat = (state.cueDirectChats ?? []).find(
-          (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
+        const chat = (state.directChats ?? []).find(
+          (c) => c.providerId === activeDirectPid && c.accountUuid === activeDirectUuid
         );
         const msg = chat?.messages.find((m) => m.id === mid);
         if (msg?.content) {
@@ -7794,11 +7659,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const current = directAttachedFiles[activeDraftKey] ?? [];
       for (const file of Array.from(files)) {
         if (current.length >= 3) {
-          cueStageError = "单次最多附加 3 个文件";
+          directStageError = "单次最多附加 3 个文件";
           break;
         }
         if (file.size > maxSize) {
-          cueStageError = `文件「${file.name}」超过 ${canBinary ? "8MB" : "60KB"} 限制`;
+          directStageError = `文件「${file.name}」超过 ${canBinary ? "8MB" : "60KB"} 限制`;
           continue;
         }
         const mime = (file.type || "application/octet-stream").trim();
@@ -7830,7 +7695,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             }
           }
           if (!canBinary) {
-            cueStageError = `「${file.name}」为二进制文件，当前仅支持代码/文本附件`;
+            directStageError = `「${file.name}」为二进制文件，当前仅支持代码/文本附件`;
             continue;
           }
           const { base64 } = await readFileBase64(file);
@@ -7842,7 +7707,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             dataBase64: base64,
           });
         } catch {
-          cueStageError = `读取文件「${file.name}」失败`;
+          directStageError = `读取文件「${file.name}」失败`;
         }
       }
       directAttachedFiles[activeDraftKey] = current;
@@ -7868,77 +7733,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-    document.querySelector("#cue-browser-login-btn")?.addEventListener("click", () => {
-      void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("start_cue_browser_login", {
-          uuid: activeCueUuid,
+    document.querySelector("#direct-refresh-status-btn")?.addEventListener("click", () => {
+      void runDirectStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("reload_account", {
+          providerId: activeDirectPid,
+          uuid: activeDirectUuid,
         });
-      });
-    });
-
-    document.querySelector("#cue-open-ext-btn")?.addEventListener("click", async () => {
-      try {
-        await invoke<void>("open_external_url", {
-          url: "https://cue.im/login",
-        });
-      } catch (err) {
-        cueStageError = String(err);
-        rerenderPreservingScroll();
-      }
-    });
-
-    const cueTokenInput = document.querySelector<HTMLTextAreaElement>("#cue-token-input");
-    cueTokenInput?.addEventListener("input", () => {
-      cueTokenDraft = cueTokenInput.value;
-      cueStageError = "";
-    });
-
-    document.querySelector("#cue-import-token-btn")?.addEventListener("click", () => {
-      const raw = cueTokenDraft.trim();
-      if (!raw) {
-        cueStageError = "请先粘贴 Cue Token、回调链接或 Cookie";
-        rerenderPreservingScroll();
-        return;
-      }
-      void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("import_cue_token_or_cookies", {
-          uuid: activeCueUuid,
-          rawInput: raw,
-        });
-        cueTokenDraft = "";
-        cueShowTokenPaste = false;
-      });
-    });
-
-    document.querySelector("#cue-toggle-paste-btn")?.addEventListener("click", () => {
-      cueShowTokenPaste = !cueShowTokenPaste;
-      cueStageError = "";
-      rerenderPreservingScroll();
-    });
-
-    document.querySelector("#cue-refresh-status-btn")?.addEventListener("click", () => {
-      void runCueStageAction(async () => {
-        if (activeDirectPid === "cue") {
-          snapshot = await invoke<ManagerSnapshot>("refresh_cue_account_status", {
-            uuid: activeCueUuid,
-          });
-        } else {
-          snapshot = await invoke<ManagerSnapshot>("reload_account", {
-            providerId: activeDirectPid,
-            uuid: activeCueUuid,
-          });
-        }
       });
     });
 
     const switchBackToWebView = async () => {
-      if (modal.kind === "cue-auth") {
+      if (modal.kind === "direct-chat") {
         await setModal({ kind: "none" });
       }
-      await runCueStageAction(async () => {
+      await runDirectStageAction(async () => {
         snapshot = await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
           providerId: activeDirectPid,
-          uuid: activeCueUuid,
+          uuid: activeDirectUuid,
           enabled: false,
         });
       });
@@ -7955,15 +7766,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     const cancelDirectMsg = (msgId: string) => {
       if (!msgId) return;
-      void runCueStageAction(async () => {
+      void runDirectStageAction(async () => {
         snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
           providerId: activeDirectPid,
-          uuid: activeCueUuid,
+          uuid: activeDirectUuid,
           msgId,
         });
       });
     };
-    document.querySelector("#cue-direct-stop-btn")?.addEventListener("click", (ev) => {
+    document.querySelector("#direct-stop-btn")?.addEventListener("click", (ev) => {
       const msgId = (ev.currentTarget as HTMLButtonElement).dataset.stopMsgId ?? "";
       cancelDirectMsg(msgId);
     });
@@ -7976,10 +7787,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       btn.addEventListener("click", () => {
         const msgId = btn.dataset.directRetryMsgId ?? "";
         if (!msgId) return;
-        void runCueStageAction(async () => {
+        void runDirectStageAction(async () => {
           snapshot = await invoke<ManagerSnapshot>("retry_direct_message", {
             providerId: activeDirectPid,
-            uuid: activeCueUuid,
+            uuid: activeDirectUuid,
             msgId,
           });
         });
@@ -7990,10 +7801,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const msgId = btn.dataset.approveMsgId ?? "";
         const decision = btn.dataset.approveDecision ?? "";
         if (!msgId || !decision) return;
-        void runCueStageAction(async () => {
+        void runDirectStageAction(async () => {
           snapshot = await invoke<ManagerSnapshot>("resolve_direct_approval", {
             providerId: activeDirectPid,
-            uuid: activeCueUuid,
+            uuid: activeDirectUuid,
             msgId,
             decision,
           });
@@ -8001,8 +7812,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-    document.querySelector("#cue-goto-group-btn")?.addEventListener("click", async () => {
-      if (modal.kind === "cue-auth") {
+    document.querySelector("#direct-goto-group-btn")?.addEventListener("click", async () => {
+      if (modal.kind === "direct-chat") {
         await setModal({ kind: "none" });
       }
       if (isMobilePlatform(state.platform)) {
@@ -8013,32 +7824,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     });
 
-    document.querySelector("#cue-cancel-waiting-btn")?.addEventListener("click", () => {
-      void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("cancel_cue_browser_waiting", {
-          uuid: activeCueUuid,
-        });
-      });
-    });
-
-    document.querySelector("#cue-toggle-paste-btn-close")?.addEventListener("click", () => {
-      cueShowTokenPaste = false;
-      cueStageError = "";
-      rerenderPreservingScroll();
-    });
-
-    document.querySelector("#cue-logout-btn")?.addEventListener("click", () => {
-      void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("logout_cue_account", {
-          uuid: activeCueUuid,
-        });
-      });
-    });
-
-    const cueDirectInput = document.querySelector<HTMLTextAreaElement>("#cue-direct-input");
-    const submitCueDirect = async () => {
-      if (cueDirectSending || document.querySelector("#cue-direct-stop-btn")) return;
-      const baseText = (cueDirectDrafts[activeDraftKey] ?? cueDirectInput?.value ?? "").trim();
+    const directInput = document.querySelector<HTMLTextAreaElement>("#direct-input");
+    const submitDirect = async () => {
+      if (directSending || document.querySelector("#direct-stop-btn")) return;
+      const baseText = (directDrafts[activeDraftKey] ?? directInput?.value ?? "").trim();
       const files = directAttachedFiles[activeDraftKey] ?? [];
       if (!baseText && files.length === 0) return;
       const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
@@ -8056,42 +7845,42 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         dataBase64: f.dataBase64!,
         size: f.size,
       }));
-      const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
-      cueDirectSending = true;
-      cueStageError = "";
+      const directScrollKey = `direct:${activeDirectPid}:${activeDirectUuid}`;
+      directSending = true;
+      directStageError = "";
       forceChatScrollBottomKeys.add(directScrollKey);
       rerenderPreservingScroll();
       try {
         snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
           providerId: activeDirectPid,
-          uuid: activeCueUuid,
+          uuid: activeDirectUuid,
           content: text,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
         });
         forceChatScrollBottomKeys.add(directScrollKey);
-        cueDirectDrafts[activeDraftKey] = "";
+        directDrafts[activeDraftKey] = "";
         directAttachedFiles[activeDraftKey] = [];
       } catch (err) {
-        cueStageError = String(err);
+        directStageError = String(err);
       } finally {
-        cueDirectSending = false;
+        directSending = false;
         rerenderPreservingScroll();
       }
     };
 
-    cueDirectInput?.addEventListener("input", () => {
-      cueDirectDrafts[activeDraftKey] = cueDirectInput.value;
+    directInput?.addEventListener("input", () => {
+      directDrafts[activeDraftKey] = directInput.value;
     });
-    cueDirectInput?.addEventListener("dragover", (e) => {
+    directInput?.addEventListener("dragover", (e) => {
       e.preventDefault();
     });
-    cueDirectInput?.addEventListener("drop", (e) => {
+    directInput?.addEventListener("drop", (e) => {
       if (e.dataTransfer?.files?.length) {
         e.preventDefault();
         void appendDirectFiles(e.dataTransfer.files);
       }
     });
-    cueDirectInput?.addEventListener("paste", (e) => {
+    directInput?.addEventListener("paste", (e) => {
       const cd = e.clipboardData;
       if (!cd) return;
       const pasted: File[] = [];
@@ -8110,20 +7899,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         void appendDirectFiles(pasted);
       }
     });
-    cueDirectInput?.addEventListener("keydown", (e) => {
+    directInput?.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
-        void submitCueDirect();
+        void submitDirect();
       }
     });
-    document.querySelector("#cue-direct-send-btn")?.addEventListener("click", () => {
-      void submitCueDirect();
+    document.querySelector("#direct-send-btn")?.addEventListener("click", () => {
+      void submitDirect();
     });
-    document.querySelector("#cue-direct-new-topic-btn")?.addEventListener("click", () => {
-      void runCueStageAction(async () => {
+    document.querySelector("#direct-new-topic-btn")?.addEventListener("click", () => {
+      void runDirectStageAction(async () => {
         snapshot = await invoke<ManagerSnapshot>("clear_direct_chat", {
           providerId: activeDirectPid,
-          uuid: activeCueUuid,
+          uuid: activeDirectUuid,
         });
       });
     });
@@ -8327,7 +8116,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!uuid) return;
       const targetPid = resolveElementProviderId(btn, provider.id);
       const enabled = btn.dataset.lightweightEnabled !== "1";
-      cueStageError = "";
+      directStageError = "";
       await callCommand("set_account_lightweight_chat", {
         providerId: targetPid,
         uuid,
@@ -9001,12 +8790,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const ext = (state.externalAgents ?? []).find((a) => a.id === eid);
       if (!ext) return;
       const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
-      cueStageError = "";
+      directStageError = "";
       viewMode = "provider";
       await setModal({ kind: "none" });
       const ok = await callCommand("switch_account", { providerId: pid, uuid: ext.id }, null);
       if (ok && isMobilePlatform(state.platform)) {
-        await setModal({ kind: "cue-auth", providerId: pid, uuid: ext.id });
+        await setModal({ kind: "direct-chat", providerId: pid, uuid: ext.id });
       }
     });
   });

@@ -188,7 +188,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (window.__maamNetHooked) return;
                 window.__maamNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
-                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im');
+                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com');
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
@@ -672,7 +672,7 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im'));
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com'));
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -721,17 +721,6 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 if (!isPrimary) {
                   return makeLoading();
-                }
-                if (host === 'cue.im' || host.endsWith('.cue.im')) {
-                  const hasCueTok = /(?:^|;\s*)(?:cue_session_id|session_id)=[^;]+/.test(document.cookie || '');
-                  if (path === '/' || path === '') {
-                    if (!hasCueTok) {
-                      location.replace('/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=' + encodeURIComponent('https://cue.im/login-success?desktopAgents=1&agentsScheme=cue'));
-                      return makeLoggedOut();
-                    }
-                    location.replace('/login-success?desktopAgents=1&agentsScheme=cue');
-                    return makeLoading();
-                  }
                 }
                 if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
                   return makeLoggedOut();
@@ -824,31 +813,6 @@ class AccountWebActivity : AppCompatActivity() {
                   }
                   return '';
                 };
-                if ((host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im')) && !window.__maamApiEmail && !window.__maamCueIdInflight) {
-                  window.__maamCueIdInflight = true;
-                  const fetchFn = window.__maamOrigFetch || window.fetch;
-                  const mTok = (document.cookie || '').match(/(?:^|;\s*)(?:cue_session_id|session_id)=([^;]+)/);
-                  const tok = mTok ? decodeURIComponent(mTok[1]).trim() : '';
-                  Promise.resolve(tok ? fetchFn.call(window, 'https://api.manus.im/user.v1.UserService/UserInfo', {
-                    method: 'POST',
-                    credentials: 'include',
-                    cache: 'no-store',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      'Connect-Protocol-Version': '1',
-                      'x-product-name': 'manus-agents',
-                      'x-client-type': 'web',
-                      authorization: 'Bearer ' + tok
-                    },
-                    body: '{}'
-                  }) : null).then(r => (r && r.ok ? r.json() : null)).then(j => {
-                    if (j && typeof j.email === 'string' && j.email.includes('@')) {
-                      window.__maamApiEmail = j.email.trim().toLowerCase();
-                    }
-                  }).catch(() => {}).finally(() => {
-                    window.__maamCueIdInflight = false;
-                  });
-                }
                 if ((host === 'muse.ai' || host.endsWith('.muse.ai')) && !window.__maamQuotaInflight && (!window.__maamQuotaFetchedAt || Date.now() - window.__maamQuotaFetchedAt > 90000)) {
                   const tpGlobal = globalThis.TURBOPACK;
                   if (tpGlobal && !Array.isArray(tpGlobal) && typeof tpGlobal.push === 'function') {
@@ -2017,10 +1981,6 @@ class AccountWebActivity : AppCompatActivity() {
                             "https://*.muse.ai",
                             "https://app.hark.com",
                             "https://*.hark.com",
-                            "https://cue.im",
-                            "https://*.cue.im",
-                            "https://manus.im",
-                            "https://*.manus.im",
                         ),
                     )
                 }

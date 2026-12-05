@@ -2177,8 +2177,6 @@ fn is_provider_identity_email(email: &str) -> bool {
   lower.ends_with("@muse.ai")
     || lower.ends_with("@mail.muse.ai")
     || lower.ends_with("@hark.com")
-    || lower.ends_with("@cue.im")
-    || lower.ends_with("@manus.im")
     || lower.ends_with("@meta.com")
     || lower.ends_with("@facebook.com")
 }
@@ -2492,25 +2490,7 @@ pub async fn delete_desktop_profile(
 }
 
 #[cfg(desktop)]
-static CUE_CALLBACK_SERVER_ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-#[cfg(desktop)]
 static HARK_CALLBACK_SERVER_ONCE: tokio::sync::OnceCell<u16> = tokio::sync::OnceCell::const_new();
-
-#[cfg(desktop)]
-fn cue_callback_port_file(app_data_dir: &Path) -> std::path::PathBuf {
-  app_data_dir.join("cue-callback-port")
-}
-
-#[cfg(desktop)]
-fn cue_callback_pid_file(app_data_dir: &Path) -> std::path::PathBuf {
-  app_data_dir.join("cue-callback-pid")
-}
-
-#[cfg(desktop)]
-fn cue_callback_app_file(app_data_dir: &Path) -> std::path::PathBuf {
-  app_data_dir.join("cue-callback-app")
-}
 
 #[cfg(target_os = "macos")]
 fn find_macos_app_bundle_for_current_exe() -> Option<std::path::PathBuf> {
@@ -2589,239 +2569,6 @@ pub fn focus_main_window(app: &tauri::AppHandle) {
       }
     });
   }
-}
-
-#[cfg(target_os = "macos")]
-fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), String> {
-  const RELAY_MARKER: &str = "v4";
-  let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
-  let _ = std::fs::create_dir_all(app_data_dir);
-
-  for legacy_name in ["DiehaoRelay.app", "CueLoginRelay.app"] {
-    let legacy = app_data_dir.join(legacy_name);
-    if legacy.exists() {
-      let _ = std::process::Command::new(lsreg)
-        .args(["-u"])
-        .arg(&legacy)
-        .output();
-      let _ = std::fs::remove_dir_all(&legacy);
-    }
-  }
-
-  let relay_dir = app_data_dir.join("cue-relay");
-  let _ = std::fs::create_dir_all(&relay_dir);
-  let relay_app = relay_dir.join("叠号.app");
-  let plist_path = relay_app.join("Contents/Info.plist");
-  let marker_path = relay_app.join("Contents/Resources/relay-version");
-  if relay_app.exists()
-    && plist_path.exists()
-    && std::fs::read_to_string(&marker_path).ok().as_deref() == Some(RELAY_MARKER)
-  {
-    return Ok(());
-  }
-
-  let _ = std::fs::remove_dir_all(&relay_app);
-  let script = concat!(
-    "on open location this_URL\n",
-    "  set dataDir to POSIX path of (path to me) & \"../../\"\n",
-    "  set portFile to dataDir & \"cue-callback-port\"\n",
-    "  set pidFile to dataDir & \"cue-callback-pid\"\n",
-    "  set appFile to dataDir & \"cue-callback-app\"\n",
-    "  do shell script \"PORT=$(/bin/cat \" & quoted form of portFile & \" 2>/dev/null); ",
-    "if [ -n \\\"$PORT\\\" ]; then /usr/bin/curl --noproxy '*' -sS --max-time 3 -G --data-urlencode \" & ",
-    "quoted form of (\"url=\" & this_URL) & ",
-    "\" \\\"http://127.0.0.1:$PORT/cue-callback\\\" >/dev/null 2>&1; fi; ",
-    "APP_PATH=$(/bin/cat \" & quoted form of appFile & \" 2>/dev/null); ",
-    "if [ -n \\\"$APP_PATH\\\" ] && [ -d \\\"$APP_PATH\\\" ]; then /usr/bin/open -a \\\"$APP_PATH\\\" >/dev/null 2>&1; ",
-    "else TPID=$(/bin/cat \" & quoted form of pidFile & \" 2>/dev/null); ",
-    "if [ -n \\\"$TPID\\\" ]; then /usr/bin/osascript -e \\\"tell application \\\\\\\"System Events\\\\\\\" to set frontmost of first application process whose unix id is $TPID to true\\\" >/dev/null 2>&1; fi; fi\"\n",
-    "end open location\n",
-  );
-
-  let out = std::process::Command::new("/usr/bin/osacompile")
-    .arg("-o")
-    .arg(&relay_app)
-    .arg("-e")
-    .arg(script)
-    .output()
-    .map_err(|e| format!("初始化 Cue 回调组件失败: {e}"))?;
-  if !out.status.success() {
-    let err = String::from_utf8_lossy(&out.stderr);
-    return Err(format!("编译 Cue 回调组件失败: {}", err.trim()));
-  }
-
-  let url_types_json =
-    r#"[{"CFBundleURLName":"Cue Auth Callback","CFBundleURLSchemes":["cuedev"]}]"#;
-  let plutil_args: [&[&str]; 5] = [
-    &["-replace", "CFBundleIdentifier", "-string", "com.ldjx.accountmanager.cue-relay"],
-    &["-replace", "CFBundleName", "-string", "叠号"],
-    &["-replace", "CFBundleDisplayName", "-string", "叠号"],
-    &["-replace", "LSUIElement", "-bool", "true"],
-    &["-replace", "CFBundleURLTypes", "-json", url_types_json],
-  ];
-  for args in plutil_args {
-    let res = std::process::Command::new("/usr/bin/plutil")
-      .args(args)
-      .arg(&plist_path)
-      .output()
-      .map_err(|e| format!("配置 Cue 回调 Info.plist 失败: {e}"))?;
-    if !res.status.success() {
-      let err = String::from_utf8_lossy(&res.stderr);
-      return Err(format!("更新 Cue 回调 Info.plist 失败: {}", err.trim()));
-    }
-  }
-
-  let sign = std::process::Command::new("/usr/bin/codesign")
-    .args(["--force", "--deep", "--sign", "-"])
-    .arg(&relay_app)
-    .output()
-    .map_err(|e| format!("签名 Cue 回调组件失败: {e}"))?;
-  if !sign.status.success() {
-    let err = String::from_utf8_lossy(&sign.stderr);
-    return Err(format!("签名 Cue 回调组件失败: {}", err.trim()));
-  }
-
-  let reg = std::process::Command::new(lsreg)
-    .args(["-R", "-f"])
-    .arg(&relay_app)
-    .output()
-    .map_err(|e| format!("注册 Cue 回调协议失败: {e}"))?;
-  if !reg.status.success() {
-    let err = String::from_utf8_lossy(&reg.stderr);
-    return Err(format!("注册 cuedev:// 协议失败: {}", err.trim()));
-  }
-
-  let _ = std::fs::create_dir_all(relay_app.join("Contents/Resources"));
-  let _ = std::fs::write(&marker_path, RELAY_MARKER);
-  Ok(())
-}
-
-#[cfg(windows)]
-fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
-  use std::os::windows::process::CommandExt;
-
-  const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-  let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
-  let cmd_val = format!("\"{}\" --cue-callback \"%1\"", exe.display());
-
-  let cmds: [&[&str]; 3] = [
-    &["add", r"HKCU\Software\Classes\cuedev", "/ve", "/d", "URL:Cue Auth Callback", "/f"],
-    &["add", r"HKCU\Software\Classes\cuedev", "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f"],
-    &["add", r"HKCU\Software\Classes\cuedev\shell\open\command", "/ve", "/d", &cmd_val, "/f"],
-  ];
-  for args in cmds {
-    let out = std::process::Command::new("reg.exe")
-      .creation_flags(CREATE_NO_WINDOW)
-      .args(args)
-      .output()
-      .map_err(|e| format!("注册 Windows 协议处理器失败: {e}"))?;
-    if !out.status.success() {
-      let err = String::from_utf8_lossy(&out.stderr);
-      return Err(format!("写入 cuedev:// 注册表失败: {}", err.trim()));
-    }
-  }
-  Ok(())
-}
-
-#[cfg(all(desktop, not(any(target_os = "macos", windows))))]
-fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
-  Err("当前桌面环境暂不支持自动回调，请点击「仅打开系统浏览器」后粘贴凭据".to_string())
-}
-
-#[cfg(desktop)]
-fn parse_cue_callback_request_url(req_head: &str) -> Option<String> {
-  let first_line = req_head.lines().next()?.trim();
-  let mut parts = first_line.split_whitespace();
-  let method = parts.next()?;
-  let target = parts.next()?;
-  if !method.eq_ignore_ascii_case("GET") {
-    return None;
-  }
-  let parsed = url::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
-  if parsed.path() != "/cue-callback" {
-    return None;
-  }
-  parsed
-    .query_pairs()
-    .find(|(k, _)| k == "url")
-    .map(|(_, v)| v.into_owned())
-}
-
-#[cfg(desktop)]
-pub async fn ensure_cue_callback_listener<F, Fut>(
-  app_data_dir: &Path,
-  on_callback: F,
-) -> Result<(), String>
-where
-  F: Fn(String) -> Fut + Send + Sync + 'static,
-  Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-  let data_dir = app_data_dir.to_path_buf();
-  let callback_handler = std::sync::Arc::new(on_callback);
-  CUE_CALLBACK_SERVER_ONCE
-    .get_or_try_init(|| async move {
-      ensure_cue_callback_scheme_registered(&data_dir)?;
-      let _ = std::fs::create_dir_all(&data_dir);
-      let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("启动 Cue 本地回调服务失败: {e}"))?;
-      let port = listener
-        .local_addr()
-        .map_err(|e| format!("读取本地回调端口失败: {e}"))?
-        .port();
-      let port_file = cue_callback_port_file(&data_dir);
-      std::fs::write(&port_file, port.to_string())
-        .map_err(|e| format!("写入回调端口失败: {e}"))?;
-      let _ = std::fs::write(cue_callback_pid_file(&data_dir), std::process::id().to_string());
-      #[cfg(target_os = "macos")]
-      {
-        let app_file = cue_callback_app_file(&data_dir);
-        if let Some(bundle) = find_macos_app_bundle_for_current_exe() {
-          let _ = std::fs::write(&app_file, bundle.to_string_lossy().as_bytes());
-        } else {
-          let _ = std::fs::remove_file(&app_file);
-        }
-      }
-
-      tauri::async_runtime::spawn(async move {
-        loop {
-          let Ok((mut socket, _)) = listener.accept().await else {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            continue;
-          };
-          let handler = callback_handler.clone();
-          tauri::async_runtime::spawn(async move {
-            let mut buf = [0u8; 16384];
-            let n = socket.read(&mut buf).await.unwrap_or(0);
-            if n == 0 {
-              return;
-            }
-            let req_head = String::from_utf8_lossy(&buf[..n]);
-            let Some(callback_url) = parse_cue_callback_request_url(&req_head) else {
-              let _ = socket
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
-              return;
-            };
-            if crate::protocol_cue::extract_cue_callback_token(&callback_url, None).is_err() {
-              let _ = socket
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
-              return;
-            }
-            let _ = socket
-              .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-              .await;
-            handler(callback_url).await;
-          });
-        }
-      });
-      Ok(())
-    })
-    .await
-    .map(|_| ())
 }
 
 #[cfg(desktop)]
@@ -3058,7 +2805,7 @@ pub async fn authenticate_macos_web_session(
         unsafe { msg_send![nsurl_cls, URLWithString: &*ns_url_str] };
       let Some(ns_url) = ns_url else {
         if let Some(s) = tx_cell.lock().unwrap().take() {
-          let _ = s.send(Err("Cue 登录地址无效".to_string()));
+          let _ = s.send(Err("登录地址无效".to_string()));
         }
         return;
       };
@@ -3092,13 +2839,13 @@ pub async fn authenticate_macos_web_session(
         } else if !error.is_null() {
           let code: isize = unsafe { (&*error).code() };
           if code == 1 {
-            Err("已取消 Cue 系统浏览器登录".to_string())
+            Err("已取消系统浏览器登录".to_string())
           } else {
             let desc = unsafe { (&*error).localizedDescription().to_string() };
             Err(format!("系统浏览器登录失败: {desc}"))
           }
         } else {
-          Err("未收到 Cue 登录回调".to_string())
+          Err("未收到登录回调".to_string())
         };
 
         if let Some(s) = tx_inner.lock().unwrap().take() {

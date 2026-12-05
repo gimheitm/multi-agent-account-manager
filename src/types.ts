@@ -219,7 +219,7 @@ export interface GroupChatRecord {
   threadBindings?: GroupThreadBinding[];
 }
 
-export interface CueDirectChatRecord {
+export interface DirectChatRecord {
   providerId?: ProviderId | null;
   accountUuid: string;
   threadUrl?: string | null;
@@ -251,10 +251,9 @@ export interface ManagerSnapshot {
   groupChats: GroupChatRecord[];
   activeGroupId: string | null;
   externalAgents: ExternalAgentRecord[];
-  cueDirectChats?: CueDirectChatRecord[];
+  directChats?: DirectChatRecord[];
   proxyPools?: ProxyPool[];
   accountErrors?: AccountPageError[];
-  cueBrowserWaitingUuid?: string | null;
   harkBrowserWaitingUuid?: string | null;
   officialRelayUrl?: string | null;
   protocolCaptureEnabled?: boolean;

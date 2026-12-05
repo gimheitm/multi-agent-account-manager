@@ -1,7 +1,6 @@
 mod group_transport;
 mod platform;
 mod protocol_client;
-mod protocol_cue;
 mod protocol_hark;
 mod protocol_muse;
 mod providers;
@@ -122,64 +121,6 @@ async fn import_account_cookies(
 }
 
 #[tauri::command]
-async fn start_cue_browser_login(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以发起 Cue 登录".to_string());
-  }
-  mgr.start_cue_browser_login(&app, &uuid).await
-}
-
-#[tauri::command]
-async fn import_cue_token_or_cookies(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-  raw_input: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以导入 Cue 凭据".to_string());
-  }
-  mgr.import_cue_token_or_cookies(&app, &uuid, &raw_input).await
-}
-
-#[tauri::command]
-async fn refresh_cue_account_status(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  mgr.refresh_cue_account_status(&app, &uuid).await
-}
-
-#[tauri::command]
-async fn logout_cue_account(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  mgr.logout_cue_account(&app, &uuid).await
-}
-
-#[tauri::command]
-async fn cancel_cue_browser_waiting(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以取消浏览器等待".to_string());
-  }
-  mgr.cancel_cue_browser_waiting(&app, &uuid).await
-}
-
-#[tauri::command]
 async fn reopen_hark_browser_login(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -202,33 +143,6 @@ async fn cancel_hark_browser_waiting(
     return Err("仅账号管理页可以取消浏览器等待".to_string());
   }
   mgr.cancel_hark_browser_waiting(&app, &uuid).await
-}
-
-#[tauri::command]
-async fn send_cue_direct_message(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-  content: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以发送 Cue 单聊消息".to_string());
-  }
-  mgr.send_cue_direct_message(&app, &uuid, &content).await
-}
-
-#[tauri::command]
-async fn clear_cue_direct_chat(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以开启 Cue 新对话".to_string());
-  }
-  mgr.clear_cue_direct_chat(&app, &uuid).await
 }
 
 #[tauri::command]
@@ -1113,80 +1027,8 @@ async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
   updater::open_external_url(&app, &url).await
 }
 
-#[cfg(desktop)]
-fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
-  #[cfg(target_os = "macos")]
-  {
-    return std::env::var_os("HOME").map(|home| {
-      std::path::PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join("com.ldjx.accountmanager")
-    });
-  }
-  #[cfg(windows)]
-  {
-    return std::env::var_os("APPDATA")
-      .map(|appdata| std::path::PathBuf::from(appdata).join("com.ldjx.accountmanager"));
-  }
-  #[cfg(all(not(target_os = "macos"), not(windows)))]
-  {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-      return Some(std::path::PathBuf::from(xdg).join("com.ldjx.accountmanager"));
-    }
-    std::env::var_os("HOME").map(|home| {
-      std::path::PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("com.ldjx.accountmanager")
-    })
-  }
-}
-
-#[cfg(desktop)]
-fn try_forward_cue_callback_from_cli() -> bool {
-  use std::io::Write;
-
-  let mut args = std::env::args().skip(1);
-  let mut callback_url: Option<String> = None;
-  while let Some(arg) = args.next() {
-    if arg == "--cue-callback" {
-      callback_url = args.next();
-      break;
-    }
-  }
-  let Some(raw_url) = callback_url else {
-    return false;
-  };
-  let Some(app_data_dir) = resolve_default_app_data_dir() else {
-    return true;
-  };
-  let Ok(port_raw) = std::fs::read_to_string(app_data_dir.join("cue-callback-port")) else {
-    return true;
-  };
-  let Ok(port) = port_raw.trim().parse::<u16>() else {
-    return true;
-  };
-  let query = url::form_urlencoded::Serializer::new(String::new())
-    .append_pair("url", &raw_url)
-    .finish();
-  if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-    let req = format!(
-      "GET /cue-callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-    );
-    let _ = stream.write_all(req.as_bytes());
-    let _ = stream.flush();
-  }
-  true
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  #[cfg(desktop)]
-  if try_forward_cue_callback_from_cli() {
-    return;
-  }
-
   let builder = tauri::Builder::default();
 
   #[cfg(desktop)]
@@ -1315,7 +1157,7 @@ pub fn run() {
       #[cfg(desktop)]
       if matches!(
         std::env::var("MAAM_PROTOCOL_SMOKE_TEST").as_deref(),
-        Ok("1") | Ok("cue")
+        Ok("1")
       ) {
         let app_smoke = app.handle().clone();
         let mgr_smoke = Arc::clone(&session_mgr);
@@ -1341,15 +1183,8 @@ pub fn run() {
       check_accounts_proxy_health,
       copy_account_cookie,
       import_account_cookies,
-      start_cue_browser_login,
-      import_cue_token_or_cookies,
-      refresh_cue_account_status,
-      logout_cue_account,
-      cancel_cue_browser_waiting,
       reopen_hark_browser_login,
       cancel_hark_browser_waiting,
-      send_cue_direct_message,
-      clear_cue_direct_chat,
       set_account_lightweight_chat,
       send_direct_message,
       resolve_direct_approval,

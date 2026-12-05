@@ -602,11 +602,6 @@ body,
   color: #4338ca;
 }
 
-.avatar.cue {
-  background: #f0fdf4;
-  color: #15803d;
-}
-
 .avatar.pending-identity {
   background: #f1f5f9;
   color: #64748b;
@@ -1612,12 +1607,12 @@ body,
 .mobile-shell .group-member-bar::-webkit-scrollbar,
 .mobile-shell .group-workflow-bar::-webkit-scrollbar,
 .mobile-shell .group-target-chips.grouped::-webkit-scrollbar,
-.mobile-shell .cue-direct-actions::-webkit-scrollbar {
+.mobile-shell .direct-actions::-webkit-scrollbar {
   display: none;
 }
 
 .mobile-shell .group-header-actions .btn,
-.mobile-shell .cue-direct-actions .btn {
+.mobile-shell .direct-actions .btn {
   height: 28px;
   padding: 0 10px;
   font-size: 12px;
@@ -1667,8 +1662,8 @@ body,
 }
 
 .mobile-shell .chat-user-avatar,
-.mobile-shell .cue-direct-modal .group-msg-avatar,
-.mobile-shell .cue-direct-stage .group-msg-avatar {
+.mobile-shell .direct-modal .group-msg-avatar,
+.mobile-shell .direct-stage .group-msg-avatar {
   width: 30px;
   height: 30px;
   border-radius: 9px;
@@ -1680,7 +1675,7 @@ body,
   border-radius: 15px;
 }
 
-.mobile-shell .cue-direct-modal .group-msg-name {
+.mobile-shell .direct-modal .group-msg-name {
   display: none;
 }
 
@@ -1766,7 +1761,7 @@ body,
   justify-content: stretch;
 }
 
-.mobile-shell .inline-modal.direct-fullscreen-overlay .cue-direct-modal {
+.mobile-shell .inline-modal.direct-fullscreen-overlay .direct-modal {
   width: 100%;
   max-width: none;
   height: 100%;
@@ -1777,26 +1772,26 @@ body,
   background: var(--stage-bg);
 }
 
-.mobile-shell .cue-direct-header {
+.mobile-shell .direct-header {
   flex-direction: column;
   align-items: stretch;
   gap: 8px;
   padding: calc(max(env(safe-area-inset-top, 0px), 32px) + 6px) 12px 10px;
 }
 
-.mobile-shell .cue-direct-identity {
+.mobile-shell .direct-identity {
   width: 100%;
   gap: 8px;
 }
 
-.mobile-shell .cue-direct-sub {
+.mobile-shell .direct-sub {
   flex-wrap: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.mobile-shell .cue-direct-actions {
+.mobile-shell .direct-actions {
   width: 100%;
   flex-wrap: nowrap;
   overflow-x: auto;
@@ -2517,84 +2512,38 @@ body,
   color: #a5b4fc;
 }
 
-:root[data-theme="dark"] .avatar.cue {
-  background: rgba(34, 197, 94, 0.2);
-  color: #86efac;
-}
-
-.cue-stage-card {
+.auth-stage-card {
   max-width: 460px;
 }
 
-.cue-stage-modal {
-  max-width: 440px;
-  text-align: center;
-  align-items: center;
-}
-
-.cue-modal-top {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.cue-modal-title {
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.cue-stage-avatar-img {
-  width: 56px;
-  height: 56px;
-  border-radius: 14px;
-  object-fit: cover;
-  margin: 0 auto 4px;
-}
-
-.cue-stage-heading {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.cue-proto-pill {
+.direct-proto-pill {
   font-size: 11px;
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
 }
 
-.cue-proto-pill.ok {
+.direct-proto-pill.ok {
   background: rgba(22, 163, 74, 0.14);
   color: #15803d;
 }
 
-.cue-proto-pill.warn {
+.direct-proto-pill.warn {
   background: rgba(217, 119, 6, 0.14);
   color: #b45309;
 }
 
-:root[data-theme="dark"] .cue-proto-pill.ok {
+:root[data-theme="dark"] .direct-proto-pill.ok {
   background: rgba(34, 197, 94, 0.2);
   color: #86efac;
 }
 
-:root[data-theme="dark"] .cue-proto-pill.warn {
+:root[data-theme="dark"] .direct-proto-pill.warn {
   background: rgba(251, 191, 36, 0.2);
   color: #fcd34d;
 }
 
-.cue-meta-rows {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.cue-stage-actions {
+.stage-actions {
   width: 100%;
   display: flex;
   flex-wrap: wrap;
@@ -2603,34 +2552,12 @@ body,
   margin-top: 4px;
 }
 
-.cue-token-box {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
-  text-align: left;
-}
-
-.cue-token-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.cue-token-actions {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.cue-direct-stage {
+.direct-stage {
   height: 100%;
   min-width: 0;
 }
 
-.cue-direct-modal {
+.direct-modal {
   max-width: 680px;
   width: min(680px, calc(100vw - 24px));
   height: min(84vh, 720px);
@@ -2642,7 +2569,7 @@ body,
   align-items: stretch;
 }
 
-.cue-direct-header {
+.direct-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2650,15 +2577,15 @@ body,
   flex-wrap: wrap;
 }
 
-.cue-direct-identity {
+.direct-identity {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
 }
 
-.cue-direct-avatar,
-.cue-direct-logo {
+.direct-avatar,
+.direct-logo {
   width: 32px;
   height: 32px;
   border-radius: 10px;
@@ -2666,35 +2593,35 @@ body,
   object-fit: cover;
 }
 
-.cue-direct-logo {
+.direct-logo {
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
 }
 
-.cue-direct-logo img {
+.direct-logo img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
 }
 
-.cue-direct-title-col {
+.direct-title-col {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
 }
 
-.cue-direct-title-row {
+.direct-title-row {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
 }
 
-.cue-direct-name {
+.direct-name {
   font-size: 14px;
   font-weight: 650;
   color: var(--text-main);
@@ -2703,7 +2630,7 @@ body,
   white-space: nowrap;
 }
 
-.cue-direct-sub {
+.direct-sub {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2712,33 +2639,27 @@ body,
   flex-wrap: wrap;
 }
 
-.cue-sub-pill.ok {
+.direct-sub-pill.ok {
   color: #16a34a;
 }
 
-.cue-sub-pill.warn {
+.direct-sub-pill.warn {
   color: #d97706;
 }
 
-.cue-direct-actions {
+.direct-actions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
 }
 
-.cue-direct-drawer {
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--list-bg);
-}
-
-.cue-direct-err {
+.direct-err {
   margin: 8px 16px 0;
 }
 
-.cue-direct-stage .group-msg-avatar,
-.cue-direct-modal .group-msg-avatar {
+.direct-stage .group-msg-avatar,
+.direct-modal .group-msg-avatar {
   width: 32px;
   height: 32px;
   flex-shrink: 0;
@@ -2749,7 +2670,7 @@ body,
   border-radius: 10px;
 }
 
-.cue-direct-composer {
+.direct-composer {
   padding-top: 10px;
 }
 
@@ -6250,12 +6171,12 @@ body,
 /* v0.3.0 的群聊头/原生单聊头是双行高头（标题行 + 成员栏），不能像 v0.4.0 那样
    压成 52px 单行——只给右侧留出角落抽屉按钮与窗口控制的避让空间。 */
 .desktop-shell .group-chat-header,
-.desktop-shell .cue-direct-header {
+.desktop-shell .direct-header {
   padding-right: 52px;
 }
 
 .desktop-shell.is-windows .group-chat-header,
-.desktop-shell.is-windows .cue-direct-header {
+.desktop-shell.is-windows .direct-header {
   padding-right: 152px;
 }
 
@@ -6643,6 +6564,6 @@ body.wx-col-resizing * {
 .desktop-shell.wx-layout-animating .middle-column,
 .desktop-shell.wx-layout-animating .wx-stage-header,
 .desktop-shell.wx-layout-animating .group-chat-header,
-.desktop-shell.wx-layout-animating .cue-direct-header {
+.desktop-shell.wx-layout-animating .direct-header {
   transition: width 0.15s ease, flex-basis 0.15s ease, padding 0.15s ease;
 }

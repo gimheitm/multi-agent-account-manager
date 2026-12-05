@@ -373,7 +373,7 @@ pub struct GroupChatRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CueDirectChatRecord {
+pub struct DirectChatRecord {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub provider_id: Option<ProviderId>,
   pub account_uuid: String,
@@ -395,7 +395,7 @@ pub struct AccountsStoreFile {
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
-  pub cue_direct_chats: Vec<CueDirectChatRecord>,
+  pub direct_chats: Vec<DirectChatRecord>,
   #[serde(default)]
   pub proxy_pools: Vec<ProxyPool>,
   #[serde(default)]
@@ -411,7 +411,7 @@ impl Default for AccountsStoreFile {
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
       settings: AppSettings::default(),
     }
@@ -521,7 +521,14 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             dirty = true;
             continue;
           }
-          ProviderId::parse(s).ok_or_else(|| format!("未知服务标识: {s}"))?
+          match ProviderId::parse(s) {
+            Some(pid) => pid,
+            // 未知服务（含已下线的平台）只跳过该账号，不让整份配置加载失败。
+            None => {
+              dirty = true;
+              continue;
+            }
+          }
         }
         None if is_legacy => ProviderId::muse(),
         None => return Err("新版配置账号缺少 providerId".to_string()),
@@ -1211,13 +1218,20 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     }
   }
 
-  let mut cue_direct_chats = root
-    .get("cueDirectChats")
+  // 新文件写 directChats；旧文件沿用 cueDirectChats 键（其中也存 Muse/Hark 会话）。
+  let mut direct_chats = root
+    .get("directChats")
+    .or_else(|| root.get("direct_chats"))
+    .or_else(|| root.get("cueDirectChats"))
     .or_else(|| root.get("cue_direct_chats"))
-    .and_then(|v| serde_json::from_value::<Vec<CueDirectChatRecord>>(v.clone()).ok())
+    .and_then(|v| serde_json::from_value::<Vec<DirectChatRecord>>(v.clone()).ok())
     .unwrap_or_default();
-  cue_direct_chats.retain(|chat| {
-    let target_pid = chat.provider_id.clone().unwrap_or_else(ProviderId::cue);
+  direct_chats.retain(|chat| {
+    // provider_id 缺失是旧版已下线平台单聊的标记；其账号加载时已被丢弃，故此类会话一并丢弃。
+    let Some(target_pid) = chat.provider_id.clone() else {
+      dirty = true;
+      return false;
+    };
     let keep = if target_pid.is_external() {
       external_agents.iter().any(|e| {
         e.account_key()
@@ -1236,7 +1250,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     }
     keep
   });
-  for chat in &mut cue_direct_chats {
+  for chat in &mut direct_chats {
     for msg in &mut chat.messages {
       if matches!(
         msg.status,
@@ -1276,7 +1290,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       pending_cleanup,
       group_chats,
       external_agents,
-      cue_direct_chats,
+      direct_chats,
       proxy_pools,
       settings,
     },
@@ -1757,13 +1771,15 @@ mod tests {
     });
 
     let (store, _) = migrate_from_value(raw).expect("migrate lightweight direct chats");
-    assert!(!store.accounts[0].lightweight_chat);
+    // 已下线平台的账号在加载时被丢弃，只剩 Hark 与 Muse。
+    assert_eq!(store.accounts.len(), 2);
+    assert!(store.accounts[0].lightweight_chat);
     assert!(store.accounts[1].lightweight_chat);
-    assert!(store.accounts[2].lightweight_chat);
-    assert_eq!(store.cue_direct_chats.len(), 2);
-    assert_eq!(store.cue_direct_chats[0].provider_id, None);
+    // 旧版单聊：无 provider 的已下线平台会话、归属不存在账号的会话被丢弃，只剩 Hark 会话。
+    // 旧键 cueDirectChats 仍被读取（其中也存 Muse/Hark 会话），新保存改写 directChats。
+    assert_eq!(store.direct_chats.len(), 1);
     assert_eq!(
-      store.cue_direct_chats[1].provider_id,
+      store.direct_chats[0].provider_id,
       Some(crate::providers::ProviderId::hark())
     );
   }

@@ -618,7 +618,7 @@ public class AccountSessionPlugin: Plugin {
           if let nsErr = error as NSError?,
              nsErr.domain == ASWebAuthenticationSessionErrorDomain,
              nsErr.code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
-            invoke.reject("已取消 Cue 系统浏览器登录")
+            invoke.reject("已取消系统浏览器登录")
             return
           }
           invoke.reject("系统浏览器登录失败: \(error?.localizedDescription ?? "未知错误")")

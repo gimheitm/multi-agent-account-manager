@@ -1,6 +1,6 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
-  now_ms, AccountRecord, CueDirectChatRecord, ExternalAgentRecord, GroupChatRecord,
+  now_ms, AccountRecord, DirectChatRecord, ExternalAgentRecord, GroupChatRecord,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -47,7 +47,7 @@ pub struct SyncBundlePayload {
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
-  pub cue_direct_chats: Vec<CueDirectChatRecord>,
+  pub direct_chats: Vec<DirectChatRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1318,7 +1318,7 @@ mod tests {
       account_cookies: cookies,
       group_chats: Vec::new(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      direct_chats: Vec::new(),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
