@@ -1038,7 +1038,9 @@ body,
 
 /* 悬停才出现的操作按钮平时不占宽：opacity: 0 只是看不见，位置还占着，
    6 个按钮白白吃掉约 120px，名字只能显示三四个字。收起时宽压到 0，
-   名字就能用到整行宽；悬停/激活时再滑出来（宽与透明度同速过渡）。 */
+   名字就能用到整行宽；悬停/获得焦点时再滑出来（宽与透明度同速过渡）。
+   注意：选中（.active）不再算展开条件——之前选中卡片常驻展开所有按钮，
+   名字照样被挤到只剩三四个字；现在选中只留绿框，按钮只在鼠标悬停上来时出现。 */
 .row-ops > .action-icon-btn:not(.copy-cookie-btn),
 .row-ops > .reorder-stack {
   width: 0;
@@ -1050,16 +1052,16 @@ body,
   transition: width 0.14s ease, opacity 0.14s ease;
 }
 
-.account-row:is(:hover, :focus-within, .active) .row-ops > .action-icon-btn,
-.account-row:is(:hover, :focus-within, .active) .row-ops > .reorder-stack {
+.account-row:is(:hover, :focus-within) .row-ops > .action-icon-btn,
+.account-row:is(:hover, :focus-within) .row-ops > .reorder-stack {
   opacity: 1;
 }
 
-.account-row:is(:hover, :focus-within, .active) .row-ops > .action-icon-btn:not(.copy-cookie-btn) {
+.account-row:is(:hover, :focus-within) .row-ops > .action-icon-btn:not(.copy-cookie-btn) {
   width: 24px;
 }
 
-.account-row:is(:hover, :focus-within, .active) .row-ops > .reorder-stack {
+.account-row:is(:hover, :focus-within) .row-ops > .reorder-stack {
   width: 18px;
 }
 
