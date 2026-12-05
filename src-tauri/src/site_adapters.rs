@@ -184,38 +184,6 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       async_agent: true,
     },
     SiteAdapterConfig {
-      id: "dot".to_string(),
-      name: "ChatGPT · Dot".to_string(),
-      host_patterns: svec(&["chatgpt.com", "*.chatgpt.com"]),
-      composer_selectors: svec(&[
-        "#prompt-textarea",
-        "textarea[data-id]",
-        "div[contenteditable=\"true\"][id=\"prompt-textarea\"]",
-        "textarea",
-      ]),
-      send_button_selectors: svec(&[
-        "button[data-testid=\"send-button\"]",
-        "button[aria-label*=\"Send\" i]",
-        "button[type=\"submit\"]",
-      ]),
-      stop_button_selectors: svec(&[
-        "button[data-testid=\"stop-button\"]",
-        "button[aria-label*=\"Stop\" i]",
-      ]),
-      message_list_selectors: svec(&["main", "[role=\"main\"]"]),
-      assistant_message_selectors: svec(&[
-        "[data-message-author-role=\"assistant\"]",
-        "[data-testid*=\"conversation-turn\" i]",
-      ]),
-      new_chat_selectors: svec(&["a[href=\"/dots\"]", "button[aria-label*=\"New\" i]"]),
-      new_chat_url: Some("https://chatgpt.com/dots".to_string()),
-      thread_url_patterns: svec(&["/dots/", "/c/"]),
-      transient_status_words: svec(&["Thinking", "Working", "Searching", "正在思考"]),
-      chat_api_patterns: svec(&["/grpc", "/backend-api/", "/api/auth/session"]),
-      prefer_enter_submit: true,
-      async_agent: true,
-    },
-    SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),
       host_patterns: svec(&["*"]),

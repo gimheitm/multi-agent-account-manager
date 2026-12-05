@@ -14,97 +14,49 @@ const POOL_COOLDOWN: Duration = Duration::from_secs(60);
 
 static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, url::Url>>> = OnceLock::new();
 
-pub fn hash_pool_node_index(account_uuid: &str, len: usize) -> usize {
-  if len == 0 {
-    return 0;
-  }
-  let mut hash: u64 = 14695981039346656037;
-  for b in account_uuid.as_bytes() {
-    hash ^= *b as u64;
-    hash = hash.wrapping_mul(1099511628211);
-  }
-  (hash as usize) % len
-}
-
 #[derive(Debug, Clone)]
 pub struct PoolRouteState {
   pub pool_id: String,
   pub proxies: Vec<url::Url>,
   pub pinned_index: usize,
-  pub manual_pinned: bool,
   pub fail_counts: Vec<u8>,
   pub cooldown_until: Vec<Option<Instant>>,
 }
 
 impl PoolRouteState {
-  fn new(
-    account_uuid: &str,
-    pool_id: &str,
-    proxies: Vec<url::Url>,
-    preferred_index: Option<usize>,
-  ) -> Self {
-    let manual_pinned = preferred_index.is_some_and(|i| i < proxies.len());
-    let pinned_index = match preferred_index {
-      Some(idx) if idx < proxies.len() => idx,
-      _ => hash_pool_node_index(account_uuid, proxies.len()),
-    };
+  fn new(account_uuid: &str, pool_id: &str, proxies: Vec<url::Url>) -> Self {
+    let len = proxies.len().max(1);
+    let mut hash: u64 = 14695981039346656037;
+    for b in account_uuid.as_bytes() {
+      hash ^= *b as u64;
+      hash = hash.wrapping_mul(1099511628211);
+    }
+    let pinned_index = (hash as usize) % len;
     Self {
       pool_id: pool_id.to_string(),
       fail_counts: vec![0; proxies.len()],
       cooldown_until: vec![None; proxies.len()],
       proxies,
       pinned_index,
-      manual_pinned,
     }
   }
 
-  fn update_proxies(
-    &mut self,
-    account_uuid: Option<&str>,
-    pool_id: &str,
-    new_proxies: Vec<url::Url>,
-    preferred_index: Option<Option<usize>>,
-  ) {
-    let pool_changed = self.pool_id != pool_id;
+  fn update_proxies(&mut self, pool_id: &str, new_proxies: Vec<url::Url>) {
     self.pool_id = pool_id.to_string();
     let prev_pinned_url = self.proxies.get(self.pinned_index).map(|u| u.as_str().to_string());
-    let (new_pinned, next_manual) = match preferred_index {
-      Some(Some(idx)) if idx < new_proxies.len() => (idx, true),
-      Some(Some(_)) => (hash_pool_node_index(account_uuid.unwrap_or_default(), new_proxies.len()), false),
-      Some(None) => {
-        if self.manual_pinned || pool_changed {
-          (hash_pool_node_index(account_uuid.unwrap_or_default(), new_proxies.len()), false)
+    let new_pinned = prev_pinned_url
+      .and_then(|prev| new_proxies.iter().position(|u| u.as_str() == prev))
+      .unwrap_or_else(|| {
+        if new_proxies.is_empty() {
+          0
         } else {
-          let kept = prev_pinned_url
-            .and_then(|prev| new_proxies.iter().position(|u| u.as_str() == prev))
-            .unwrap_or_else(|| {
-              if new_proxies.is_empty() {
-                0
-              } else {
-                self.pinned_index % new_proxies.len()
-              }
-            });
-          (kept, false)
+          self.pinned_index % new_proxies.len()
         }
-      }
-      None => {
-        let kept = prev_pinned_url
-          .and_then(|prev| new_proxies.iter().position(|u| u.as_str() == prev))
-          .unwrap_or_else(|| {
-            if new_proxies.is_empty() {
-              0
-            } else {
-              self.pinned_index % new_proxies.len()
-            }
-          });
-        (kept, self.manual_pinned)
-      }
-    };
+      });
     self.fail_counts = vec![0; new_proxies.len()];
     self.cooldown_until = vec![None; new_proxies.len()];
     self.proxies = new_proxies;
     self.pinned_index = new_pinned;
-    self.manual_pinned = next_manual;
   }
 
   fn candidate_indices(&mut self) -> Vec<usize> {
@@ -152,7 +104,6 @@ pub fn resolve_pool_http_proxy(
   account_uuid: &str,
   pool_id: &str,
   proxies: Vec<url::Url>,
-  preferred_index: Option<usize>,
 ) -> Result<url::Url, String> {
   if proxies.is_empty() {
     return Err("代理池内没有可用节点，已阻止直连".to_string());
@@ -162,14 +113,13 @@ pub fn resolve_pool_http_proxy(
   if let Some((local_url, state_arc)) = guard.get(account_uuid) {
     let url_clone = local_url.clone();
     let pid = pool_id.to_string();
-    let uuid_owned = account_uuid.to_string();
     match state_arc.try_write() {
-      Ok(mut w) => w.update_proxies(Some(&uuid_owned), &pid, proxies, Some(preferred_index)),
+      Ok(mut w) => w.update_proxies(&pid, proxies),
       Err(_) => {
         let state_clone = Arc::clone(state_arc);
         tauri::async_runtime::spawn(async move {
           let mut w = state_clone.write().await;
-          w.update_proxies(Some(&uuid_owned), &pid, proxies, Some(preferred_index));
+          w.update_proxies(&pid, proxies);
         });
       }
     }
@@ -187,12 +137,7 @@ pub fn resolve_pool_http_proxy(
   let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
     .map_err(|e| format!("生成代理池地址失败: {e}"))?;
 
-  let state_arc = Arc::new(RwLock::new(PoolRouteState::new(
-    account_uuid,
-    pool_id,
-    proxies,
-    preferred_index,
-  )));
+  let state_arc = Arc::new(RwLock::new(PoolRouteState::new(account_uuid, pool_id, proxies)));
   let state_for_task = Arc::clone(&state_arc);
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
@@ -268,7 +213,7 @@ pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url]) {
     match state_arc.try_write() {
       Ok(mut w) => {
         if w.pool_id == pid {
-          w.update_proxies(None, &pid, list, None);
+          w.update_proxies(&pid, list);
         }
       }
       Err(_) => {
@@ -276,7 +221,7 @@ pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url]) {
         tauri::async_runtime::spawn(async move {
           let mut w = state_clone.write().await;
           if w.pool_id == pid {
-            w.update_proxies(None, &pid, list, None);
+            w.update_proxies(&pid, list);
           }
         });
       }
@@ -829,7 +774,6 @@ mod tests {
       "acc-pool-test",
       "pool-1",
       vec![dead_url.clone(), live_url],
-      None,
     )
     .unwrap();
 
@@ -857,19 +801,5 @@ mod tests {
       .unwrap();
     let (fail_resp, fail_end) = read_http_head(&mut blocked_stream).await.unwrap();
     assert!(std::str::from_utf8(&fail_resp[..fail_end]).unwrap().contains("502"));
-  }
-
-  #[tokio::test]
-  async fn pool_router_respects_preferred_index_pinning() {
-    let url_a = url::Url::parse("socks5://127.0.0.1:19001").unwrap();
-    let url_b = url::Url::parse("socks5://127.0.0.1:19002").unwrap();
-    let mut st = PoolRouteState::new("acc-pin", "pool-pin", vec![url_a.clone(), url_b.clone()], Some(1));
-    assert_eq!(st.pinned_index, 1);
-    assert!(st.manual_pinned);
-    assert_eq!(st.candidate_indices().first().copied(), Some(1));
-
-    st.update_proxies(Some("acc-pin"), "pool-pin", vec![url_a, url_b], Some(Some(0)));
-    assert_eq!(st.pinned_index, 0);
-    assert!(st.manual_pinned);
   }
 }
