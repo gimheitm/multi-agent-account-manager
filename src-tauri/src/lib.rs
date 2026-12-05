@@ -1236,10 +1236,17 @@ pub fn run() {
         let (init_w, init_h) = restored_state
           .map(|s| (s.width, s.height))
           .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
+        // Paint the window itself in the light-theme UI color (#f5f5f5, the
+        // stage header bg; rail/list/stage all sit in the #ececec-#f7f7f7
+        // range) so a maximized relaunch does not flash a black frame
+        // around the manager webview before the first layout pass.
+        // Dark-theme users still see a light flash here, same as the
+        // previous white default, so no regression.
         let mut main_window_builder = tauri::window::WindowBuilder::new(app, "main")
           .title(APP_TITLE)
           .inner_size(init_w, init_h)
-          .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+          .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+          .background_color(tauri::window::Color(245, 245, 245, 255));
         if let Some(state) = restored_state {
           main_window_builder = main_window_builder.position(state.x, state.y);
           if state.maximized {
@@ -1254,8 +1261,14 @@ pub fn run() {
         let main_window_builder = main_window_builder.decorations(false);
         let main_window = main_window_builder.build()?;
 
+        // Same color for the webview itself (WebView2 default background):
+        // without it the window flashes stark white until index.html
+        // paints, which against a black desktop reads as a white-black
+        // flash. The black around the rect in the screenshots is the
+        // desktop wallpaper, not the app; the white rect is the webview.
         let manager_builder =
           tauri::webview::WebviewBuilder::new("manager", tauri::WebviewUrl::App("index.html".into()))
+            .background_color(tauri::window::Color(245, 245, 245, 255))
             .disable_drag_drop_handler()
             .on_navigation(|url| {
               url.scheme() == "tauri"
@@ -1264,11 +1277,13 @@ pub fn run() {
             });
 
         // Size the child from the live window, not the saved restore rect:
-        // when restoring maximized, build() already maximized the window,
-        // so the restore rect (e.g. 1240x800) is smaller than the window and
-        // the manager webview would float in a black frame until the
-        // post-build layout pass resizes it. That is the white-rect-on-black
-        // flash seen on a maximized relaunch. Falls back to the restore rect
+        // when restoring maximized the window ends up maximized, so the
+        // restore rect (e.g. 1240x800) is smaller than the window and the
+        // manager webview would float in a frame until the post-build
+        // layout pass resizes it. This read is best-effort only: tao
+        // applies the maximize asynchronously, so inner_size() here can
+        // still return the restore size; the post-build recompute below
+        // is what guarantees the fill. Falls back to the restore rect
         // if the live size cannot be read.
         let (child_w, child_h) =
           match (main_window.inner_size(), main_window.scale_factor()) {
