@@ -182,7 +182,7 @@ where
   F: FnMut(String),
 {
   let endpoint = build_openai_endpoint(&agent.base_url);
-  let client = crate::platform::new_reqwest_client_builder()
+  let client = reqwest::Client::builder()
     .connect_timeout(Duration::from_secs(15))
     .timeout(Duration::from_secs(120))
     .build()

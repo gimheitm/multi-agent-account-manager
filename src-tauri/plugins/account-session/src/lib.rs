@@ -84,12 +84,6 @@ pub enum MobileSessionEvent {
     switch_seq: u64,
     view_instance_id: u64,
     reason: String,
-    #[serde(default)]
-    url: Option<String>,
-  },
-  #[serde(rename_all = "camelCase")]
-  OAuthCallback {
-    url: String,
   },
   #[serde(rename_all = "camelCase")]
   RecreateRequested {
@@ -160,20 +154,6 @@ pub async fn subscribe_events(
     .await
     .map(|_| ())
     .map_err(|e| e.to_string())
-}
-
-#[cfg(mobile)]
-pub async fn set_ui_language(app: &AppHandle, english: bool) -> Result<(), String> {
-  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
-  bridge
-    .0
-    .run_mobile_plugin_async::<serde_json::Value>(
-      "setUiLanguage",
-      serde_json::json!({ "english": english }),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|err| err.to_string())
 }
 
 #[cfg(mobile)]
@@ -351,20 +331,6 @@ pub async fn open_external_url(app: &AppHandle, url: &str) -> Result<(), String>
     .0
     .run_mobile_plugin_async::<serde_json::Value>(
       "openExternalUrl",
-      serde_json::json!({ "url": url }),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
-#[cfg(target_os = "android")]
-pub async fn open_auth_tab(app: &AppHandle, url: &str) -> Result<(), String> {
-  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
-  bridge
-    .0
-    .run_mobile_plugin_async::<serde_json::Value>(
-      "openAuthTab",
       serde_json::json!({ "url": url }),
     )
     .await

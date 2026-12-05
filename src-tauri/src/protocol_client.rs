@@ -37,17 +37,25 @@ pub struct ProtocolReply {
   pub thread_url: Option<String>,
 }
 
-pub fn build_fresh_protocol_http_client(
+pub fn build_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-  let mut builder = crate::platform::new_reqwest_client_builder()
+  let cache_key = (
+    proxy_url.map(|u| u.as_str().to_string()).unwrap_or_default(),
+    timeout_secs,
+  );
+  let cache = PROTOCOL_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(guard) = cache.lock() {
+    if let Some(existing) = guard.get(&cache_key) {
+      return Ok(existing.clone());
+    }
+  }
+
+  let mut builder = reqwest::Client::builder()
     .user_agent(CHROME_UA)
     .connect_timeout(Duration::from_secs(10))
-    .timeout(Duration::from_secs(timeout_secs))
-    .pool_idle_timeout(Duration::from_secs(30))
-    .pool_max_idle_per_host(4)
-    .tcp_keepalive(Duration::from_secs(30));
+    .timeout(Duration::from_secs(timeout_secs));
 
   if let Some(upstream) = proxy_url {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
@@ -56,75 +64,9 @@ pub fn build_fresh_protocol_http_client(
     builder = builder.proxy(proxy);
   }
 
-  builder
+  let built = builder
     .build()
-    .map_err(|e| format!("初始化协议 HTTP 客户端失败: {e}"))
-}
-
-pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
-  let Some(upstream) = proxy_url else {
-    return;
-  };
-  let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream).ok();
-  if let Some(cache) = PROTOCOL_CLIENT_CACHE.get() {
-    if let Ok(mut guard) = cache.lock() {
-      guard.retain(|(k, _), _| {
-        k != upstream.as_str() && effective.as_ref().is_none_or(|e| k != e.as_str())
-      });
-    }
-  }
-}
-
-pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) -> Option<&'static str> {
-  let lower = chain.to_ascii_lowercase();
-  if lower.contains("503") || lower.contains("tunnel") {
-    Some("代理隧道不可用，请检查账号代理或系统代理节点")
-  } else if lower.contains("407") {
-    Some("代理认证失败 (HTTP 407)")
-  } else if is_timeout || lower.contains("timed out") || lower.contains("timeout") {
-    Some("连接超时")
-  } else if is_connect {
-    Some("网络连接失败，请检查代理或网络")
-  } else {
-    None
-  }
-}
-
-pub fn format_reqwest_error(err: &reqwest::Error) -> String {
-  use std::error::Error as _;
-  let mut parts = vec![err.to_string()];
-  let mut cur = err.source();
-  while let Some(src) = cur {
-    let s = src.to_string();
-    if !parts.last().is_some_and(|p| p == &s) {
-      parts.push(s);
-    }
-    cur = src.source();
-  }
-  let chain = parts.join(": ");
-  match classify_transport_hint(&chain, err.is_timeout(), err.is_connect()) {
-    Some(hint) => format!("{hint} ({chain})"),
-    None => chain,
-  }
-}
-
-pub fn build_protocol_http_client(
-  proxy_url: Option<&url::Url>,
-  timeout_secs: u64,
-) -> Result<reqwest::Client, String> {
-  let Some(upstream) = proxy_url else {
-    return build_fresh_protocol_http_client(None, timeout_secs);
-  };
-  let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
-  let cache_key = (effective.as_str().to_string(), timeout_secs);
-  let cache = PROTOCOL_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-  if let Ok(guard) = cache.lock() {
-    if let Some(existing) = guard.get(&cache_key) {
-      return Ok(existing.clone());
-    }
-  }
-
-  let built = build_fresh_protocol_http_client(Some(upstream), timeout_secs)?;
+    .map_err(|e| format!("初始化协议 HTTP 客户端失败: {e}"))?;
   if let Ok(mut guard) = cache.lock() {
     if guard.len() > 32 {
       guard.clear();
@@ -227,26 +169,5 @@ mod tests {
     assert_eq!(list[0].kind, "image");
     assert_eq!(list[0].url, "https://cdn.example.com/a.png");
     assert_eq!(list[1].kind, "video");
-  }
-
-  #[test]
-  fn classify_transport_hint_identifies_proxy_tunnel_and_timeout() {
-    assert_eq!(
-      classify_transport_hint("hyper::Error(Connect, TunnelUnsuccessful): 503", false, true),
-      Some("代理隧道不可用，请检查账号代理或系统代理节点")
-    );
-    assert_eq!(
-      classify_transport_hint("proxy authentication required: 407", false, true),
-      Some("代理认证失败 (HTTP 407)")
-    );
-    assert_eq!(
-      classify_transport_hint("operation timed out", true, false),
-      Some("连接超时")
-    );
-    assert_eq!(
-      classify_transport_hint("connection refused", false, true),
-      Some("网络连接失败，请检查代理或网络")
-    );
-    assert_eq!(classify_transport_hint("unexpected eof", false, false), None);
   }
 }
