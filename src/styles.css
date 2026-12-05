@@ -6106,6 +6106,21 @@ body,
   gap: 12px;
 }
 
+/* Hark 账号使用时顶栏单独变深：只改顶栏这一行。变量作用域限在 header 元素内，
+   标题/药丸/按钮/窗口控制都吃 --wx-* 变量，所以整行一起变深；
+   侧栏、抽屉、内容区都不在 header 内，不受影响。底色取 Hark 网页的固定
+   背景色 #171d2f（Color(23,29,47,255)），切回别的账号自动恢复浅色。 */
+.wx-stage-header.is-hark {
+  --wx-header-bg: #171d2f;
+  --wx-border: #2b3454;
+  --wx-text: #e8eaf0;
+  --wx-text-sub: #9aa3b8;
+  --wx-text-muted: #7c86a0;
+  --wx-input-bg: rgba(255, 255, 255, 0.07);
+  --wx-card-bg: #232a42;
+  --wx-list-hover: rgba(255, 255, 255, 0.09);
+}
+
 .wx-stage-title-wrap {
   flex: 1;
   min-width: 0;

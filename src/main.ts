@@ -4319,7 +4319,7 @@ function renderDesktopStageArea(
       : `<span class="wx-stage-mode-pill webview">网页隔离</span>`;
     return `
       <main class="wx-stage wx-stage-webview">
-        <header class="wx-stage-header" data-wx-drag="1">
+        <header class="wx-stage-header${activeAcc.providerId === "hark" ? " is-hark" : ""}" data-wx-drag="1">
           <div class="wx-stage-title-wrap" data-wx-drag="1">
             ${renderDesktopPaneToggleGroup()}
             <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
