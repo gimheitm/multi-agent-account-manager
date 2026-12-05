@@ -58,9 +58,7 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
       - run: npm ci
-      - name: Fetch sing-box sidecar binaries
-        run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
-      - run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
+      - run: npm run tauri -- build ${{ matrix.build }} --ci
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'
         run: |
@@ -136,34 +134,11 @@ jobs:
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         run: |
-          ok=0
-          for attempt in 1 2 3; do
-            if npm run tauri -- android build --debug --apk --ci; then
-              ok=1
-              break
-            fi
-            echo "Android debug APK build failed on attempt $attempt, retrying..." >&2
-            sleep 20
-          done
-          if [ "$ok" -ne 1 ]; then
-            exit 1
-          fi
+          npm run tauri -- android build --debug --apk --ci
           cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk "$RUNNER_TEMP/account-manager-debug.apk"
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
-        run: |
-          ok=0
-          for attempt in 1 2 3; do
-            if npm run tauri -- android build --apk --ci; then
-              ok=1
-              break
-            fi
-            echo "Android release APK build failed on attempt $attempt, retrying..." >&2
-            sleep 20
-          done
-          if [ "$ok" -ne 1 ]; then
-            exit 1
-          fi
+        run: npm run tauri -- android build --apk --ci
       - name: Sign release APK
         if: env.APK_VARIANT == 'release'
         env:
@@ -196,7 +171,7 @@ jobs:
     timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
-      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -227,7 +202,7 @@ jobs:
 
   publish:
     name: Publish Release
-    needs: [desktop, android, ios]
+    needs: [desktop, ios]
     if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.android_variant == 'release')
     runs-on: ubuntu-24.04
     permissions:
@@ -247,10 +222,6 @@ jobs:
           path: ${{ runner.temp }}/artifacts/windows
       - uses: actions/download-artifact@v7
         with:
-          name: android-universal-release
-          path: ${{ runner.temp }}/artifacts/android
-      - uses: actions/download-artifact@v7
-        with:
           name: ios-unsigned-ipa
           path: ${{ runner.temp }}/artifacts/ios
       - name: Prepare release assets and latest.json
@@ -261,10 +232,9 @@ jobs:
           mac_tar=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.app.tar.gz' -type f | head -n 1)
           mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
           win_exe=$(find "$RUNNER_TEMP/artifacts/windows" -name '*-setup.exe' -type f | head -n 1)
-          android_apk=$(find "$RUNNER_TEMP/artifacts/android" -name '*-release.apk' -type f | head -n 1)
           ios_ipa=$(find "$RUNNER_TEMP/artifacts/ios" -name '*.ipa' -type f | head -n 1)
 
-          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ] || [ -z "$android_apk" ] || [ -z "$ios_ipa" ]; then
+          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ] || [ -z "$ios_ipa" ]; then
             echo "Missing required build artifact(s)" >&2
             exit 1
           fi
@@ -272,7 +242,6 @@ jobs:
           cp "$mac_tar" "$pub_dir/account-manager-macos-universal.app.tar.gz"
           cp "$mac_dmg" "$pub_dir/account-manager-macos-universal.dmg"
           cp "$win_exe" "$pub_dir/account-manager-windows-x64-setup.exe"
-          cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
           cp "$ios_ipa" "$pub_dir/account-manager-ios-unsigned.ipa"
 
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
@@ -288,8 +257,6 @@ jobs:
           mac_size=$(stat -c%s "$pub_dir/account-manager-macos-universal.app.tar.gz")
           win_sha=$(sha256sum "$pub_dir/account-manager-windows-x64-setup.exe" | awk '{print $1}')
           win_size=$(stat -c%s "$pub_dir/account-manager-windows-x64-setup.exe")
-          apk_sha=$(sha256sum "$pub_dir/account-manager-android-universal-release.apk" | awk '{print $1}')
-          apk_size=$(stat -c%s "$pub_dir/account-manager-android-universal-release.apk")
           ipa_sha=$(sha256sum "$pub_dir/account-manager-ios-unsigned.ipa" | awk '{print $1}')
           ipa_size=$(stat -c%s "$pub_dir/account-manager-ios-unsigned.ipa")
 
@@ -314,9 +281,6 @@ jobs:
             --arg win_url "${base_url}/account-manager-windows-x64-setup.exe" \
             --arg win_sha "$win_sha" \
             --argjson win_size "$win_size" \
-            --arg apk_url "${base_url}/account-manager-android-universal-release.apk" \
-            --arg apk_sha "$apk_sha" \
-            --argjson apk_size "$apk_size" \
             --arg ipa_url "${base_url}/account-manager-ios-unsigned.ipa" \
             --arg ipa_sha "$ipa_sha" \
             --argjson ipa_size "$ipa_size" \
@@ -338,12 +302,6 @@ jobs:
                   filename: "account-manager-windows-x64-setup.exe",
                   size: $win_size
                 },
-                android: {
-                  url: $apk_url,
-                  sha256: $apk_sha,
-                  filename: "account-manager-android-universal-release.apk",
-                  size: $apk_size
-                },
                 ios: {
                   url: $ipa_url,
                   sha256: $ipa_sha,
@@ -364,7 +322,6 @@ jobs:
             "$pub_dir/account-manager-macos-universal.app.tar.gz"
             "$pub_dir/account-manager-macos-universal.dmg"
             "$pub_dir/account-manager-windows-x64-setup.exe"
-            "$pub_dir/account-manager-android-universal-release.apk"
             "$pub_dir/account-manager-ios-unsigned.ipa"
             "$pub_dir/latest.json"
           )
