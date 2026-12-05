@@ -1,6 +1,6 @@
 [package]
 name = "multi-agent-account-manager"
-version = "0.5.0"
+version = "0.3.0-hybrid"
 edition = "2021"
 rust-version = "1.85"
 
@@ -16,7 +16,6 @@ tauri = { version = "=2.12.6", features = [] }
 tauri-plugin-account-session = { path = "plugins/account-session" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
 tokio = { version = "1", features = ["sync", "rt", "macros", "time", "net", "io-util"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
@@ -30,22 +29,17 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 if-addrs = "0.13"
 snow = "0.9"
 futures-util = "0.3"
-tauri-plugin-notification = "2.8.1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "=2.12.6", features = ["unstable", "tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2.3.2"
 open = "5"
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy", "json", "query", "gzip", "deflate"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy", "json", "query"] }
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "json", "query", "gzip", "deflate"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "json", "query"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
-
-[target.'cfg(target_os = "android")'.dependencies]
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-webpki-roots = "1"
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 arboard = { version = "3.6.1", default-features = false }
