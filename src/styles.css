@@ -5985,8 +5985,14 @@ body,
 /* v0.4.0 的 --wx-* 变量（取自 .desktop-shell.wx-desktop 规则），作用域改为
    v0.3.0 的 .desktop-shell；亮/暗两套，与 v0.3.0 :root 调色板并存不冲突。 */
 .desktop-shell {
+  --wx-rail-bg: #ececec;
+  --wx-rail-icon: #5c5c5c;
+  --wx-rail-hover: rgba(0, 0, 0, 0.055);
+  --wx-rail-hover-text: #111111;
+  --wx-rail-divider: #e0e0e0;
   --wx-list-bg: #f7f7f7;
   --wx-list-hover: #eaeaea;
+  --wx-list-active: #dedede;
   --wx-stage-bg: #f3f3f3;
   --wx-header-bg: #f5f5f5;
   --wx-drawer-bg: #f7f7f7;
@@ -6002,8 +6008,14 @@ body,
 }
 
 :root[data-theme="dark"] .desktop-shell {
+  --wx-rail-bg: #1c1c1c;
+  --wx-rail-icon: #8f8f8f;
+  --wx-rail-hover: rgba(255, 255, 255, 0.07);
+  --wx-rail-hover-text: #ffffff;
+  --wx-rail-divider: rgba(255, 255, 255, 0.08);
   --wx-list-bg: #1e1e1e;
   --wx-list-hover: #282828;
+  --wx-list-active: #313131;
   --wx-stage-bg: #111111;
   --wx-header-bg: #191919;
   --wx-drawer-bg: #191919;
@@ -6182,6 +6194,251 @@ body,
 
 .desktop-shell.is-windows .wx-drawer-corner-btn {
   right: 112px;
+}
+
+/* ---- 左栏视觉对齐到 v0.4.0 顶栏（hybrid-v0.3.0）----
+   只改左栏（.service-rail / .middle-column）与群聊头/直连头（.group-chat-header /
+   .direct-header）的视觉：底色、边框、文字色、圆角、字号、悬停/选中态全部取
+   上方 --wx-* 变量，与 .wx-stage-header 同一套设计语言；亮/暗两套主题由变量
+   自动切换。结构、总宽 380px、折叠/缩放逻辑一律不动。
+   层叠说明：本块在文件靠后位置，选择器长度都按上方 v0.3.0 规则与深色覆盖
+   规则取齐（深色规则靠“后出现”平局胜出），因此不再另写深色副本。
+   两处有意的取舍：(1) 账号行的额度提醒（alert-* / logged-out / switching）
+   与副标题的额度色（quota-low / quota-empty / loading-text）是功能状态色，
+   保持原样不参与对齐；(2) 群聊头的成员条（.group-member-bar）在 v0.4.0 桌面
+   端本来就不渲染，压到 52px 时在桌面端隐藏，移动端（.mobile-shell）不受
+   影响，成员仍可从左栏账号列表进入；“+ 创建群聊”蓝色主按钮保持原样。 */
+.desktop-shell .service-rail {
+  background: var(--wx-rail-bg);
+  border-right: 1px solid var(--wx-border);
+  padding: 6px 6px 10px;
+  gap: 8px;
+}
+
+.desktop-shell .rail-divider {
+  background: var(--wx-rail-divider);
+}
+
+.desktop-shell .rail-brand-img {
+  border-radius: 8px;
+}
+
+.desktop-shell .rail-btn {
+  width: 52px;
+  padding: 8px 4px;
+  gap: 3px;
+  border-radius: 8px;
+  color: var(--wx-rail-icon);
+}
+
+.desktop-shell .rail-btn:hover {
+  background: var(--wx-rail-hover);
+  color: var(--wx-rail-hover-text);
+}
+
+.desktop-shell .rail-btn.active {
+  background: rgba(7, 193, 96, 0.12);
+  color: var(--wx-accent);
+}
+
+.desktop-shell .rail-btn.active::before {
+  display: none;
+}
+
+.desktop-shell .rail-label {
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.desktop-shell .service-rail .rail-logo-box {
+  background: var(--wx-card-bg);
+  border: 1px solid var(--wx-border);
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.desktop-shell .service-rail .rail-btn.active .rail-logo-box {
+  border-color: var(--wx-accent);
+  box-shadow: none;
+}
+
+.desktop-shell .service-rail .rail-pending-tag {
+  background: var(--wx-input-bg);
+  color: var(--wx-text-sub);
+}
+
+.desktop-shell .middle-column {
+  background: var(--wx-list-bg);
+  border-right: 1px solid var(--wx-border);
+}
+
+.desktop-shell .column-header {
+  height: 52px;
+  min-height: 52px;
+  padding: 0 12px 0 14px;
+  background: var(--wx-list-bg);
+  border-bottom: 1px solid var(--wx-border);
+}
+
+.desktop-shell .provider-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--wx-text);
+}
+
+.desktop-shell .middle-column .count-badge,
+.desktop-shell .middle-column .status-pill {
+  background: var(--wx-input-bg);
+  color: var(--wx-text-sub);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.desktop-shell .middle-column .ghost-icon-btn,
+.desktop-shell .middle-column .icon-btn:not(.primary) {
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid var(--wx-border);
+  background: var(--wx-card-bg);
+  color: var(--wx-text-sub);
+  font-size: 12px;
+}
+
+.desktop-shell .middle-column .ghost-icon-btn:hover,
+.desktop-shell .middle-column .icon-btn:not(.primary):hover {
+  color: var(--wx-accent);
+  border-color: var(--wx-accent);
+  background: var(--wx-card-bg);
+}
+
+.desktop-shell .list-toolbar {
+  background: var(--wx-list-bg);
+  border-bottom: 1px solid var(--wx-border);
+}
+
+.desktop-shell .toolbar-chip {
+  background: var(--wx-input-bg);
+  border: 1px solid var(--wx-border);
+  color: var(--wx-text-sub);
+  border-radius: 6px;
+}
+
+.desktop-shell .toolbar-chip:hover {
+  background: var(--wx-list-hover);
+  color: var(--wx-text);
+  border-color: var(--wx-border);
+}
+
+.desktop-shell .account-row:not(.alert-extra):not(.alert-low):not(.alert-critical):not(.logged-out):not(.switching) {
+  background: var(--wx-card-bg);
+  border: 1px solid var(--wx-border);
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.desktop-shell .account-row:not(.alert-extra):not(.alert-low):not(.alert-critical):not(.logged-out):not(.switching):hover {
+  background: var(--wx-list-hover);
+  border-color: var(--wx-border);
+  box-shadow: none;
+}
+
+.desktop-shell .account-row:not(.alert-extra):not(.alert-low):not(.alert-critical):not(.logged-out):not(.switching).active {
+  background: var(--wx-list-active);
+  border-color: var(--wx-accent);
+  box-shadow: none;
+}
+
+.desktop-shell .middle-column .avatar,
+.desktop-shell .middle-column .avatar-photo {
+  border-radius: 6px;
+}
+
+.desktop-shell .middle-column .account-alias {
+  font-weight: 600;
+  color: var(--wx-text);
+}
+
+.desktop-shell .middle-column .account-sub:not(.quota-low):not(.quota-empty):not(.loading-text) {
+  color: var(--wx-text-sub);
+}
+
+/* 群聊头 / 直连头压到 52px 单行，与顶栏等高（v0.4.0 .wx-desktop 的做法）。
+   padding-right 不动，仍沿用上方 52px / Windows 152px 的避让规则。 */
+.desktop-shell .group-chat-header {
+  height: 52px;
+  min-height: 52px;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-left: 16px;
+  overflow: hidden;
+  background: var(--wx-header-bg);
+  border-bottom: 1px solid var(--wx-border);
+}
+
+.desktop-shell .group-chat-header .group-member-bar {
+  display: none;
+}
+
+.desktop-shell .group-chat-header .group-chat-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--wx-text);
+}
+
+.desktop-shell .group-chat-header .count-badge {
+  background: var(--wx-input-bg);
+  color: var(--wx-text-sub);
+  padding: 2px 7px;
+}
+
+.desktop-shell .group-chat-header .group-header-actions {
+  gap: 6px;
+}
+
+.desktop-shell .group-chat-header .group-header-actions .btn:not(.primary):not(.danger):not(.danger-outline) {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--wx-border);
+  background: var(--wx-card-bg);
+  color: var(--wx-text-sub);
+  font-size: 12px;
+}
+
+.desktop-shell .group-chat-header .group-header-actions .btn:not(.primary):not(.danger):not(.danger-outline):hover {
+  color: var(--wx-accent);
+  border-color: var(--wx-accent);
+  background: var(--wx-card-bg);
+}
+
+.desktop-shell .group-chat-header .direct-title-row {
+  flex-wrap: nowrap;
+}
+
+.desktop-shell .group-chat-header .direct-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--wx-text);
+}
+
+.desktop-shell .group-chat-header .direct-sub {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  color: var(--wx-text-sub);
+}
+
+.desktop-shell .group-chat-header .direct-actions {
+  flex-wrap: nowrap;
+}
+
+.desktop-shell .group-chat-header .direct-avatar,
+.desktop-shell .group-chat-header .direct-logo {
+  border-radius: 6px;
 }
 
 /* ---- 顶栏小件：在线状态点、协议/网页切换、限额切号 ---- */
