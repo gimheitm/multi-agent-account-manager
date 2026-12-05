@@ -6035,9 +6035,25 @@ body,
   width: min(max(calc(var(--left-pane-w, 380px) - 68px), 0px), calc(100% - 68px));
 }
 
-.desktop-shell.is-left-collapsed .service-rail,
+/* 收起时 rail / middle-column 用 v0.4.0 的做法（宽、flex-basis、内边距动画到 0，
+   配合 .wx-layout-animating 的 0.15s 过渡平滑滑出/滑入），不用 display: none——
+   display 不可动画，收起会瞬间消失、展开时 rail 瞬间弹出，看起来就是卡顿。
+   注意 rail 基础样式有 min-width: 68px，这里必须一并压到 0 否则宽缩不下去。 */
+.desktop-shell.is-left-collapsed .service-rail {
+  width: 0;
+  min-width: 0;
+  flex: 0 0 0px;
+  padding: 0;
+  border-right-width: 0;
+  overflow: hidden;
+}
+
 .desktop-shell.is-left-collapsed .middle-column {
-  display: none;
+  width: 0;
+  min-width: 0;
+  flex: 0 0 0px;
+  border-right-width: 0;
+  overflow: hidden;
 }
 
 /* ---- 舞台与 52px 顶栏（v0.4.0 .wx-stage* 原样，.wx-desktop 选择器改为 .desktop-shell） ---- */
