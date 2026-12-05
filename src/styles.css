@@ -1036,10 +1036,18 @@ body,
   flex-shrink: 0;
 }
 
+/* 悬停才出现的操作按钮平时不占宽：opacity: 0 只是看不见，位置还占着，
+   6 个按钮白白吃掉约 120px，名字只能显示三四个字。收起时宽压到 0，
+   名字就能用到整行宽；悬停/激活时再滑出来（宽与透明度同速过渡）。 */
 .row-ops > .action-icon-btn:not(.copy-cookie-btn),
 .row-ops > .reorder-stack {
+  width: 0;
+  min-width: 0;
+  padding: 0;
+  border-width: 0;
+  overflow: hidden;
   opacity: 0;
-  transition: opacity 0.14s ease;
+  transition: width 0.14s ease, opacity 0.14s ease;
 }
 
 .account-row:is(:hover, :focus-within, .active) .row-ops > .action-icon-btn,
@@ -1047,10 +1055,24 @@ body,
   opacity: 1;
 }
 
+.account-row:is(:hover, :focus-within, .active) .row-ops > .action-icon-btn:not(.copy-cookie-btn) {
+  width: 24px;
+}
+
+.account-row:is(:hover, :focus-within, .active) .row-ops > .reorder-stack {
+  width: 18px;
+}
+
 @media (hover: none) {
   .row-ops > .action-icon-btn:not(.copy-cookie-btn),
   .row-ops > .reorder-stack {
     opacity: 1;
+  }
+  .row-ops > .action-icon-btn:not(.copy-cookie-btn) {
+    width: 24px;
+  }
+  .row-ops > .reorder-stack {
+    width: 18px;
   }
 }
 
