@@ -2812,28 +2812,43 @@ function renderAccountRowHtml(
     compactSubHtml = `<div class="account-sub auth-logged-out"><span class="auth-dot-inline"></span><span class="quota-label-text">${loginHint}</span></div>`;
   } else if (hasPageError) {
     compactSubHtml = `<div class="account-sub auth-page-error"><span class="auth-dot-inline error"></span><span class="quota-label-text">${escapeHtml(pageError!)}</span><button class="inline-relogin-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">清理重登</button></div>`;
-  } else if (!hasDetail) {
+  }
+
+  // 卡片体：有明细时用详情面板；无明细时也按同一骨架渲染（额度条 + 百分比 + 文案行），
+  // 不退回迷你行，这样每张卡形状一致，明细同步到后直接补全，不跳变。
+  let cardBodyHtml = "";
+  if (!isLoggedOut && !hasPageError && acc.quotaDetail) {
+    cardBodyHtml = renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted);
+  } else if (!isLoggedOut && !hasPageError && !switching) {
     const fallbackLabel = acc.autoAlias
       ? "登录后自动同步额度"
       : "正在同步额度明细…";
     const quotaLabel = acc.quotaText ?? fallbackLabel;
+    const pct =
+      typeof acc.quotaPercent === "number"
+        ? Math.max(0, Math.min(100, acc.quotaPercent))
+        : null;
     const isEmpty =
       acc.quotaPercent === 0 || Boolean(acc.quotaText?.includes("用尽"));
     const isLow =
       !isEmpty &&
       ((typeof acc.quotaPercent === "number" && acc.quotaPercent <= 20) ||
         Boolean(acc.quotaText?.includes("偏低")));
-    const subClass = isEmpty
-      ? "account-sub quota-empty"
-      : isLow
-        ? "account-sub quota-low"
-        : "account-sub";
+    const statusCls = isEmpty ? "critical" : isLow ? "low" : "";
     const barHtml =
-      typeof acc.quotaPercent === "number"
-        ? `<span class="mini-quota-track"><span class="mini-quota-fill ${isEmpty ? "empty" : isLow ? "low" : ""}" style="width:${Math.max(0, Math.min(100, acc.quotaPercent))}%"></span></span>`
-        : "";
-    compactSubHtml = `<div class="${subClass}">${barHtml}<span class="quota-label-text">${escapeHtml(quotaLabel)}</span></div>`;
+      pct !== null
+        ? `<div class="quota-bar-track ${statusCls}"><div class="quota-bar-fill ${statusCls} ${pct > 0 ? "has-fill" : ""}" style="width:${pct}%"></div></div>`
+        : `<div class="quota-compact-spacer"></div>`;
+    cardBodyHtml = `
+      <div class="quota-compact-main">
+        ${barHtml}
+        ${pct !== null ? `<span class="quota-val ${statusCls}">${pct}%</span>` : ""}
+      </div>
+      <div class="quota-compact-meta">
+        <span class="quota-sub-text">${escapeHtml(quotaLabel)}</span>
+      </div>`;
   }
+  const showCookieLine = cardBodyHtml !== "" && cookieInfo !== null;
 
   const rowClass = [
     "account-row",
@@ -2882,7 +2897,6 @@ function renderAccountRowHtml(
           </div>
           ${showManualAliasHint ? `<div class="alias-manual-hint"><span>未获取到邮箱</span><button class="inline-rename-link" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">手动改名</button></div>` : ""}
           ${compactSubHtml}
-          ${!hasDetail && !isLoggedOut && !hasPageError && !switching && cookieInfo ? `<div class="cookie-expiry-line inline ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
         </div>
         <div class="row-ops">
           ${canReorder ? `
@@ -2906,8 +2920,8 @@ function renderAccountRowHtml(
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="从本机移除" type="button">${ICON_TRASH}</button>
         </div>
       </div>
-      ${!isLoggedOut && !hasPageError && acc.quotaDetail ? renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted) : ""}
-      ${hasDetail && cookieInfo ? `<div class="cookie-expiry-line ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
+      ${cardBodyHtml}
+      ${showCookieLine ? `<div class="cookie-expiry-line ${cookieInfo!.tone}" title="${escapeHtml(cookieInfo!.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo!.shortText)}</span></div>` : ""}
     </div>
   `;
 }

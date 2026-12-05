@@ -472,12 +472,14 @@ body,
   border-radius: 999px;
 }
 
+/* 账号卡（旧版大卡片收紧版）：卡片内边距 9px 11px、间距 6px；头像 34px、额度条 6px、
+   名字 13.5px、额度数字 13px——比旧版卡片纵向小约 15%，信息一项不少。 */
 .account-row {
   display: flex;
   flex-direction: column;
-  padding: 7px 10px;
-  gap: 5px;
-  border-radius: 11px;
+  padding: 9px 11px;
+  gap: 6px;
+  border-radius: 10px;
   border: 1px solid #edf2f8;
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.02);
@@ -553,7 +555,7 @@ body,
 .account-header {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -582,6 +584,18 @@ body,
 .avatar.has-photo {
   background: #f8fafc;
   box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.06);
+}
+
+/* 账号卡头像按旧版卡片放大一档（30px → 34px） */
+.account-row .avatar-wrap,
+.account-row .avatar {
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+}
+
+.account-row .avatar {
+  font-size: 13px;
 }
 
 .avatar-photo {
@@ -641,7 +655,7 @@ body,
 }
 
 .account-alias {
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 620;
   color: var(--text-main);
   letter-spacing: -0.01em;
@@ -840,49 +854,16 @@ body,
   font-weight: 500;
 }
 
-.account-sub.quota-low {
-  color: #d97706;
-  font-weight: 500;
-}
-
-.account-sub.quota-empty {
-  color: var(--danger);
-  font-weight: 500;
-}
-
-.mini-quota-track {
-  width: 42px;
-  min-width: 42px;
-  height: 4px;
-  border-radius: 999px;
-  background: #e2e8f0;
-  overflow: hidden;
-}
-
-.mini-quota-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--primary);
-}
-
-.mini-quota-fill.low {
-  background: #f59e0b;
-}
-
-.mini-quota-fill.empty {
-  background: var(--danger);
-}
-
 .quota-compact-main {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
 }
 
 .quota-plan-label {
-  font-size: 11.5px;
-  font-weight: 560;
+  font-size: 12.5px;
+  font-weight: 600;
   color: #334155;
   white-space: nowrap;
   flex-shrink: 0;
@@ -905,8 +886,8 @@ body,
 }
 
 .quota-val {
-  font-size: 11.5px;
-  font-weight: 620;
+  font-size: 13px;
+  font-weight: 650;
   color: var(--primary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -929,12 +910,12 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 
 .quota-sub-text {
-  font-size: 11px;
+  font-size: 11.5px;
   color: #64748b;
   line-height: 1.25;
   white-space: nowrap;
@@ -943,10 +924,10 @@ body,
 }
 
 .quota-extra-pill {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 560;
   line-height: 1.3;
-  padding: 1.5px 6px;
+  padding: 2px 7px;
   border-radius: 999px;
   background: #eaf2ff;
   color: #0058c6;
@@ -976,7 +957,7 @@ body,
 .quota-bar-track {
   flex: 1;
   min-width: 36px;
-  height: 4px;
+  height: 6px;
   border-radius: 999px;
   background: #e4eaf3;
   overflow: hidden;
@@ -2775,8 +2756,7 @@ body,
   color: #93c5fd;
 }
 
-:root[data-theme="dark"] .quota-bar-track,
-:root[data-theme="dark"] .mini-quota-track {
+:root[data-theme="dark"] .quota-bar-track {
   background: #28334b;
 }
 
@@ -2872,24 +2852,18 @@ body,
   color: #93c5fd;
 }
 
+/* 卡片最后一行：Cookie 天数一直可见；旧版卡片没有分隔线，这里也不画虚线，靠卡片间距分隔 */
 .cookie-expiry-line {
   display: flex;
   align-items: center;
   gap: 5px;
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px dashed rgba(148, 163, 184, 0.26);
-  font-size: 11px;
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+  font-size: 11.5px;
   line-height: 1.25;
   font-variant-numeric: tabular-nums;
   color: var(--text-sub);
-}
-
-.cookie-expiry-line.inline {
-  margin-top: 3px;
-  padding-top: 0;
-  border-top: none;
-  font-size: 10.5px;
 }
 
 .cookie-expiry-dot {
@@ -6220,8 +6194,8 @@ body,
    层叠说明：本块在文件靠后位置，选择器长度都按上方 v0.3.0 规则与深色覆盖
    规则取齐（深色规则靠“后出现”平局胜出），因此不再另写深色副本。
    两处有意的取舍：(1) 账号行的额度提醒（alert-* / logged-out / switching）
-   与副标题的额度色（quota-low / quota-empty / loading-text）是功能状态色，
-   保持原样不参与对齐；(2) 群聊头的成员条（.group-member-bar）在 v0.4.0 桌面
+   与卡片体的额度状态色（.quota-val.low/.critical、.quota-bar-fill.low/.critical）
+   是功能状态色，保持原样不参与对齐；(2) 群聊头的成员条（.group-member-bar）在 v0.4.0 桌面
    端本来就不渲染，压到 52px 时在桌面端隐藏，移动端（.mobile-shell）不受
    影响，成员仍可从左栏账号列表进入；“+ 创建群聊”蓝色主按钮保持原样。 */
 .desktop-shell .service-rail {
@@ -6375,7 +6349,7 @@ body,
   color: var(--wx-text);
 }
 
-.desktop-shell .middle-column .account-sub:not(.quota-low):not(.quota-empty):not(.loading-text) {
+.desktop-shell .middle-column .account-sub:not(.loading-text) {
   color: var(--wx-text-sub);
 }
 
