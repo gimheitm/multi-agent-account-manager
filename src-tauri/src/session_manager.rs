@@ -6360,7 +6360,7 @@ impl SessionManager {
     webview: tauri::Webview,
     url: Url,
   ) -> Result<(String, platform::CookieExpirySummary), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let task = tauri::async_runtime::spawn_blocking(move || {
       let current_ms = now_ms();
       let cookies = webview
         .cookies_for_url(url)
@@ -6387,9 +6387,13 @@ impl SessionManager {
       let header = pairs.join("; ");
       let summary = platform::summarize_cookie_expiry(&metas, current_ms);
       Ok((header, summary))
-    })
-    .await
-    .map_err(|_| "读取账号 Cookie 中断".to_string())?
+    });
+    // v0.4.1 同款兜底：WebView2 读 Cookie 卡住时 6 秒超时返回干净错误，
+    // 而不是无限挂起拖住切号/同步（同文件 read_windows_cookie_specs_for_hosts 已有）。
+    tokio::time::timeout(std::time::Duration::from_secs(6), task)
+      .await
+      .map_err(|_| "读取账号 Cookie 超时".to_string())?
+      .map_err(|_| "读取账号 Cookie 中断".to_string())?
   }
 
   #[cfg(windows)]
@@ -13950,7 +13954,7 @@ impl SessionManager {
     }
 
     if let Some(av) = avatar_opt {
-      if av.starts_with("data:image/") && av.len() < 80_000 && target.avatar_url.as_ref() != Some(&av) {
+      if av.starts_with("data:image/") && av.len() < 480_000 && target.avatar_url.as_ref() != Some(&av) {
         target.avatar_url = Some(av);
         changed = true;
       }
