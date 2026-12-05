@@ -817,6 +817,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         }
         return;
       }
+      if (!isPrimaryHost) return;
       const tpGlobal = globalThis.TURBOPACK;
       if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return;
       window.__maamQuotaInflight = true;
@@ -1463,7 +1464,9 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
     const path = (location.pathname || '').toLowerCase();
     const isPrimary =
       host === 'muse.ai' || host.endsWith('.muse.ai') ||
-      host === 'app.hark.com' || host.endsWith('.hark.com');
+      host === 'app.hark.com' || host.endsWith('.hark.com') ||
+      host === 'doubao.com' || host.endsWith('.doubao.com') ||
+      host === 'todayai.cn' || host.endsWith('.todayai.cn');
     const isMetaAccountCenter = host === 'accountscenter.meta.com';
     const isExternalLoginHost =
       host === 'meta.com' || host.endsWith('.meta.com') ||
@@ -6927,6 +6930,9 @@ impl SessionManager {
       }
       locked.account_page_errors.remove(&key);
       locked.cookie_identity_hints.remove(&key);
+      if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.hark_browser_waiting_uuid = None;
+      }
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());
       }
@@ -9262,6 +9268,9 @@ impl SessionManager {
       locked.store.accounts[idx].cookie_session_only = false;
       locked.account_page_errors.remove(&key);
       locked.cookie_identity_hints.remove(&key);
+      if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.hark_browser_waiting_uuid = None;
+      }
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());
       }
