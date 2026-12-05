@@ -2,7 +2,7 @@
 set -euo pipefail
 
 unset HOMEBREW_ASK
-export IPHONEOS_DEPLOYMENT_TARGET="16.0"
+export IPHONEOS_DEPLOYMENT_TARGET="17.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -84,12 +84,6 @@ if "        NSCameraUsageDescription:" not in text:
         "        NSLocalNetworkUsageDescription: 用于局域网多端加密同步账号与登录态\n        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n",
         1,
     )
-if "        NSMicrophoneUsageDescription:" not in text:
-    text = text.replace(
-        "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n",
-        "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n",
-        1,
-    )
 if "        NSAppTransportSecurity:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
@@ -164,7 +158,7 @@ SKIP_TAURI_XCODE_SCRIPT=1 xcodebuild \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" \
   DEVELOPMENT_TEAM="" \
-  IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+  IPHONEOS_DEPLOYMENT_TARGET=17.0 \
   build
 
 APP_PATH="$(find "$BUILD_DIR" -maxdepth 1 -name '*.app' -print -quit)"
