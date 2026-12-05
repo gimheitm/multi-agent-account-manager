@@ -2978,10 +2978,11 @@ function renderAccountRowHtml(
               <button class="reorder-btn" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="下移" aria-label="下移" type="button" ${idx === totalCount - 1 ? "disabled" : ""}>▼</button>
             </div>
           ` : ""}
-          ${!isMobile ? `
-            <button class="action-icon-btn ${switching ? "spinning" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" title="强制刷新页面" type="button" ${switching ? "disabled" : ""}>${ICON_REFRESH}</button>
-          ` : ""}
-          ${(acc.providerId === "hark" || acc.providerId === "muse") && (acc.authState === "authenticated" || acc.lightweightChat) ? `
+          ${/* 侧栏不再放刷新按钮：桌面端顶栏已有“刷新网页”（同一 data-reload-uuid 绑定），
+                 详情抽屉里也有“刷新账号页面”；原来这个按钮只在桌面端渲染，删了无处可惜。
+                 轻量切换（⚡）桌面端也撤了：网页模式走顶栏的协议/网页切换，轻量模式
+                 有原生界面的“切回网页端”，抽屉里也有切换入口；只留给移动端（没有顶栏）。 */ ""}
+          ${isMobile && (acc.providerId === "hark" || acc.providerId === "muse") && (acc.authState === "authenticated" || acc.lightweightChat) ? `
             <button class="action-icon-btn lightweight-toggle-btn ${acc.lightweightChat ? "active" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="${acc.lightweightChat ? "1" : "0"}" title="${acc.lightweightChat ? "当前为原生轻量单聊，点击切回网页端" : "开启原生轻量单聊（省内存防遮挡）"}" aria-label="切换原生轻量单聊" type="button">${ICON_BOLT}</button>
           ` : ""}
           ${supportsCookieCopy ? `
