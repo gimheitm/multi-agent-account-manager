@@ -159,6 +159,10 @@ pub struct AccountRecord {
   pub timezone: Option<String>,
   #[serde(default)]
   pub avatar_url: Option<String>,
+  // 用户手动上传的自定义头像（仅 Hark 账号有上传入口）；平台探针只写 avatar_url，
+  // 永远不碰这个字段，所以自定义头像不会被同步覆盖。
+  #[serde(default)]
+  pub custom_avatar_url: Option<String>,
   #[serde(default)]
   pub quota_text: Option<String>,
   #[serde(default)]
@@ -573,6 +577,12 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty());
+      let custom_avatar_url = item_obj
+        .get("customAvatarUrl")
+        .or_else(|| item_obj.get("custom_avatar_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| s.starts_with("data:image/") && s.len() <= 80_000);
       let auth_state = item_obj
         .get("authState")
         .or_else(|| item_obj.get("auth_state"))
@@ -641,6 +651,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         proxy_pool_id,
         timezone,
         avatar_url,
+        custom_avatar_url,
         quota_text,
         quota_percent,
         quota_detail,

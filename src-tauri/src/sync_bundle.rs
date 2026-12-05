@@ -1307,6 +1307,7 @@ mod tests {
         proxy_pool_id: None,
         timezone: Some("America/New_York".to_string()),
         avatar_url: None,
+        custom_avatar_url: None,
         quota_text: None,
         quota_percent: None,
         quota_detail: None,

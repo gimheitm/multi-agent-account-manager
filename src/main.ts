@@ -46,6 +46,9 @@ type AccountDraft = {
   proxyTestResult?: ProxyTestResult | null;
   confirmClear?: boolean;
   lightweightChat?: boolean;
+  // 自定义头像草稿（仅账号设置弹窗）：undefined = 未动，"" = 恢复默认，data URL = 新头像
+  customAvatarDraft?: string | null;
+  customAvatarBusy?: boolean;
 };
 
 const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
@@ -948,6 +951,12 @@ function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMes
   return acc?.alias || msg.senderName;
 }
 
+// 头像优先级：用户自定义 > 平台同步来的 > 无（显示首字母）
+function resolveAccountAvatarUrl(acc: AccountRecord | undefined): string | null {
+  if (!acc) return null;
+  return acc.customAvatarUrl || acc.avatarUrl || null;
+}
+
 function renderMemberAvatarNode(
   _state: ManagerSnapshot,
   acc: AccountRecord | undefined,
@@ -960,8 +969,9 @@ function renderMemberAvatarNode(
     const badge = externalKind === "openai_api" ? "API" : "CLI";
     return `<div class="avatar ${extCls} ${escapeHtml(extraClass)}">${badge}</div>`;
   }
-  if (acc?.avatarUrl) {
-    return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(acc.avatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`;
+  const photoUrl = resolveAccountAvatarUrl(acc);
+  if (photoUrl) {
+    return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(photoUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`;
   }
   const cls = acc ? acc.providerId : "custom";
   const initial = Array.from((acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
@@ -1016,6 +1026,45 @@ function computeAvatarText(acc: AccountRecord): string {
   const clean = acc.alias.trim();
   const first = Array.from(clean)[0];
   return first ? first.toUpperCase() : "#";
+}
+
+// 自定义头像压图：读成 data URL 后用 canvas 缩到最长边 256px、JPEG 0.85，
+// 逐档降质/缩小直到 ≤50KB（配置 JSON 里只存压过的小图）；失败抛错由调用方展示。
+async function downscaleAvatarImageToDataUrl(file: File): Promise<string> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+  if (!dataUrl.startsWith("data:image/")) throw new Error("不是有效的图片文件");
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("图片无法解码"));
+    image.src = dataUrl;
+  });
+  const encode = (maxSide: number, quality: number): string => {
+    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("无法处理图片");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    return canvas.toDataURL("image/jpeg", quality);
+  };
+  for (const maxSide of [256, 192, 128]) {
+    for (const quality of [0.85, 0.7, 0.55, 0.4]) {
+      const out = encode(maxSide, quality);
+      if (out.length <= 50_000) return out;
+    }
+  }
+  return encode(128, 0.4);
 }
 
 function splitQuotaValue(raw: string): { main: string; note: string | null } {
@@ -2128,11 +2177,34 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ) ?? renameAcc)
       : null;
     const cookieInfo = currentAcc ? formatCookieExpiry(currentAcc) : null;
+    // Hark 自定义头像预览：草稿优先（"" 表示待恢复默认），否则用账号的自定义头像，再 fallback 平台头像
+    const pendingCustomAvatar =
+      modal.customAvatarDraft !== undefined ? modal.customAvatarDraft : currentAcc?.customAvatarUrl;
+    const previewAvatarUrl =
+      modal.customAvatarDraft !== undefined
+        ? modal.customAvatarDraft || currentAcc?.avatarUrl || null
+        : currentAcc?.customAvatarUrl || currentAcc?.avatarUrl || null;
+    const hasCustomAvatar = Boolean(pendingCustomAvatar);
+    const avatarBusy = Boolean(modal.customAvatarBusy);
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${title}</div>
           <input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="备注名称" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />
+          ${!creating && currentAcc?.providerId === "hark" ? `
+            <label class="modal-desc">账号头像（仅 Hark 账号可自定义）</label>
+            <div class="avatar-upload-row">
+              ${previewAvatarUrl
+                ? `<div class="avatar has-photo avatar-upload-preview"><img src="${escapeHtml(previewAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
+                : `<div class="avatar hark avatar-upload-preview">${escapeHtml(currentAcc ? computeAvatarText(currentAcc) : "#")}</div>`}
+              <div class="avatar-upload-actions">
+                <button id="modal-avatar-upload-btn" class="btn" type="button" ${saving || avatarBusy ? "disabled" : ""}>${avatarBusy ? "处理中..." : "上传头像"}</button>
+                <input id="modal-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+                ${hasCustomAvatar ? `<button id="modal-avatar-reset-btn" class="btn" type="button" ${saving || avatarBusy ? "disabled" : ""}>恢复默认</button>` : ""}
+              </div>
+            </div>
+            <div class="modal-hint">图片会先压到 256px 以内再保存，只存在本机配置里，不会上传到任何服务器；恢复默认后用回平台头像或首字母。</div>
+          ` : ""}
           ${supportsProxy ? `
             <label class="modal-desc" for="modal-proxy-input">独立代理（HTTP / SOCKS5，留空使用系统网络）</label>
             <div class="proxy-input-row">
@@ -2867,8 +2939,9 @@ function renderAccountRowHtml(
     acc.autoAlias ? "pending-identity" : acc.providerId,
   ].join(" ");
 
-  const avatarNodeHtml = acc.avatarUrl
-    ? `<div class="avatar has-photo"><img src="${escapeHtml(acc.avatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
+  const rowAvatarUrl = resolveAccountAvatarUrl(acc);
+  const avatarNodeHtml = rowAvatarUrl
+    ? `<div class="avatar has-photo"><img src="${escapeHtml(rowAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
     : `<div class="${avatarClass}">${escapeHtml(avatarText)}</div>`;
 
   const showManualAliasHint =
@@ -3080,8 +3153,9 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     const acc = state.accounts.find((a) => a.providerId === pid && a.uuid === chat.accountUuid);
     if (!acc) continue;
     const pInfo = state.providers.find((p) => p.id === acc.providerId);
-    const avatarNode = acc.avatarUrl
-      ? `<div class="avatar has-photo"><img src="${escapeHtml(acc.avatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
+    const chatAvatarUrl = resolveAccountAvatarUrl(acc);
+    const avatarNode = chatAvatarUrl
+      ? `<div class="avatar has-photo"><img src="${escapeHtml(chatAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
       : `<div class="avatar ${acc.autoAlias ? "pending-identity" : acc.providerId}">${escapeHtml(computeAvatarText(acc))}</div>`;
 
     entries.push({
@@ -3979,8 +4053,9 @@ function renderNativeDirectStageCard(
     : acc.proxyUrl ?? "";
   const authBadge = `<span class="direct-proto-pill ok">轻量协议模式</span>`;
 
-  const headerAvatar = acc.avatarUrl
-    ? `<img src="${escapeHtml(acc.avatarUrl)}" alt="" class="direct-avatar" />`
+  const headerAvatarUrl = resolveAccountAvatarUrl(acc);
+  const headerAvatar = headerAvatarUrl
+    ? `<img src="${escapeHtml(headerAvatarUrl)}" alt="" class="direct-avatar" />`
     : `<div class="direct-logo">${renderProviderLogo(provider)}</div>`;
   const quotaLabel = acc.quotaDetail
     ? [
@@ -8307,6 +8382,59 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  document.querySelector("#modal-avatar-upload-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "rename" || modal.saving || modal.customAvatarBusy) return;
+    document.querySelector<HTMLInputElement>("#modal-avatar-file-input")?.click();
+  });
+
+  document
+    .querySelector<HTMLInputElement>("#modal-avatar-file-input")
+    ?.addEventListener("change", async (ev) => {
+      const input = ev.currentTarget as HTMLInputElement;
+      const file = input.files?.[0];
+      input.value = "";
+      if (!file) return;
+      const currentModal = modal;
+      if (currentModal.kind !== "rename" || currentModal.saving || currentModal.customAvatarBusy) {
+        return;
+      }
+      if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+        currentModal.error = "仅支持 PNG / JPG / WebP 图片";
+        render();
+        return;
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        currentModal.error = "图片太大了（超过 10MB）";
+        render();
+        return;
+      }
+      currentModal.customAvatarBusy = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        const dataUrl = await downscaleAvatarImageToDataUrl(file);
+        if (modal === currentModal) {
+          currentModal.customAvatarDraft = dataUrl;
+        }
+      } catch (err) {
+        if (modal === currentModal) {
+          currentModal.error = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        if (modal === currentModal) {
+          currentModal.customAvatarBusy = false;
+          render();
+        }
+      }
+    });
+
+  document.querySelector("#modal-avatar-reset-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "rename" || modal.saving || modal.customAvatarBusy) return;
+    modal.customAvatarDraft = "";
+    modal.error = undefined;
+    render();
+  });
+
   document.querySelector("#modal-clear-data-btn")?.addEventListener("click", async () => {
     const currentModal = modal;
     if (currentModal.kind !== "rename" || currentModal.saving) return;
@@ -9050,6 +9178,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             alias,
             proxyUrl,
             timezone,
+            // undefined = 未动（不传），"" = 恢复默认，data URL = 新头像
+            customAvatarUrl: currentModal.customAvatarDraft ?? undefined,
           });
         if (
           saved &&
@@ -9239,6 +9369,7 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
       a.alias,
       a.authState,
       a.avatarUrl,
+      a.customAvatarUrl,
       a.cookieExpiresAtMs,
       a.cookieSessionOnly,
     ]),

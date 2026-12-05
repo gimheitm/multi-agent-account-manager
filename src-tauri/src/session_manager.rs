@@ -5739,6 +5739,7 @@ impl SessionManager {
         proxy_pool_id: None,
         timezone,
         avatar_url: None,
+        custom_avatar_url: None,
         quota_text: None,
         quota_percent: None,
         quota_detail: None,
@@ -5830,12 +5831,14 @@ impl SessionManager {
     raw_alias: &str,
     raw_proxy_url: Option<&str>,
     raw_timezone: Option<&str>,
+    raw_custom_avatar_url: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let alias = raw_alias.trim();
     if alias.is_empty()
       && raw_timezone.is_none()
+      && raw_custom_avatar_url.is_none()
       && (raw_proxy_url.is_none() || !platform::SUPPORTS_ACCOUNT_PROXY)
     {
       return Err("账号别名不能为空".to_string());
@@ -5865,6 +5868,18 @@ impl SessionManager {
     }
     if let Some(tz) = timezone_update {
       updated.timezone = tz;
+    }
+    // 自定义头像：只经账号设置保存；None = 不动，空串 = 恢复默认（清掉），
+    // data:image/ 且 ≤80KB 才接受（与探针写 avatar_url 的上限一致）。
+    // 探针、登出、同步合并都不写这个字段，所以传上去的头像不会被覆盖。
+    if let Some(custom) = raw_custom_avatar_url {
+      if custom.is_empty() {
+        updated.custom_avatar_url = None;
+      } else if custom.starts_with("data:image/") && custom.len() <= 80_000 {
+        updated.custom_avatar_url = Some(custom.to_string());
+      } else {
+        return Err("自定义头像无效（仅支持图片，大小不超过 80KB）".to_string());
+      }
     }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url;
     let timezone_changed = updated.timezone != locked.store.accounts[index].timezone;
@@ -18428,6 +18443,7 @@ mod tests {
       proxy_pool_id: None,
       timezone: None,
       avatar_url: None,
+      custom_avatar_url: None,
       quota_text: None,
       quota_percent: None,
       quota_detail: None,

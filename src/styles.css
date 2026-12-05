@@ -631,6 +631,33 @@ body,
   pointer-events: none;
 }
 
+/* Hark 自定义头像：账号设置弹窗里的上传区（复用 .avatar / .btn，不引新配色） */
+.avatar-upload-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 2px 0;
+}
+
+.avatar.avatar-upload-preview {
+  width: 56px;
+  height: 56px;
+  min-width: 56px;
+  border-radius: 10px;
+  font-size: 20px;
+}
+
+.avatar.avatar-upload-preview .avatar-photo {
+  border-radius: 10px;
+}
+
+.avatar-upload-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
 .status-dot {
   position: absolute;
   right: -1px;
