@@ -1864,7 +1864,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       try {
         res = await fetch('/api/token', {
           method: 'POST', credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'Accept-Language': (navigator.language || 'zh-CN') },
           body: JSON.stringify({ audience: 'https://api.todayai.cn', expiresIn: 3600 })
         });
       } catch (_) { return null; }
@@ -1915,30 +1915,47 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       if (window.__maamTodayUsageAt && now - window.__maamTodayUsageAt < 5 * 60 * 1000) return;
       window.__maamTodayUsageAt = now;
       window.__maamTodayUsageBusy = true;
+      let diag = '';
+      const saveDiag = () => {
+        if (!diag) return;
+        try { window.__maamTodayUsageDiag = diag; } catch (_) {}
+        try {
+          if (typeof window.__maamSaveDetail === 'function') {
+            window.__maamSaveDetail({
+              planLabel: 'Today 用量',
+              planValue: '未同步：' + diag,
+              planSubtext: '诊断信息，修好后恢复正常显示',
+              planUsedPercent: null,
+              extraLabel: null, extraValue: null, extraSubtext: null, extraUsedPercent: null
+            });
+          }
+        } catch (_) {}
+      };
       try {
         const token = await getTodayToken(false);
-        if (!token) return;
+        if (!token) { diag = '造 token 失败'; saveDiag(); return; }
         let res = await fetch('https://api.todayai.cn/v1/pricing/status', {
           headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' }
         });
         if (res && res.status === 401) {
           const fresh = await getTodayToken(true);
-          if (!fresh) return;
+          if (!fresh) { diag = '造 token 失败(401后)'; saveDiag(); return; }
           res = await fetch('https://api.todayai.cn/v1/pricing/status', {
             headers: { Authorization: 'Bearer ' + fresh, Accept: 'application/json' }
           });
         }
-        if (!res || !res.ok) return;
+        if (!res) { diag = '用量接口无响应'; saveDiag(); return; }
+        if (!res.ok) { diag = '用量接口 ' + res.status; saveDiag(); return; }
         const data = await res.json();
         const usage = findTodayUsage(data, 0);
-        if (!usage) return;
+        if (!usage) { diag = '接口返回无用量字段'; saveDiag(); return; }
         let remaining = typeof usage.remainingPercent === 'number' ? usage.remainingPercent : null;
         if (remaining === null && typeof usage.progress === 'number') remaining = usage.progress;
         if (remaining === null && typeof usage.progressText === 'string') {
           const m = usage.progressText.match(/(\d+(?:\.\d+)?)\s*%/);
           if (m) remaining = parseFloat(m[1]);
         }
-        if (remaining === null) return;
+        if (remaining === null) { diag = '用量无剩余百分比'; saveDiag(); return; }
         remaining = Math.max(0, Math.min(100, Math.round(remaining)));
         const used = 100 - remaining;
         const period = usage.period === 'weekly' ? '每周' : (usage.period === 'monthly' ? '每月' : '');
@@ -1971,8 +1988,10 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
         };
         if (typeof window.__maamSaveDetail === 'function') window.__maamSaveDetail(detail);
         window.__maamTodayUsageOkAt = Date.now();
-      } catch (_) {
-        // 静默失败：下次探针再试，不打扰用户
+        try { window.__maamTodayUsageDiag = ''; } catch (_) {}
+      } catch (e) {
+        diag = '异常：' + (e && e.message ? String(e.message).slice(0, 40) : '未知');
+        saveDiag();
       } finally {
         window.__maamTodayUsageBusy = false;
       }
