@@ -1842,6 +1842,141 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       return { text: '正在同步额度…', pct: null, detail: null };
     };
 
+    // Today 用量：调 api.todayai.cn/v1/pricing/status（Bearer），成功后节流 30 分钟，
+    // 失败 5 分钟后重试。token 从 webview 的 storage/cookie 里找（OIDC 登录态）。
+    const parseTodayJwt = (t) => {
+      try {
+        const parts = String(t).split('.');
+        if (parts.length !== 3) return null;
+        const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+        return payload && typeof payload === 'object' ? payload : null;
+      } catch (_) { return null; }
+    };
+    const findTodayToken = () => {
+      const jwtRe = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+      let expiredFallback = null;
+      const tryValue = (val) => {
+        if (!val || typeof val !== 'string') return null;
+        const s = val.trim();
+        let cand = null;
+        if (jwtRe.test(s)) cand = s;
+        else {
+          try {
+            const obj = JSON.parse(s);
+            if (obj && typeof obj === 'object') {
+              const c = obj.access_token || obj.accessToken || null;
+              if (typeof c === 'string' && jwtRe.test(c.trim())) cand = c.trim();
+            }
+          } catch (_) {}
+        }
+        if (!cand) return null;
+        const payload = parseTodayJwt(cand);
+        if (payload && typeof payload.exp === 'number' && payload.exp * 1000 < Date.now()) {
+          if (!expiredFallback) expiredFallback = cand;
+          return null;
+        }
+        return cand;
+      };
+      const stores = [];
+      try { stores.push(sessionStorage); } catch (_) {}
+      try { stores.push(localStorage); } catch (_) {}
+      for (const store of stores) {
+        try {
+          for (let i = 0; i < store.length; i++) {
+            const k = store.key(i);
+            if (!k || !/oidc|token|auth|today/i.test(k)) continue;
+            const t = tryValue(store.getItem(k));
+            if (t) return t;
+          }
+        } catch (_) {}
+      }
+      try {
+        const cookies = (document.cookie || '').split(';');
+        for (const c of cookies) {
+          const v = c.split('=').slice(1).join('=').trim();
+          let dec = v;
+          try { dec = decodeURIComponent(v); } catch (_) {}
+          const t = tryValue(dec);
+          if (t) return t;
+        }
+      } catch (_) {}
+      return expiredFallback;
+    };
+    const findTodayUsage = (obj, depth) => {
+      if (!obj || typeof obj !== 'object' || depth > 3) return null;
+      if (typeof obj.remainingPercent === 'number' || typeof obj.progressText === 'string') return obj;
+      const keys = ['usage', 'data', 'subscription', 'pricing', 'status'];
+      for (const k of keys) {
+        if (obj[k] && typeof obj[k] === 'object') {
+          const found = findTodayUsage(obj[k], depth + 1);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    const fetchTodayUsage = async () => {
+      if (window.__maamTodayUsageBusy) return;
+      const now = Date.now();
+      if (window.__maamTodayUsageOkAt && now - window.__maamTodayUsageOkAt < 30 * 60 * 1000) return;
+      if (window.__maamTodayUsageAt && now - window.__maamTodayUsageAt < 5 * 60 * 1000) return;
+      window.__maamTodayUsageAt = now;
+      window.__maamTodayUsageBusy = true;
+      try {
+        const token = findTodayToken();
+        if (!token) return;
+        const res = await fetch('https://api.todayai.cn/v1/pricing/status', {
+          headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' }
+        });
+        if (!res || !res.ok) return;
+        const data = await res.json();
+        const usage = findTodayUsage(data, 0);
+        if (!usage) return;
+        let remaining = typeof usage.remainingPercent === 'number' ? usage.remainingPercent : null;
+        if (remaining === null && typeof usage.progress === 'number') remaining = usage.progress;
+        if (remaining === null && typeof usage.progressText === 'string') {
+          const m = usage.progressText.match(/(\d+(?:\.\d+)?)\s*%/);
+          if (m) remaining = parseFloat(m[1]);
+        }
+        if (remaining === null) return;
+        remaining = Math.max(0, Math.min(100, Math.round(remaining)));
+        const used = 100 - remaining;
+        const period = usage.period === 'weekly' ? '每周' : (usage.period === 'monthly' ? '每月' : '');
+        const refresh = typeof usage.refreshText === 'string' && usage.refreshText.trim()
+          ? usage.refreshText.trim()
+          : (period ? '按' + period + '刷新' : '按月刷新');
+        let sub = refresh;
+        try {
+          const items = usage.breakdown && Array.isArray(usage.breakdown.items) ? usage.breakdown.items : [];
+          const tops = items
+            .map((it) => {
+              const title = it && it.display && typeof it.display.title === 'string' ? it.display.title.trim() : '';
+              const up = it && typeof it.usedPercent === 'number' ? it.usedPercent : null;
+              return title && up !== null && up > 0 ? { title, up } : null;
+            })
+            .filter(Boolean)
+            .sort((a, b) => b.up - a.up)
+            .slice(0, 3);
+          if (tops.length) sub += ' · ' + tops.map((t) => t.title + ' ' + t.up + '%').join(' · ');
+        } catch (_) {}
+        const detail = {
+          planLabel: 'Today ' + (period ? period + '用量' : '用量'),
+          planValue: '剩余 ' + remaining + '%',
+          planSubtext: sub,
+          planUsedPercent: used,
+          extraLabel: null,
+          extraValue: null,
+          extraSubtext: null,
+          extraUsedPercent: null
+        };
+        if (typeof window.__maamSaveDetail === 'function') window.__maamSaveDetail(detail);
+        window.__maamTodayUsageOkAt = Date.now();
+      } catch (_) {
+        // 静默失败：下次探针再试，不打扰用户
+      } finally {
+        window.__maamTodayUsageBusy = false;
+      }
+    };
+
     const avatar = extractAvatar();
     const quota = extractQuota();
     if (isPrimary) {
@@ -1850,6 +1985,9 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       }
       if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {
         window.__maamScanAutoApprove();
+      }
+      if (host === 'todayai.cn' || host.endsWith('.todayai.cn')) {
+        fetchTodayUsage();
       }
     }
 

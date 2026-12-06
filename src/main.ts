@@ -2889,8 +2889,9 @@ function renderAccountRowHtml(
 
   // 卡片体：有明细时用详情面板；无明细时也按同一骨架渲染（额度条 + 百分比 + 文案行），
   // 不退回迷你行，这样每张卡形状一致，明细同步到后直接补全，不跳变。
-  // Today 没有额度探测：不渲染额度区（否则会一直显示“正在同步额度…”），但 Cookie 行仍保留。
-  const hasQuotaSection = acc.providerId !== "today";
+  // Today 用量来自探针调 api.todayai.cn/v1/pricing/status：有真实额度数据时显示额度区，
+  // 还没拿到数据时不渲染（避免一直显示“正在同步额度…”）；Cookie 行始终保留。
+  const hasQuotaSection = acc.providerId !== "today" || acc.quotaText != null || acc.quotaDetail != null;
   let cardBodyHtml = "";
   if (!isLoggedOut && !hasPageError && acc.quotaDetail) {
     cardBodyHtml = renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted);
