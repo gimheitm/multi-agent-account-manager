@@ -5360,6 +5360,16 @@ impl SessionManager {
       .filter(|s| !s.is_empty())
       .unwrap_or("")
       .to_ascii_lowercase();
+    // Today 是国内服务，没有多号同 IP 限流问题：每个 Today 账号自成一组，
+    // 不参与“同代理仅保活当前账号”的隔离，多个 Today 账号可同时保活。
+    // 这样同代理的多个 Today 账号不会互相挤掉 warm webview，也不会被
+    // 当成“重复”在闲置回收、切换清理、预热时跳过。
+    if account.provider_id.is_today() {
+      return (
+        account.provider_id.clone(),
+        format!("{proxy}|{}", account.uuid),
+      );
+    }
     (account.provider_id.clone(), proxy)
   }
 
