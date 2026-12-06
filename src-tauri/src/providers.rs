@@ -14,10 +14,6 @@ impl ProviderId {
     Self("hark".to_string())
   }
 
-  pub fn doubao() -> Self {
-    Self("doubao".to_string())
-  }
-
   pub fn today() -> Self {
     Self("today".to_string())
   }
@@ -42,10 +38,6 @@ impl ProviderId {
     self.0 == "hark"
   }
 
-  pub fn is_doubao(&self) -> bool {
-    self.0 == "doubao"
-  }
-
   pub fn is_today(&self) -> bool {
     self.0 == "today"
   }
@@ -64,12 +56,12 @@ impl ProviderId {
   }
 
   pub fn is_builtin(&self) -> bool {
-    self.is_muse() || self.is_hark() || self.is_doubao() || self.is_today()
+    self.is_muse() || self.is_hark() || self.is_today()
   }
 
   pub fn parse(value: &str) -> Option<Self> {
     let clean = value.trim().to_ascii_lowercase();
-    if clean == "muse" || clean == "hark" || clean == "doubao" || clean == "today" || clean == "api" || clean == "cli" {
+    if clean == "muse" || clean == "hark" || clean == "today" || clean == "api" || clean == "cli" {
       Some(Self(clean))
     } else {
       None
@@ -153,28 +145,6 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
       allowed_hosts: vec![
         "app.hark.com".to_string(),
         "hark.com".to_string(),
-        "appleid.apple.com".to_string(),
-        "idmsa.apple.com".to_string(),
-      ],
-    },
-    ProviderSpec {
-      info: ProviderInfo {
-        id: ProviderId::doubao(),
-        name: "豆包".to_string(),
-        short_name: "豆包".to_string(),
-        enabled: true,
-        status_text: "已启用".to_string(),
-        entry_url: "https://www.doubao.com/".to_string(),
-        homepage_url: "https://www.doubao.com/".to_string(),
-        callback_origins: vec!["https://www.doubao.com".to_string()],
-        verified_methods: vec![
-          "phone".to_string(),
-          "douyin".to_string(),
-          "apple".to_string(),
-        ],
-      },
-      allowed_hosts: vec![
-        "doubao.com".to_string(),
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
       ],

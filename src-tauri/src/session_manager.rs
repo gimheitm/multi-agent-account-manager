@@ -1465,7 +1465,6 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
     const isPrimary =
       host === 'muse.ai' || host.endsWith('.muse.ai') ||
       host === 'app.hark.com' || host.endsWith('.hark.com') ||
-      host === 'doubao.com' || host.endsWith('.doubao.com') ||
       host === 'todayai.cn' || host.endsWith('.todayai.cn');
     const isMetaAccountCenter = host === 'accountscenter.meta.com';
     const isExternalLoginHost =
