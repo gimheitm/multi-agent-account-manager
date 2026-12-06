@@ -1949,11 +1949,18 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
         const data = await res.json();
         const usage = findTodayUsage(data, 0);
         if (!usage) { diag = '接口返回无用量字段'; saveDiag(); return; }
+        // remainingPercent 是剩余（86）；progress 是已用进度（14），不能直接当剩余；
+        // progressText 要看措辞：含“剩余”才是剩余，含“已使用/使用”则是已用。
         let remaining = typeof usage.remainingPercent === 'number' ? usage.remainingPercent : null;
-        if (remaining === null && typeof usage.progress === 'number') remaining = usage.progress;
+        if (remaining === null && typeof usage.progress === 'number') remaining = 100 - usage.progress;
         if (remaining === null && typeof usage.progressText === 'string') {
           const m = usage.progressText.match(/(\d+(?:\.\d+)?)\s*%/);
-          if (m) remaining = parseFloat(m[1]);
+          if (m) {
+            const v = parseFloat(m[1]);
+            if (/剩余|remain/i.test(usage.progressText)) remaining = v;
+            else if (/已使用|已用|使用|used/i.test(usage.progressText)) remaining = 100 - v;
+            else remaining = v;
+          }
         }
         if (remaining === null) { diag = '用量无剩余百分比'; saveDiag(); return; }
         remaining = Math.max(0, Math.min(100, Math.round(remaining)));
