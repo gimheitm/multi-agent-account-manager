@@ -1856,55 +1856,45 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
         return payload && typeof payload === 'object' ? payload : null;
       } catch (_) { return null; }
     };
-    const findTodayToken = () => {
-      const jwtRe = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
-      let expiredFallback = null;
-      const tryValue = (val) => {
-        if (!val || typeof val !== 'string') return null;
-        const s = val.trim();
-        let cand = null;
-        if (jwtRe.test(s)) cand = s;
-        else {
-          try {
-            const obj = JSON.parse(s);
-            if (obj && typeof obj === 'object') {
-              const c = obj.access_token || obj.accessToken || null;
-              if (typeof c === 'string' && jwtRe.test(c.trim())) cand = c.trim();
-            }
-          } catch (_) {}
-        }
-        if (!cand) return null;
-        const payload = parseTodayJwt(cand);
-        if (payload && typeof payload.exp === 'number' && payload.exp * 1000 < Date.now()) {
-          if (!expiredFallback) expiredFallback = cand;
-          return null;
-        }
-        return cand;
-      };
-      const stores = [];
-      try { stores.push(sessionStorage); } catch (_) {}
-      try { stores.push(localStorage); } catch (_) {}
-      for (const store of stores) {
-        try {
-          for (let i = 0; i < store.length; i++) {
-            const k = store.key(i);
-            if (!k || !/oidc|token|auth|today/i.test(k)) continue;
-            const t = tryValue(store.getItem(k));
-            if (t) return t;
-          }
-        } catch (_) {}
-      }
+    // Today 的 API token 只存在内存里（闭包变量），从不写 storage/cookie，
+    // 扫 storage 永远找不到。改为像 Today 自己一样现造一个：POST /api/token
+    // （同源，Better Auth 的 HttpOnly session cookie 会自动带上）。
+    const mintTodayToken = async () => {
+      let res;
       try {
-        const cookies = (document.cookie || '').split(';');
-        for (const c of cookies) {
-          const v = c.split('=').slice(1).join('=').trim();
-          let dec = v;
-          try { dec = decodeURIComponent(v); } catch (_) {}
-          const t = tryValue(dec);
-          if (t) return t;
-        }
+        res = await fetch('/api/token', {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audience: 'https://api.todayai.cn', expiresIn: 3600 })
+        });
+      } catch (_) { return null; }
+      if (!res || !res.ok) return null;
+      let j;
+      try { j = await res.json(); } catch (_) { return null; }
+      const tok = (j && typeof j.token === 'string' && j.token)
+        || (j && j.data && typeof j.data.token === 'string' && j.data.token)
+        || null;
+      if (!tok) return null;
+      let expMs = Date.now() + 55 * 60 * 1000;
+      try {
+        const pp = parseTodayJwt(tok);
+        if (pp && typeof pp.exp === 'number') expMs = Math.min(expMs, pp.exp * 1000);
       } catch (_) {}
-      return expiredFallback;
+      if (j && typeof j.expiresAt === 'string') {
+        const t = Date.parse(j.expiresAt);
+        if (!isNaN(t)) expMs = Math.min(expMs, t);
+      }
+      window.__maamTodayApiToken = tok;
+      window.__maamTodayApiTokenExp = expMs;
+      return tok;
+    };
+    const getTodayToken = async (force) => {
+      if (!force && typeof window.__maamTodayApiToken === 'string' && window.__maamTodayApiToken
+        && typeof window.__maamTodayApiTokenExp === 'number'
+        && window.__maamTodayApiTokenExp > Date.now() + 30 * 1000) {
+        return window.__maamTodayApiToken;
+      }
+      return mintTodayToken();
     };
     const findTodayUsage = (obj, depth) => {
       if (!obj || typeof obj !== 'object' || depth > 3) return null;
@@ -1926,11 +1916,18 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       window.__maamTodayUsageAt = now;
       window.__maamTodayUsageBusy = true;
       try {
-        const token = findTodayToken();
+        const token = await getTodayToken(false);
         if (!token) return;
-        const res = await fetch('https://api.todayai.cn/v1/pricing/status', {
+        let res = await fetch('https://api.todayai.cn/v1/pricing/status', {
           headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' }
         });
+        if (res && res.status === 401) {
+          const fresh = await getTodayToken(true);
+          if (!fresh) return;
+          res = await fetch('https://api.todayai.cn/v1/pricing/status', {
+            headers: { Authorization: 'Bearer ' + fresh, Accept: 'application/json' }
+          });
+        }
         if (!res || !res.ok) return;
         const data = await res.json();
         const usage = findTodayUsage(data, 0);
