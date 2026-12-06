@@ -5518,7 +5518,10 @@ impl SessionManager {
       }
 
       if !candidates.is_empty() && (in_group || locked.warm_pool.len() > 2) {
-        let keep_recent = if in_group { 0 } else { 2.min(locked.warm_pool.len()) };
+        // 桌面端多账号切换要秒开：闲置回收只保留最近 6 个 warm webview
+        // （之前是 2 个，账号一多就互相挤掉，切换时总要重新加载）。
+        // 仍受 MAX_WARM_DESKTOP_VIEWS（10）上限约束，不会无限制占内存。
+        let keep_recent = if in_group { 0 } else { 6.min(locked.warm_pool.len()) };
         for (victim, _) in candidates {
           if !in_group && locked.warm_pool.len() <= keep_recent {
             break;
