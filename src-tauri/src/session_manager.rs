@@ -13979,15 +13979,25 @@ impl SessionManager {
       let cleaned_qt = qt.trim();
       if !cleaned_qt.is_empty() && cleaned_qt.len() <= 60 {
         let is_placeholder = cleaned_qt == "额度充足" || cleaned_qt == "正在同步额度…";
-        let should_overwrite = match (&target.quota_text, is_placeholder) {
-          (Some(existing), true) if existing != "额度充足" && existing != "正在同步额度…" => false,
-          (Some(existing), _) if existing == cleaned_qt && target.quota_percent == quota_pct_opt => false,
-          _ => true,
-        };
-        if should_overwrite {
-          target.quota_text = Some(cleaned_qt.to_string());
-          target.quota_percent = quota_pct_opt;
-          changed = true;
+        // Today 没有额度探测：探针永远只会返回“正在同步额度…”占位符，绝不存它，
+        // 已存的占位符也清掉，否则卡片会一直显示正在同步。
+        if target.provider_id.is_today() && is_placeholder {
+          if target.quota_text.is_some() || target.quota_percent.is_some() {
+            target.quota_text = None;
+            target.quota_percent = None;
+            changed = true;
+          }
+        } else {
+          let should_overwrite = match (&target.quota_text, is_placeholder) {
+            (Some(existing), true) if existing != "额度充足" && existing != "正在同步额度…" => false,
+            (Some(existing), _) if existing == cleaned_qt && target.quota_percent == quota_pct_opt => false,
+            _ => true,
+          };
+          if should_overwrite {
+            target.quota_text = Some(cleaned_qt.to_string());
+            target.quota_percent = quota_pct_opt;
+            changed = true;
+          }
         }
       }
     }

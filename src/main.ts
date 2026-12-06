@@ -2192,12 +2192,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card">
           <div class="modal-title">${title}</div>
           <input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="备注名称" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />
-          ${!creating && currentAcc?.providerId === "hark" ? `
-            <label class="modal-desc">账号头像（仅 Hark 账号可自定义）</label>
+          ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "today") ? `
+            <label class="modal-desc">账号头像（Hark / Today 账号可自定义）</label>
             <div class="avatar-upload-row">
               ${previewAvatarUrl
                 ? `<div class="avatar has-photo avatar-upload-preview"><img src="${escapeHtml(previewAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
-                : `<div class="avatar hark avatar-upload-preview">${escapeHtml(currentAcc ? computeAvatarText(currentAcc) : "#")}</div>`}
+                : `<div class="avatar ${escapeHtml(currentAcc?.providerId ?? "hark")} avatar-upload-preview">${escapeHtml(currentAcc ? computeAvatarText(currentAcc) : "#")}</div>`}
               <div class="avatar-upload-actions">
                 <button id="modal-avatar-upload-btn" class="btn" type="button" ${saving || avatarBusy ? "disabled" : ""}>${avatarBusy ? "处理中..." : "上传头像"}</button>
                 <input id="modal-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
@@ -2889,10 +2889,12 @@ function renderAccountRowHtml(
 
   // 卡片体：有明细时用详情面板；无明细时也按同一骨架渲染（额度条 + 百分比 + 文案行），
   // 不退回迷你行，这样每张卡形状一致，明细同步到后直接补全，不跳变。
+  // Today 没有额度探测：不渲染额度区（否则会一直显示“正在同步额度…”），但 Cookie 行仍保留。
+  const hasQuotaSection = acc.providerId !== "today";
   let cardBodyHtml = "";
   if (!isLoggedOut && !hasPageError && acc.quotaDetail) {
     cardBodyHtml = renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted);
-  } else if (!isLoggedOut && !hasPageError && !switching) {
+  } else if (!isLoggedOut && !hasPageError && !switching && hasQuotaSection) {
     const fallbackLabel = acc.autoAlias
       ? "登录后自动同步额度"
       : "正在同步额度明细…";
@@ -2921,7 +2923,7 @@ function renderAccountRowHtml(
         <span class="quota-sub-text">${escapeHtml(quotaLabel)}</span>
       </div>`;
   }
-  const showCookieLine = cardBodyHtml !== "" && cookieInfo !== null;
+  const showCookieLine = (cardBodyHtml !== "" || !hasQuotaSection) && cookieInfo !== null;
 
   const rowClass = [
     "account-row",

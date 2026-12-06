@@ -616,6 +616,11 @@ body,
   color: #4338ca;
 }
 
+.avatar.today {
+  background: #e0ecff;
+  color: #2563eb;
+}
+
 .avatar.pending-identity {
   background: #f1f5f9;
   color: #64748b;
@@ -2542,6 +2547,11 @@ body,
 :root[data-theme="dark"] .avatar.hark {
   background: rgba(99, 102, 241, 0.22);
   color: #a5b4fc;
+}
+
+:root[data-theme="dark"] .avatar.today {
+  background: rgba(37, 99, 235, 0.22);
+  color: #93c5fd;
 }
 
 .auth-stage-card {
