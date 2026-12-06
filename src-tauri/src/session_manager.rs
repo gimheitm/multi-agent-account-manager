@@ -767,6 +767,31 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           authCheck.checkedAt = Date.now();
           return;
         }
+        if (curHost === 'todayai.cn' || curHost.endsWith('.todayai.cn')) {
+          // Today 没有 /api/auth/check 这类端点：用造 token 的接口验会话。
+          // POST /api/token 靠 Better Auth 的 HttpOnly session cookie；
+          // 200 = 会话有效，401 = 真掉线。
+          // 先看探针已缓存的 token（window.__maamTodayApiToken，跨脚本共享，无网络开销）。
+          try {
+            const cachedTok = window.__maamTodayApiToken;
+            const cachedExp = window.__maamTodayApiTokenExp;
+            if (typeof cachedTok === 'string' && cachedTok
+              && typeof cachedExp === 'number' && cachedExp > Date.now() + 30 * 1000) {
+              markAuthOk(); return;
+            }
+          } catch (_) {}
+          try {
+            const rT = await fetchFn.call(window, '/api/token', {
+              method: 'POST', credentials: 'include', cache: 'no-store',
+              headers: { 'Content-Type': 'application/json', 'Accept-Language': (navigator.language || 'zh-CN') },
+              body: JSON.stringify({ audience: 'https://api.todayai.cn', expiresIn: 3600 })
+            });
+            if (rT && rT.status === 401) { markAuthInvalid('today_token_401'); return; }
+            if (rT && rT.ok) { markAuthOk(); return; }
+          } catch (_) {}
+          authCheck.checkedAt = Date.now();
+          return;
+        }
       } catch (_) {
         authCheck.checkedAt = Date.now();
       } finally {
@@ -1600,6 +1625,19 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
         const acMuse = window.__maamAuthCheck;
         if (acMuse && acMuse.status === 'ok') {
         } else if (acMuse && acMuse.status === 'invalid') {
+          return makeLoggedOut(false);
+        } else {
+          if (typeof window.__maamVerifySession === 'function') {
+            window.__maamVerifySession(true);
+          }
+          return makeLoading();
+        }
+      } else if (host === 'todayai.cn' || host.endsWith('.todayai.cn')) {
+        const acT = window.__maamAuthCheck;
+        if (acT && acT.status === 'ok') {
+          // Today 会话已通过 /api/token 校验通过：输入框选择器和登录文案
+          // 在 Today 的 React 页上不可靠，不能仅凭 DOM 启发式判掉线，放行。
+        } else if (acT && acT.status === 'invalid') {
           return makeLoggedOut(false);
         } else {
           if (typeof window.__maamVerifySession === 'function') {
