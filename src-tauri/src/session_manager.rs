@@ -939,6 +939,17 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         return;
       }
       if (!isPrimaryHost) return;
+      // Quota surgery DISABLED 2026-12-07: the Turbopack surgery below
+      // (synthetic __maam_init__ module pushed into globalThis.TURBOPACK,
+      // forced chunk loads, fetchSubscriptionAction server-action call) is
+      // the prime suspect for the Muse avatar/image-upload bug — avatar
+      // gone + upload dead while text chat works, recurred on 32c17d6e even
+      // with the 90s throttle, and does NOT happen in plain Chrome/Edge
+      // (browser confirmed fine). Card quota display stops updating for
+      // Muse; the Hark plain-fetch branch above is untouched. If the bug
+      // stops, the surgery was the cause; if it persists, the cause is
+      // elsewhere in the app.
+      return;
       const tpGlobal = globalThis.TURBOPACK;
       if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return;
       window.__maamQuotaInflight = true;
