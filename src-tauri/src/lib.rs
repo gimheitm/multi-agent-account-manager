@@ -590,7 +590,10 @@ async fn window_control(
   #[cfg(desktop)]
   {
     let win_opt = if is_popup {
-      app.get_webview_window(&label)
+      // get_window returns Option<Window>; get_webview_window would return
+      // Option<WebviewWindow> and mismatch the other branch (E0308).
+      // A WebviewWindow is registered as a window, so get_window finds it.
+      app.get_window(&label)
     } else {
       app.get_window("main")
     };
