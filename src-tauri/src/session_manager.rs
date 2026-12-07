@@ -1162,7 +1162,9 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                 clearTimeout(window.__maamPostChatTimer);
                 window.__maamPostChatTimer = setTimeout(() => {
                   if (typeof window.__maamRefreshBackendQuota === 'function') {
-                    window.__maamRefreshBackendQuota(true);
+                    // 非强制：走 90 秒节流。强制每次都跑 Turbopack 手术
+                    // （插模块、强制加载代码块）会搞坏头像/上传这类懒加载组件。
+                    window.__maamRefreshBackendQuota(false);
                   }
                 }, 8000);
               }
@@ -10811,7 +10813,8 @@ impl SessionManager {
                 window.__maamVerifySession(true);
               }
               if (typeof window.__maamRefreshBackendQuota === 'function') {
-                window.__maamRefreshBackendQuota(true);
+                // 非强制：走 90 秒节流，静默同步不再每次都做 Turbopack 手术。
+                window.__maamRefreshBackendQuota(false);
               }
             } catch (_) {}
           })()"#);
