@@ -70,6 +70,17 @@ static LAST_WINDOW_STATE_SAVE_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(desktop)]
 static WINDOW_STATE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 
+/// When window_control last toggled maximize (ms, window_state_now_ms).
+/// tao applies maximize/unmaximize asynchronously, so a Resized event can
+/// fire while is_maximized() still reports the pre-click state; a flag
+/// update from that stale read would clobber the fresh intent and the next
+/// save would record the wrong maximized flag (quit maximized, reopen
+/// restored). Within a short window after a toggle the intent flag is
+/// authoritative and Resized-driven updates are skipped; save_window_state
+/// trusts the intent flag in that window and the live state otherwise.
+#[cfg(desktop)]
+static WINDOW_STATE_TOGGLE_AT_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Persisted main-window geometry. The stored rectangle is the *restore*
 /// rectangle: while the window is maximized we keep it untouched and only
 /// flip `maximized` (outer_position/inner_size report the maximized
@@ -151,15 +162,24 @@ fn save_window_state(app: &AppHandle, win: &tauri::Window) {
   if !(scale > 0.0) || !scale.is_finite() {
     return;
   }
-  // Maximized state comes from the tracked flag (intent + observation),
-  // not the live query alone: tao applies maximize/unmaximize
-  // asynchronously, so right after a click the live query can still report
-  // the pre-click state, and a save in that gap would record the wrong
-  // flag. Intent wins over the live query: only when the tracker says
-  // maximized do we write true.
+  // Maximized state: the intent flag is authoritative only in a short
+  // window after a window_control toggle (tao applies the change
+  // asynchronously, so the live query lags the click). Outside that window
+  // the live state is the truth — a Resized event can fire mid-transition
+  // while is_maximized() still reports the old state, and a flag set from
+  // that stale read must never overwrite a correct record. So: effective
+  // maximized = intent if the toggle is fresh, else live.
   let intent_maximized = WINDOW_STATE_MAXIMIZED.load(Ordering::Relaxed);
   let live_maximized = win.is_maximized().unwrap_or(false);
-  if intent_maximized {
+  let toggle_recent = window_state_now_ms()
+    .saturating_sub(WINDOW_STATE_TOGGLE_AT_MS.load(Ordering::Relaxed))
+    < 1000;
+  let effective_maximized = if toggle_recent {
+    intent_maximized
+  } else {
+    live_maximized
+  };
+  if effective_maximized {
     // Maximized (or becoming maximized): keep the last stored restore
     // rectangle, only flip the flag. If nothing was ever stored, fall back
     // to the default rectangle (the load-time validation still applies on
@@ -181,9 +201,9 @@ fn save_window_state(app: &AppHandle, win: &tauri::Window) {
     return;
   }
   if live_maximized {
-    // Intent says restored but the window is (still) maximized: an
-    // unmaximize is in flight, or a maximize applied that the tracker has
-    // not seen yet. Keep the stored restore rectangle and flip the flag
+    // Effective state says restored but the window is (still) maximized:
+    // an unmaximize was just requested via window_control and has not
+    // landed yet. Keep the stored restore rectangle and flip the flag
     // to false — never store the live (maximized) geometry as the restore
     // rectangle.
     let mut state: WindowState = std::fs::read_to_string(&path)
@@ -594,6 +614,7 @@ async fn window_control(
         // 只记录主窗口的最大化意图；弹窗不参与主窗口状态持久化。
         if !is_popup {
           WINDOW_STATE_MAXIMIZED.store(!max, Ordering::Relaxed);
+          WINDOW_STATE_TOGGLE_AT_MS.store(window_state_now_ms(), Ordering::Relaxed);
           save_window_state(&app, &win);
         }
       }
@@ -1383,11 +1404,18 @@ pub fn run() {
           | tauri::WindowEvent::ScaleFactorChanged { .. } => {
             // Keep the tracked maximized flag in sync with what the window
             // actually is (covers Win+Up, Snap, double-click title bar —
-            // anything that is not the top-bar button). The flag is
-            // already synced by tao when this event fires, so the read
-            // here is accurate.
+            // anything that is not the top-bar button). Skip the update
+            // within 1s of a window_control toggle: tao applies the toggle
+            // asynchronously, so a Resized event in that window can read
+            // the pre-click state and clobber the fresh intent.
             if let Some(w) = app_for_resize.get_window("main") {
-              WINDOW_STATE_MAXIMIZED.store(w.is_maximized().unwrap_or(false), Ordering::Relaxed);
+              let toggle_recent = window_state_now_ms().saturating_sub(
+                WINDOW_STATE_TOGGLE_AT_MS.load(Ordering::Relaxed),
+              ) < 1000;
+              if !toggle_recent {
+                WINDOW_STATE_MAXIMIZED
+                  .store(w.is_maximized().unwrap_or(false), Ordering::Relaxed);
+              }
             }
             let app_inner = app_for_resize.clone();
             let mgr_inner = Arc::clone(&mgr_for_resize);
