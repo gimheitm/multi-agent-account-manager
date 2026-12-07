@@ -560,12 +560,21 @@ async fn window_control(
   webview: tauri::Webview,
   action: String,
 ) -> Result<(), String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以控制主窗口".to_string());
+  // 管理页（manager）控制主窗口；链接弹窗（auth-popup-*）只能控制自己；其他一律拒绝。
+  // 权限由 capability 授予，真正的边界在这里：弹窗拿不到主窗口，外部页面也拿不到任何窗口。
+  let label = webview.label().to_string();
+  let is_popup = label.starts_with("auth-popup-");
+  if label != "manager" && !is_popup {
+    return Err("无权控制窗口".to_string());
   }
   #[cfg(desktop)]
   {
-    let Some(win) = app.get_window("main") else {
+    let win_opt = if is_popup {
+      app.get_webview_window(&label)
+    } else {
+      app.get_window("main")
+    };
+    let Some(win) = win_opt else {
       return Ok(());
     };
     match action.as_str() {
@@ -579,16 +588,14 @@ async fn window_control(
         let max = win.is_maximized().unwrap_or(false);
         if max {
           win.unmaximize().map_err(|e| format!("还原窗口失败: {e}"))?;
-          WINDOW_STATE_MAXIMIZED.store(false, Ordering::Relaxed);
         } else {
           win.maximize().map_err(|e| format!("最大化失败: {e}"))?;
-          WINDOW_STATE_MAXIMIZED.store(true, Ordering::Relaxed);
         }
-        // Record the intent immediately: the maximize/unmaximize applies
-        // asynchronously, so a quit before it lands would otherwise
-        // record the pre-click state. The save reads the tracked flag,
-        // not the live query, so it cannot be undone by the lag.
-        save_window_state(&app, &win);
+        // 只记录主窗口的最大化意图；弹窗不参与主窗口状态持久化。
+        if !is_popup {
+          WINDOW_STATE_MAXIMIZED.store(!max, Ordering::Relaxed);
+          save_window_state(&app, &win);
+        }
       }
       "close" => {
         win.close().map_err(|e| format!("关闭窗口失败: {e}"))?;

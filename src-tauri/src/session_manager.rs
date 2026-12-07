@@ -345,6 +345,98 @@ const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
   } catch (_) {}
 })()"#;
 
+// 链接弹窗顶栏：弹窗是无边框窗口，里面装的是外部网页（不是应用自己的前端），
+// 所以顶栏不能靠 React 画，只能由初始化脚本注入一条 52px 的固定顶栏，样式跟主窗口
+// 的 .wx-stage-header（浅色 #f5f5f5）保持一致。顶栏占的 52px 用 body padding-top
+// 顶出来，内容从顶栏下方开始，不留空白。窗口按钮走 window_control（弹窗只能管自己）。
+const POPUP_TOPBAR_INIT_JS: &str = r#"(() => {
+  try {
+    if (window.__maamPopupTopbarInstalled) return;
+    window.__maamPopupTopbarInstalled = true;
+    var BAR_H = 52;
+    var getInvoke = function () {
+      try {
+        if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+          return window.__TAURI__.core.invoke;
+        }
+      } catch (_) {}
+      return null;
+    };
+    var callWin = function (action) {
+      var inv = getInvoke();
+      if (inv) {
+        try {
+          var p = inv('window_control', { action: action });
+          if (p && typeof p.catch === 'function') p.catch(function () {});
+          return;
+        } catch (_) {}
+      }
+      if (action === 'close') {
+        try { window.close(); } catch (_) {}
+      }
+    };
+    var setTitle = function (bar) {
+      try {
+        var t = (document.title || '').trim();
+        if (!t) t = (location.hostname || '新窗口');
+        var el = bar.querySelector('.__maam-popup-title');
+        if (el) el.textContent = t;
+      } catch (_) {}
+    };
+    var build = function () {
+      try {
+        if (!document.body || document.getElementById('__maam-popup-topbar')) return;
+        var st = document.createElement('style');
+        st.textContent = '#__maam-popup-topbar{position:fixed;top:0;left:0;right:0;height:52px;z-index:2147483647;display:flex;align-items:center;gap:12px;padding:0 8px 0 16px;background:#f5f5f5;border-bottom:1px solid #e5e5e5;color:#111111;font-family:system-ui,-apple-system,\'Segoe UI\',sans-serif;font-size:14px;user-select:none;-webkit-user-select:none;box-sizing:border-box;}#__maam-popup-topbar .__maam-popup-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;}#__maam-popup-topbar .__maam-popup-btns{flex:0 0 auto;display:flex;align-items:center;gap:2px;}#__maam-popup-topbar button{width:32px;height:32px;border:0;background:transparent;color:#111111;font-size:14px;line-height:1;cursor:pointer;border-radius:6px;padding:0;}#__maam-popup-topbar button:hover{background:rgba(0,0,0,0.08);}#__maam-popup-topbar button.__maam-popup-close:hover{background:#e81123;color:#ffffff;}';
+        (document.head || document.documentElement).appendChild(st);
+        var bar = document.createElement('div');
+        bar.id = '__maam-popup-topbar';
+        var titleSpan = document.createElement('span');
+        titleSpan.className = '__maam-popup-title';
+        bar.appendChild(titleSpan);
+        var btns = document.createElement('div');
+        btns.className = '__maam-popup-btns';
+        var mkBtn = function (label, action, cls) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = label;
+          if (cls) b.className = cls;
+          b.addEventListener('click', function (e) { e.stopPropagation(); callWin(action); });
+          b.addEventListener('mousedown', function (e) { e.stopPropagation(); });
+          return b;
+        };
+        btns.appendChild(mkBtn('\u2014', 'minimize', ''));
+        btns.appendChild(mkBtn('\u25a2', 'toggle_maximize', ''));
+        btns.appendChild(mkBtn('\u2715', 'close', '__maam-popup-close'));
+        bar.appendChild(btns);
+        document.body.appendChild(bar);
+        document.body.style.paddingTop = BAR_H + 'px';
+        setTitle(bar);
+        bar.addEventListener('mousedown', function (e) {
+          if (e.target && e.target.closest && e.target.closest('button')) return;
+          if (e.button === 0) callWin('start_dragging');
+        });
+        bar.addEventListener('dblclick', function (e) {
+          if (e.target && e.target.closest && e.target.closest('button')) return;
+          callWin('toggle_maximize');
+        });
+        try {
+          var titleEl = document.querySelector('title');
+          if (titleEl && typeof MutationObserver === 'function') {
+            new MutationObserver(function () { setTitle(bar); }).observe(titleEl, { childList: true, characterData: true, subtree: true });
+          }
+        } catch (_) {}
+      } catch (_) {}
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', build, { once: true });
+    } else {
+      build();
+    }
+    window.addEventListener('load', build, { once: true });
+  } catch (_) {}
+})()"#;
+
 #[cfg(desktop)]
 const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
   try {
@@ -11846,8 +11938,11 @@ impl SessionManager {
         tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
       )
       .disable_drag_drop_handler()
+      // 跟主窗口一样去掉系统标题栏，顶栏由 POPUP_TOPBAR_INIT_JS 注入的 52px 顶栏承担。
+      .decorations(false)
       .window_features(features)
-      .initialization_script(LOGIN_CAPTURE_INIT_JS);
+      .initialization_script(LOGIN_CAPTURE_INIT_JS)
+      .initialization_script(POPUP_TOPBAR_INIT_JS);
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(tz_script)
       } else {
