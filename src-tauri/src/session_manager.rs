@@ -13,7 +13,8 @@ use crate::site_adapters::{self, SiteAdaptersSnapshot};
 use crate::storage::GroupChatMessage;
 use crate::storage::GroupThreadBinding;
 use crate::storage::{
-  detect_conflicts, load_or_migrate_store, normalize_uuid, now_ms, save_store_atomic, AccountKey,
+  detect_conflicts, load_or_migrate_store, normalize_idle_reclaim_mins,
+  normalize_max_warm_desktop_views, normalize_uuid, now_ms, save_store_atomic, AccountKey,
   AccountRecord, AccountsStoreFile, AppSettings, AuthState, ConflictItem, DirectChatRecord,
   DirectApprovalRequest, ExternalAgentKind, ExternalAgentRecord, GroupChatRecord, GroupMediaAttachment,
   GroupMemberRole, GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode, ProxyPool, QuotaDetail,
@@ -49,8 +50,6 @@ const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 const MAX_WARM_DESKTOP_VIEWS: usize = 10;
 #[cfg(desktop)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
-#[cfg(desktop)]
-const GROUP_IDLE_RECLAIM_MS: u64 = 10 * 60 * 1000;
 #[cfg(desktop)]
 const MAX_CONCURRENT_PREWARMS: usize = 2;
 
@@ -5016,6 +5015,8 @@ pub struct SessionManager {
   group_worker_semaphore: Arc<tokio::sync::Semaphore>,
   #[cfg(desktop)]
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
+  #[cfg(desktop)]
+  browser_bridge: Arc<crate::browser_bridge::BrowserBridgeRuntime>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
   inner: Mutex<InnerState>,
@@ -5037,6 +5038,7 @@ impl SessionManager {
       })
       .unwrap_or_else(ProviderId::muse);
 
+    let initial_bridge_cfg = loaded.store.settings.browser_bridge.clone();
     Self {
       current_seq: Arc::new(AtomicU64::new(1)),
       active_view_id: Arc::new(AtomicU64::new(0)),
@@ -5053,6 +5055,11 @@ impl SessionManager {
       group_worker_semaphore: Arc::new(tokio::sync::Semaphore::new(GROUP_MAX_CONCURRENT_WORKERS)),
       #[cfg(desktop)]
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
+      #[cfg(desktop)]
+      browser_bridge: crate::browser_bridge::BrowserBridgeRuntime::new(
+        app_data_dir.clone(),
+        initial_bridge_cfg,
+      ),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
         store_path,
@@ -5307,6 +5314,20 @@ impl SessionManager {
         }
       }
       drop(locked);
+    }
+
+    #[cfg(desktop)]
+    {
+      let bridge_cfg = {
+        let locked = self.inner.lock().await;
+        locked.store.settings.browser_bridge.clone()
+      };
+      if bridge_cfg.enabled {
+        self
+          .browser_bridge
+          .sync_with_config(Arc::clone(self), app.clone(), bridge_cfg)
+          .await;
+      }
     }
 
     #[cfg(mobile)]
@@ -5594,6 +5615,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let needs_auth_members = Self::group_needs_auth_members(&locked);
       let in_group = locked.active_group_id.is_some();
+      let idle_reclaim_ms = u64::from(locked.store.settings.idle_reclaim_mins) * 60 * 1000;
 
       let mut candidates: Vec<(AccountKey, u64)> = locked
         .warm_pool
@@ -5601,7 +5623,7 @@ impl SessionManager {
         .filter(|(k, entry)| {
           entry.paint_ready
             && entry.last_used_ms > 0
-            && now.saturating_sub(entry.last_used_ms) >= GROUP_IDLE_RECLAIM_MS
+            && now.saturating_sub(entry.last_used_ms) >= idle_reclaim_ms
             && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
             && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
             && !needs_auth_members.contains(*k)
@@ -5650,10 +5672,15 @@ impl SessionManager {
       }
 
       if !candidates.is_empty() && (in_group || locked.warm_pool.len() > 2) {
-        // 桌面端多账号切换要秒开：闲置回收只保留最近 6 个 warm webview
-        // （之前是 2 个，账号一多就互相挤掉，切换时总要重新加载）。
+        // 桌面端多账号切换要秒开：闲置回收只保留最近 N 个 warm webview
+        // （N 来自设置 maxWarmDesktopViews，默认 6；之前是 2 个，账号一多
+        // 就互相挤掉，切换时总要重新加载）。
         // 仍受 MAX_WARM_DESKTOP_VIEWS（10）上限约束，不会无限制占内存。
-        let keep_recent = if in_group { 0 } else { 6.min(locked.warm_pool.len()) };
+        let keep_recent = if in_group {
+          0
+        } else {
+          usize::from(locked.store.settings.max_warm_desktop_views).min(locked.warm_pool.len())
+        };
         for (victim, _) in candidates {
           if !in_group && locked.warm_pool.len() <= keep_recent {
             break;
@@ -9638,6 +9665,8 @@ impl SessionManager {
     isolate_same_proxy_keep_alive: Option<bool>,
     silent_sync_interval_mins: Option<u16>,
     enable_protocol_transport: Option<bool>,
+    max_warm_desktop_views: Option<u8>,
+    idle_reclaim_mins: Option<u16>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
@@ -9680,12 +9709,20 @@ impl SessionManager {
         .map(|v| v.min(120))
         .unwrap_or(previous.silent_sync_interval_mins);
       let next_protocol = enable_protocol_transport.unwrap_or(previous.enable_protocol_transport);
+      let next_warm = max_warm_desktop_views
+        .map(normalize_max_warm_desktop_views)
+        .unwrap_or(previous.max_warm_desktop_views);
+      let next_idle = idle_reclaim_mins
+        .map(normalize_idle_reclaim_mins)
+        .unwrap_or(previous.idle_reclaim_mins);
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.silent_sync_interval_mins = next_interval;
       locked.store.settings.enable_protocol_transport = next_protocol;
+      locked.store.settings.max_warm_desktop_views = next_warm;
+      locked.store.settings.idle_reclaim_mins = next_idle;
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.settings = previous;
         return Err(err);
@@ -9758,6 +9795,269 @@ impl SessionManager {
     let _ = (warm_labels, became_unisolated);
 
     Ok(snap)
+  }
+
+  #[cfg(desktop)]
+  pub(crate) async fn list_bridge_accounts(&self) -> Vec<crate::browser_bridge::BridgeAccountItem> {
+    let locked = self.inner.lock().await;
+    let mut items = Vec::new();
+    for acc in &locked.store.accounts {
+      if acc.auth_state != AuthState::Authenticated {
+        continue;
+      }
+      // Today 是纯 webview 服务，无原生协议支持，不进入浏览器伴侣。
+      if !(acc.provider_id.is_muse() || acc.provider_id.is_hark()) {
+        continue;
+      }
+      let provider_name = resolve_provider(&acc.provider_id)
+        .map(|s| s.info.short_name)
+        .unwrap_or_else(|| acc.provider_id.as_str().to_string());
+      items.push(crate::browser_bridge::BridgeAccountItem {
+        provider_id: acc.provider_id.as_str().to_string(),
+        provider_name,
+        uuid: acc.uuid.clone(),
+        alias: acc.alias.clone(),
+        is_external: false,
+        supports_vision: acc.provider_id.is_muse() || acc.provider_id.is_hark(),
+      });
+    }
+    for ext in &locked.store.external_agents {
+      let ak = ext.account_key();
+      items.push(crate::browser_bridge::BridgeAccountItem {
+        provider_id: ak.provider_id.as_str().to_string(),
+        provider_name: "API / CLI".to_string(),
+        uuid: ak.uuid,
+        alias: ext.name.clone(),
+        is_external: true,
+        supports_vision: false,
+      });
+    }
+    items
+  }
+
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn execute_bridge_ai_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    raw_uuid: &str,
+    prompt: &str,
+    attachments: &[crate::protocol_client::DirectUploadAttachment],
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+  ) -> Result<String, String> {
+    let uuid = if provider_id.is_external() {
+      let trimmed = raw_uuid.trim();
+      if trimmed.is_empty() {
+        return Err("无效的外部成员 ID".to_string());
+      }
+      trimmed.to_string()
+    } else {
+      normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?
+    };
+
+    let key = AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: uuid.clone(),
+    };
+
+    let (proxy_url, timezone, external_agent) = {
+      let locked = self.inner.lock().await;
+      if provider_id.is_external() {
+        let ext = locked
+          .store
+          .external_agents
+          .iter()
+          .find(|e| e.account_key() == key)
+          .ok_or_else(|| "未找到对应的 API / CLI 成员配置".to_string())?
+          .clone();
+        (None, None, Some(ext))
+      } else {
+        let spec =
+          resolve_provider(provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
+        let acc = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .ok_or_else(|| format!("未找到对应的 {} 账号", spec.info.short_name))?
+          .clone();
+        if acc.auth_state != AuthState::Authenticated {
+          return Err(format!("请先完成该 {} 账号的登录授权", spec.info.short_name));
+        }
+        let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
+        let timezone = acc.timezone.clone().or_else(|| {
+          acc.proxy_pool_id.as_deref().and_then(|pid| {
+            locked
+              .store
+              .proxy_pools
+              .iter()
+              .find(|p| p.id == pid)
+              .and_then(|p| p.timezone.clone())
+          })
+        });
+        (proxy_url, timezone, None)
+      }
+    };
+
+    if let Some(ext) = external_agent {
+      let res = tokio::select! {
+        _ = &mut cancel_rx => Err("__CANCELLED__".to_string()),
+        r = async {
+          match ext.kind {
+            ExternalAgentKind::OpenaiApi => {
+              crate::group_transport::execute_openai_api_turn(
+                &ext,
+                "你是帮助用户分析当前网页并规划下一步操作的助手，请直接清晰回复。",
+                prompt,
+                |partial| {
+                  if let Some(ref tx) = progress_tx {
+                    let _ = tx.send(partial);
+                  }
+                },
+              )
+              .await
+            }
+            ExternalAgentKind::LocalCli => {
+              crate::group_transport::execute_local_cli_turn(&ext, prompt, |partial| {
+                if let Some(ref tx) = progress_tx {
+                  let _ = tx.send(partial);
+                }
+              })
+              .await
+            }
+          }
+        } => r,
+      };
+      return res;
+    }
+
+    let cookie_header = self
+      .read_protocol_cookie_header_for_key(app, &key)
+      .await?;
+    if cookie_header.trim().is_empty() {
+      return Err("该账号登录态缺失或已过期，请先在叠号中重新登录".to_string());
+    }
+
+    let outcome = tokio::select! {
+      _ = &mut cancel_rx => return Err("__CANCELLED__".to_string()),
+      out = async {
+        let initial = if key.provider_id.is_hark() {
+          crate::protocol_hark::send_and_poll_reply(
+            proxy_url.as_ref(),
+            &cookie_header,
+            timezone.as_deref(),
+            prompt,
+            attachments,
+            None,
+            progress_tx.clone(),
+          )
+          .await
+        } else if key.provider_id.is_muse() {
+          crate::protocol_muse::send_and_stream_reply(
+            proxy_url.as_ref(),
+            &cookie_header,
+            prompt,
+            attachments,
+            progress_tx.clone(),
+          )
+          .await
+        } else {
+          crate::protocol_client::ProtocolOutcome::FallbackWebView(
+            "该服务暂不支持原生协议单聊".to_string(),
+          )
+        };
+
+        auto_resolve_protocol_approvals(
+          &key.provider_id,
+          proxy_url.as_ref(),
+          &cookie_header,
+          None,
+          &self.auto_approve,
+          true,
+          initial,
+          progress_tx,
+        )
+        .await
+      } => out,
+    };
+
+    match outcome {
+      crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(reply.text),
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => Err(msg),
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+        Err(format!("服务端需要高危操作确认：{}", approval.summary))
+      }
+    }
+  }
+
+  #[cfg(desktop)]
+  pub(crate) async fn get_browser_bridge_status(&self) -> crate::storage::BrowserBridgeStatus {
+    self.browser_bridge.status()
+  }
+
+  #[cfg(desktop)]
+  pub(crate) async fn update_browser_bridge_config(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    enabled: bool,
+    port: u16,
+    max_agent_steps: u8,
+    require_approval_for_sensitive: bool,
+    regenerate_token: bool,
+  ) -> Result<(ManagerSnapshot, crate::storage::BrowserBridgeStatus), String> {
+    if port < 1024 {
+      return Err("端口号须在 1024 ~ 65535 之间".to_string());
+    }
+    let clamped_steps = max_agent_steps.clamp(1, 30);
+    let (next_cfg, snap) = {
+      let mut locked = self.inner.lock().await;
+      let mut cfg = locked.store.settings.browser_bridge.clone();
+      cfg.enabled = enabled;
+      cfg.port = port;
+      cfg.max_agent_steps = clamped_steps;
+      cfg.require_approval_for_sensitive = require_approval_for_sensitive;
+      if regenerate_token || (enabled && cfg.token.trim().is_empty()) {
+        cfg.token = crate::browser_bridge::generate_bridge_token();
+      }
+      locked.store.settings.browser_bridge = cfg.clone();
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      let snap = Self::snapshot_from_locked(&locked);
+      (cfg, snap)
+    };
+    self.emit_snapshot(app, &snap);
+    self
+      .browser_bridge
+      .sync_with_config(Arc::clone(self), app.clone(), next_cfg)
+      .await;
+    let status = self.browser_bridge.status();
+    Ok((snap, status))
+  }
+
+  #[cfg(desktop)]
+  pub(crate) async fn open_browser_extension_dir(&self) -> Result<String, String> {
+    let app_data_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
+    let dir = crate::browser_bridge::export_bundled_extension(&app_data_dir)?;
+    #[cfg(target_os = "windows")]
+    {
+      if std::process::Command::new("explorer")
+        .arg(format!("/select,{}", dir.display()))
+        .spawn()
+        .is_err()
+      {
+        open::that_detached(&dir).map_err(|e| format!("打开扩展目录失败: {e}"))?;
+      }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+      open::that_detached(&dir).map_err(|e| format!("打开扩展目录失败: {e}"))?;
+    }
+    Ok(dir.to_string_lossy().to_string())
   }
 
   pub async fn reveal_downloaded_file(&self, download_id: u64) -> Result<(), String> {

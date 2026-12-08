@@ -26,6 +26,29 @@ export interface WebDavConfig {
   filename: string;
 }
 
+export interface BrowserBridgeConfig {
+  enabled: boolean;
+  port: number;
+  token: string;
+  maxAgentSteps: number;
+  requireApprovalForSensitive: boolean;
+}
+
+export interface BrowserBridgeStatus {
+  supported: boolean;
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  connectedClients: number;
+  lastError: string | null;
+  extensionDir: string | null;
+}
+
+export interface BrowserBridgeUpdateResponse {
+  snapshot: ManagerSnapshot;
+  status: BrowserBridgeStatus;
+}
+
 export interface AppSettings {
   minimizeToTray: boolean;
   globalShortcut: string;
@@ -33,6 +56,9 @@ export interface AppSettings {
   isolateSameProxyKeepAlive: boolean;
   silentSyncIntervalMins: number;
   enableProtocolTransport?: boolean;
+  browserBridge?: BrowserBridgeConfig;
+  maxWarmDesktopViews?: number;
+  idleReclaimMins?: number;
   webdav?: WebDavConfig;
 }
 

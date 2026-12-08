@@ -70,6 +70,9 @@
     "allow-scan-sync-qr-code",
     "allow-test-webdav-sync",
     "allow-push-webdav-sync",
-    "allow-pull-webdav-sync"
+    "allow-pull-webdav-sync",
+    "allow-get-browser-bridge-status",
+    "allow-update-browser-bridge-config",
+    "allow-open-browser-extension-dir"
   ]
 }

@@ -157,6 +157,57 @@ pub async fn fetch_media_as_data_url(
   Some(format!("data:{content_type};base64,{b64}"))
 }
 
+pub fn is_safe_public_url(raw: &str, require_https: bool) -> bool {
+  let Ok(parsed) = url::Url::parse(raw.trim()) else {
+    return false;
+  };
+
+  let scheme_ok = if require_https {
+    parsed.scheme() == "https"
+  } else {
+    matches!(parsed.scheme(), "http" | "https")
+  };
+
+  if !scheme_ok {
+    return false;
+  }
+
+  let is_forbidden_v4 = |ip: std::net::Ipv4Addr| -> bool {
+    let oct = ip.octets();
+
+    ip.is_loopback()
+      || ip.is_private()
+      || ip.is_link_local()
+      || ip.is_unspecified()
+      || ip.is_broadcast()
+      || ip.is_multicast()
+      || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+  };
+
+  match parsed.host() {
+    None => false,
+    Some(url::Host::Domain(dom)) => {
+      let host = dom.trim_end_matches('.').to_ascii_lowercase();
+
+      !host.is_empty() && host != "localhost" && !host.ends_with(".localhost")
+    }
+    Some(url::Host::Ipv4(ip)) => !is_forbidden_v4(ip),
+    Some(url::Host::Ipv6(ip)) => {
+      if let Some(v4) = ip.to_ipv4_mapped() {
+        return !is_forbidden_v4(v4);
+      }
+
+      let seg0 = ip.segments()[0];
+
+      let is_ula = (seg0 & 0xfe00) == 0xfc00;
+
+      let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+
+      !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local)
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

@@ -4,6 +4,8 @@ import "./styles.css";
 import type {
   AccountKey,
   AccountRecord,
+  BrowserBridgeStatus,
+  BrowserBridgeUpdateResponse,
   DirectChatRecord,
   DirectUploadAttachment,
   DownloadNoticeEvent,
@@ -171,6 +173,14 @@ type ModalMode =
       isolateSameProxyKeepAlive: boolean;
       silentSyncIntervalMins: number;
       enableProtocolTransport: boolean;
+      maxWarmDesktopViews: number;
+      idleReclaimMins: number;
+      bridgeEnabled: boolean;
+      bridgePort: number;
+      bridgeMaxSteps: number;
+      bridgeRequireApproval: boolean;
+      bridgeStatus?: BrowserBridgeStatus | null;
+      bridgeBusy?: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -1694,6 +1704,46 @@ async function callCommand(
   }
 }
 
+async function applyBridgeConfig(regenerateToken: boolean): Promise<void> {
+  if (modal.kind !== "settings" || modal.bridgeBusy) return;
+  const currentModal = modal;
+  currentModal.bridgeBusy = true;
+  currentModal.error = undefined;
+  render();
+  try {
+    const port = Math.min(65535, Math.max(1024, Math.floor(currentModal.bridgePort) || 17865));
+    const maxSteps = Math.min(30, Math.max(1, Math.floor(currentModal.bridgeMaxSteps) || 12));
+    const res = await invoke<BrowserBridgeUpdateResponse>("update_browser_bridge_config", {
+      enabled: currentModal.bridgeEnabled,
+      port,
+      maxAgentSteps: maxSteps,
+      requireApprovalForSensitive: currentModal.bridgeRequireApproval,
+      regenerateToken,
+    });
+    snapshot = res.snapshot;
+    syncViewModeFromSnapshot(snapshot);
+    if (modal === currentModal) {
+      currentModal.bridgeStatus = res.status;
+      if (snapshot) {
+        snapshot.notice = regenerateToken
+          ? "密钥已重置，请在扩展侧栏重新粘贴连接"
+          : "浏览器伴侣配置已更新";
+      }
+    }
+  } catch (err) {
+    if (modal === currentModal) {
+      currentModal.error = String(err);
+    } else if (snapshot) {
+      snapshot = { ...snapshot, notice: String(err) };
+    }
+  } finally {
+    if (modal === currentModal) {
+      currentModal.bridgeBusy = false;
+    }
+    render();
+  }
+}
+
 function currentProvider(state: ManagerSnapshot): ProviderInfo {
   return (
     state.providers.find((p) => p.id === state.selectedProviderId) ??
@@ -2070,6 +2120,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     ];
     const isMobile = isMobilePlatform(state.platform);
     const supportsProxy = supportsAccountProxy(state.platform);
+    const bridgeStatus = modal.bridgeStatus ?? null;
+    const bridgeStatusText = bridgeStatus?.running
+      ? `监听中 · ${bridgeStatus.connectedClients} 个扩展已连接`
+      : bridgeStatus?.lastError
+        ? "启动失败"
+        : "未启用";
+    const bridgeBusy = Boolean(modal.bridgeBusy);
+    const savedBridgeToken = state.settings.browserBridge?.token ?? "";
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
@@ -2096,6 +2154,59 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <span class="setting-label">启用协议直连加速（Hark / Muse，失败自动回退 WebView）</span>
             <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
           </label>
+          <div class="setting-field">
+            <div class="setting-field-head">
+              <span class="modal-desc">Chrome 浏览器伴侣</span>
+              <span class="shortcut-status-pill ${bridgeStatus?.running ? "ok" : bridgeStatus?.lastError ? "err" : ""}" title="${escapeHtml(bridgeStatus?.lastError ?? bridgeStatusText)}">${escapeHtml(bridgeStatusText)}</span>
+            </div>
+            <label class="setting-row" for="modal-bridge-enabled-checkbox">
+              <span class="setting-label">启用桌面端本地桥接服务（仅限 127.0.0.1 扩展连接）</span>
+              <input id="modal-bridge-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.bridgeEnabled ? "checked" : ""} ${saving || bridgeBusy ? "disabled" : ""} />
+            </label>
+            <div class="setting-field-head">
+              <label class="modal-desc" for="modal-bridge-port-input">本地端口（1024–65535）</label>
+            </div>
+            <input id="modal-bridge-port-input" class="modal-input" type="number" min="1024" max="65535" step="1" value="${escapeHtml(String(modal.bridgePort))}" ${saving || bridgeBusy ? "disabled" : ""} />
+            <div class="setting-field-head">
+              <label class="modal-desc" for="modal-bridge-steps-input">自动执行最大步数（1–30）</label>
+            </div>
+            <input id="modal-bridge-steps-input" class="modal-input" type="number" min="1" max="30" step="1" value="${escapeHtml(String(modal.bridgeMaxSteps))}" ${saving || bridgeBusy ? "disabled" : ""} />
+            <label class="setting-row" for="modal-bridge-approval-checkbox">
+              <span class="setting-label">高危操作（密码框/付款/删除/提交）前人工确认</span>
+              <input id="modal-bridge-approval-checkbox" class="setting-checkbox" type="checkbox" ${modal.bridgeRequireApproval ? "checked" : ""} ${saving || bridgeBusy ? "disabled" : ""} />
+            </label>
+            <div class="setting-field-head">
+              <label class="modal-desc" for="modal-bridge-token-input">配对密钥</label>
+            </div>
+            <div style="display: flex; gap: 6px; align-items: center;">
+              <input id="modal-bridge-token-input" class="modal-input" type="text" readonly placeholder="点击「应用并启用」自动生成" value="${escapeHtml(savedBridgeToken)}" autocomplete="off" spellcheck="false" style="flex: 1 1 0; min-width: 0;" />
+              <button id="modal-bridge-copy-token-btn" class="btn mini-test-btn" type="button" ${!savedBridgeToken || saving || bridgeBusy ? "disabled" : ""}>复制密钥</button>
+              <button id="modal-bridge-regen-token-btn" class="btn mini-test-btn" type="button" ${saving || bridgeBusy ? "disabled" : ""}>重置密钥</button>
+            </div>
+            ${bridgeStatus?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(bridgeStatus.lastError)}</div>` : ""}
+            <div class="preset-chips">
+              <button id="modal-bridge-apply-btn" class="btn primary" type="button" ${saving || bridgeBusy ? "disabled" : ""}>${bridgeBusy ? "应用中..." : modal.bridgeEnabled ? "应用并启用" : "保存配置"}</button>
+              <button id="modal-bridge-open-ext-btn" class="btn mini-test-btn" type="button" ${saving || bridgeBusy ? "disabled" : ""}>一键准备扩展目录</button>
+              <button id="modal-bridge-copy-chrome-url-btn" class="btn mini-test-btn" type="button" ${saving || bridgeBusy ? "disabled" : ""}>复制 chrome://extensions</button>
+            </div>
+            <div class="modal-hint">安装扩展：①点「一键准备扩展目录」②点「复制 chrome://extensions」在 Chrome/Edge 打开并开启开发者模式 ③把 browser-extension 文件夹拖进扩展页面或点「加载未打包的扩展程序」选中该文件夹，再把端口与配对密钥填入扩展。</div>
+          </div>
+          ${!isMobile ? `
+          <div class="setting-field">
+            <div class="setting-field-head">
+              <label class="modal-desc" for="modal-max-warm-input">后台保活窗口上限</label>
+            </div>
+            <input id="modal-max-warm-input" class="modal-input" type="number" min="2" max="24" step="1" value="${escapeHtml(String(modal.maxWarmDesktopViews))}" ${saving ? "disabled" : ""} />
+            <div class="modal-hint">同时保留在后台的网页实例数（2–24）。常用账号多可调大；调大将增加内存占用。</div>
+          </div>
+          <div class="setting-field">
+            <div class="setting-field-head">
+              <label class="modal-desc" for="modal-idle-reclaim-input">后台空闲自动回收（分钟）</label>
+            </div>
+            <input id="modal-idle-reclaim-input" class="modal-input" type="number" min="0" max="180" step="1" value="${escapeHtml(String(modal.idleReclaimMins))}" ${saving ? "disabled" : ""} />
+            <div class="modal-hint">超过此时长未使用的后台网页将自动释放；设为 0 表示不自动回收。</div>
+          </div>
+          ` : ""}
           ${!isMobile ? `
           <div class="setting-field">
             <div class="setting-field-head">
@@ -6789,15 +6900,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#settings-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none") return;
-    await setModal({
-      kind: "settings",
+    const bridge = state.settings.browserBridge;
+    const settingsModal = {
+      kind: "settings" as const,
       minimizeToTray: state.settings.minimizeToTray,
       globalShortcut: state.settings.globalShortcut,
       autoApprove: Boolean(state.settings.autoApprove),
       isolateSameProxyKeepAlive: state.settings.isolateSameProxyKeepAlive ?? true,
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
-    });
+      maxWarmDesktopViews: state.settings.maxWarmDesktopViews ?? 6,
+      idleReclaimMins: state.settings.idleReclaimMins ?? 10,
+      bridgeEnabled: bridge?.enabled ?? false,
+      bridgePort: bridge?.port ?? 17865,
+      bridgeMaxSteps: bridge?.maxAgentSteps ?? 12,
+      bridgeRequireApproval: bridge?.requireApprovalForSensitive ?? true,
+      bridgeStatus: null as BrowserBridgeStatus | null,
+    };
+    await setModal(settingsModal);
+    try {
+      const status = await invoke<BrowserBridgeStatus>("get_browser_bridge_status");
+      if ((modal as ModalMode) === settingsModal) {
+        settingsModal.bridgeStatus = status;
+        render();
+      }
+    } catch {
+      // 状态读不到也不影响设置本身
+    }
   });
 
   document.querySelector("#sync-btn")?.addEventListener("click", () => {
@@ -8491,6 +8620,102 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.enableProtocolTransport = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-bridge-enabled-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.bridgeEnabled = (ev.currentTarget as HTMLInputElement).checked;
+      render();
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-bridge-port-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+      modal.bridgePort = Number.isFinite(parsed)
+        ? Math.min(65535, Math.max(1024, parsed))
+        : 17865;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-bridge-steps-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+      modal.bridgeMaxSteps = Number.isFinite(parsed)
+        ? Math.min(30, Math.max(1, parsed))
+        : 12;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-bridge-approval-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.bridgeRequireApproval = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector("#modal-bridge-apply-btn")?.addEventListener("click", () => {
+    void applyBridgeConfig(false);
+  });
+  document.querySelector("#modal-bridge-regen-token-btn")?.addEventListener("click", () => {
+    void applyBridgeConfig(true);
+  });
+  document.querySelector("#modal-bridge-copy-token-btn")?.addEventListener("click", async () => {
+    const token = snapshot?.settings.browserBridge?.token ?? "";
+    if (!token) return;
+    try {
+      await navigator.clipboard.writeText(token);
+      if (snapshot) snapshot.notice = "配对密钥已复制";
+      render();
+    } catch {
+      if (modal.kind === "settings") {
+        modal.error = "复制失败，请手动选中密钥复制";
+        render();
+      }
+    }
+  });
+  document.querySelector("#modal-bridge-open-ext-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.bridgeBusy) return;
+    modal.bridgeBusy = true;
+    render();
+    try {
+      const dir = await invoke<string>("open_browser_extension_dir");
+      await navigator.clipboard.writeText(dir);
+      if (snapshot) {
+        snapshot.notice = `已定位 browser-extension 文件夹（路径已复制，可直接拖进 Chrome 扩展页）：${dir}`;
+      }
+    } catch (err) {
+      if (modal.kind === "settings") {
+        modal.error = String(err);
+      }
+    } finally {
+      if (modal.kind === "settings") {
+        modal.bridgeBusy = false;
+      }
+      render();
+    }
+  });
+  document.querySelector("#modal-bridge-copy-chrome-url-btn")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText("chrome://extensions");
+      if (snapshot) snapshot.notice = "已复制 chrome://extensions，在 Chrome/Edge 地址栏粘贴打开";
+      render();
+    } catch {
+      if (modal.kind === "settings") {
+        modal.error = "复制失败，请手动输入 chrome://extensions";
+        render();
+      }
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-max-warm-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+      modal.maxWarmDesktopViews = Number.isFinite(parsed)
+        ? Math.min(24, Math.max(2, parsed))
+        : 6;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-idle-reclaim-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+      modal.idleReclaimMins = Number.isFinite(parsed)
+        ? Math.min(180, Math.max(0, parsed))
+        : 10;
+    }
+  });
   document.querySelector<HTMLInputElement>("#modal-proto-capture-checkbox")?.addEventListener("change", async (ev) => {
     const enabled = (ev.currentTarget as HTMLInputElement).checked;
     await callCommand("set_protocol_capture_enabled", { enabled });
@@ -9222,7 +9447,52 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           isolateSameProxyKeepAlive: currentModal.isolateSameProxyKeepAlive,
           silentSyncIntervalMins: currentModal.silentSyncIntervalMins,
           enableProtocolTransport: currentModal.enableProtocolTransport,
+          maxWarmDesktopViews: currentModal.maxWarmDesktopViews,
+          idleReclaimMins: currentModal.idleReclaimMins,
         });
+        if (saved) {
+          const savedBridge = state.settings.browserBridge;
+          const bridgePort = Math.min(
+            65535,
+            Math.max(1024, Math.floor(currentModal.bridgePort) || 17865)
+          );
+          const bridgeSteps = Math.min(
+            30,
+            Math.max(1, Math.floor(currentModal.bridgeMaxSteps) || 12)
+          );
+          const bridgeChanged =
+            (savedBridge?.enabled ?? false) !== currentModal.bridgeEnabled ||
+            (savedBridge?.port ?? 17865) !== bridgePort ||
+            (savedBridge?.maxAgentSteps ?? 12) !== bridgeSteps ||
+            (savedBridge?.requireApprovalForSensitive ?? true) !==
+              currentModal.bridgeRequireApproval;
+          if (bridgeChanged) {
+            try {
+              const res = await invoke<BrowserBridgeUpdateResponse>(
+                "update_browser_bridge_config",
+                {
+                  enabled: currentModal.bridgeEnabled,
+                  port: bridgePort,
+                  maxAgentSteps: bridgeSteps,
+                  requireApprovalForSensitive: currentModal.bridgeRequireApproval,
+                  regenerateToken: false,
+                }
+              );
+              snapshot = res.snapshot;
+              syncViewModeFromSnapshot(snapshot);
+              if (modal === currentModal) {
+                currentModal.bridgeStatus = res.status;
+              }
+            } catch (err) {
+              saved = false;
+              if (modal === currentModal) {
+                currentModal.error = String(err);
+              } else if (snapshot) {
+                snapshot = { ...snapshot, notice: String(err) };
+              }
+            }
+          }
+        }
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {

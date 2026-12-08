@@ -61,6 +61,78 @@ pub fn default_global_shortcut() -> String {
   }
 }
 
+pub const DEFAULT_BROWSER_BRIDGE_PORT: u16 = 17865;
+pub const DEFAULT_BROWSER_BRIDGE_MAX_STEPS: u8 = 12;
+
+fn default_browser_bridge_port() -> u16 {
+  DEFAULT_BROWSER_BRIDGE_PORT
+}
+
+fn default_browser_bridge_max_steps() -> u8 {
+  DEFAULT_BROWSER_BRIDGE_MAX_STEPS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserBridgeConfig {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default = "default_browser_bridge_port")]
+  pub port: u16,
+  #[serde(default)]
+  pub token: String,
+  #[serde(default = "default_browser_bridge_max_steps")]
+  pub max_agent_steps: u8,
+  #[serde(default = "default_true")]
+  pub require_approval_for_sensitive: bool,
+}
+
+impl Default for BrowserBridgeConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      port: DEFAULT_BROWSER_BRIDGE_PORT,
+      token: String::new(),
+      max_agent_steps: DEFAULT_BROWSER_BRIDGE_MAX_STEPS,
+      require_approval_for_sensitive: true,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserBridgeStatus {
+  pub supported: bool,
+  pub enabled: bool,
+  pub running: bool,
+  pub port: u16,
+  pub connected_clients: usize,
+  pub last_error: Option<String>,
+  pub extension_dir: Option<String>,
+}
+
+pub const MIN_WARM_DESKTOP_VIEWS: u8 = 2;
+pub const MAX_WARM_DESKTOP_VIEWS_LIMIT: u8 = 24;
+pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 6;
+pub const DEFAULT_IDLE_RECLAIM_MINS: u16 = 10;
+pub const MAX_IDLE_RECLAIM_MINS: u16 = 180;
+
+pub fn normalize_max_warm_desktop_views(raw: u8) -> u8 {
+  raw.clamp(MIN_WARM_DESKTOP_VIEWS, MAX_WARM_DESKTOP_VIEWS_LIMIT)
+}
+
+pub fn normalize_idle_reclaim_mins(raw: u16) -> u16 {
+  raw.min(MAX_IDLE_RECLAIM_MINS)
+}
+
+fn default_max_warm_desktop_views() -> u8 {
+  DEFAULT_WARM_DESKTOP_VIEWS
+}
+
+fn default_idle_reclaim_mins() -> u16 {
+  DEFAULT_IDLE_RECLAIM_MINS
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -78,6 +150,12 @@ pub struct AppSettings {
   pub enable_protocol_transport: bool,
   #[serde(default)]
   pub webdav: WebDavConfig,
+  #[serde(default)]
+  pub browser_bridge: BrowserBridgeConfig,
+  #[serde(default = "default_max_warm_desktop_views")]
+  pub max_warm_desktop_views: u8,
+  #[serde(default = "default_idle_reclaim_mins")]
+  pub idle_reclaim_mins: u16,
 }
 
 impl Default for AppSettings {
@@ -90,6 +168,9 @@ impl Default for AppSettings {
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       enable_protocol_transport: true,
       webdav: WebDavConfig::default(),
+      browser_bridge: BrowserBridgeConfig::default(),
+      max_warm_desktop_views: default_max_warm_desktop_views(),
+      idle_reclaim_mins: default_idle_reclaim_mins(),
     }
   }
 }
@@ -729,6 +810,44 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_u64())
     {
       settings.silent_sync_interval_mins = interval.min(120) as u16;
+    }
+    if let Some(bridge_obj) = settings_obj
+      .get("browserBridge")
+      .or_else(|| settings_obj.get("browser_bridge"))
+      .and_then(|v| v.as_object())
+    {
+      if let Some(v) = bridge_obj.get("enabled").and_then(|v| v.as_bool()) {
+        settings.browser_bridge.enabled = v;
+      }
+      if let Some(v) = bridge_obj.get("port").and_then(|v| v.as_u64()) {
+        settings.browser_bridge.port = v as u16;
+      }
+      if let Some(v) = bridge_obj.get("token").and_then(|v| v.as_str()) {
+        settings.browser_bridge.token = v.trim().to_string();
+      }
+      if let Some(v) = bridge_obj.get("maxAgentSteps").and_then(|v| v.as_u64()) {
+        settings.browser_bridge.max_agent_steps = v.clamp(1, 30) as u8;
+      }
+      if let Some(v) = bridge_obj
+        .get("requireApprovalForSensitive")
+        .and_then(|v| v.as_bool())
+      {
+        settings.browser_bridge.require_approval_for_sensitive = v;
+      }
+    }
+    if let Some(v) = settings_obj
+      .get("maxWarmDesktopViews")
+      .or_else(|| settings_obj.get("max_warm_desktop_views"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.max_warm_desktop_views = normalize_max_warm_desktop_views(v as u8);
+    }
+    if let Some(v) = settings_obj
+      .get("idleReclaimMins")
+      .or_else(|| settings_obj.get("idle_reclaim_mins"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.idle_reclaim_mins = normalize_idle_reclaim_mins(v as u16);
     }
     if let Some(webdav_obj) = settings_obj.get("webdav").and_then(|v| v.as_object()) {
       if let Some(u) = webdav_obj.get("url").and_then(|v| v.as_str()) {
