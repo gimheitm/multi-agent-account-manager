@@ -344,6 +344,274 @@ const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
   } catch (_) {}
 })()"#;
 
+// Emoji 字体兜底：部分 Windows/WebView2 系统 emoji 字体缺新字形，账号页会显示豆腐块。
+// 只给含 emoji 的元素追加远程 Noto Color Emoji 子集，不打包字体文件，也不改站点正文字体。
+#[cfg(desktop)]
+const EMOJI_FALLBACK_INIT_JS: &str = r#"(() => {
+  try {
+    if (window.__maamEmojiFallbackInstalled) return;
+    window.__maamEmojiFallbackInstalled = true;
+
+    const CSS_URL = 'https://fonts.googleapis.com/css2?family=Noto+Color+Emoji&display=swap';
+    const EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}\u{203C}\u{2049}\u{3030}\u{303D}\u{3297}\u{3299}]/u;
+    const GENERIC_FAMILIES = new Set([
+      'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui',
+      'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'emoji', 'math', 'fangsong'
+    ]);
+    const SKIP_SELECTOR = 'textarea,input,select,script,style,noscript,svg,math,[contenteditable]:not([contenteditable="false"])';
+    const pendingRoots = new Set();
+    const pendingCodepoints = new Set();
+    const loadedSubsets = new Set();
+    const loadingSubsets = new Set();
+    let cssPromise = null;
+    let scanTimer = 0;
+    let fontTimer = 0;
+    let fallbackLinkAdded = false;
+
+    const splitFamilies = (value) => {
+      const parts = [];
+      let current = '';
+      let quote = '';
+      for (const ch of String(value || '')) {
+        if (quote) {
+          current += ch;
+          if (ch === quote) quote = '';
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+          current += ch;
+        } else if (ch === ',') {
+          if (current.trim()) parts.push(current.trim());
+          current = '';
+        } else {
+          current += ch;
+        }
+      }
+      if (current.trim()) parts.push(current.trim());
+      return parts;
+    };
+
+    const normalizeFamily = (value) => value.trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+
+    const withEmojiFallback = (value) => {
+      const parts = splitFamilies(value);
+      const existing = new Set(parts.map(normalizeFamily));
+      const additions = ['Noto Color Emoji', 'Segoe UI Emoji', 'Apple Color Emoji']
+        .filter((name) => !existing.has(name.toLowerCase()))
+        .map((name) => '"' + name + '"');
+      if (!additions.length) return value;
+      let insertAt = parts.length;
+      while (insertAt > 0 && GENERIC_FAMILIES.has(normalizeFamily(parts[insertAt - 1]))) {
+        insertAt -= 1;
+      }
+      parts.splice(insertAt, 0, ...additions);
+      return parts.join(', ');
+    };
+
+    const addFallbackLink = () => {
+      if (fallbackLinkAdded || !document.head) return;
+      fallbackLinkAdded = true;
+      const link = document.createElement('link');
+      link.id = '__maam-emoji-fallback-link';
+      link.rel = 'stylesheet';
+      link.href = CSS_URL;
+      document.head.appendChild(link);
+    };
+
+    const rangeMatches = (range, codepoint) => {
+      if (!range) return true;
+      return range.split(',').some((token) => {
+        const match = token.trim().match(/^U\+([0-9A-F?]+)(?:-([0-9A-F]+))?$/i);
+        if (!match) return false;
+        if (match[1].includes('?')) {
+          const low = parseInt(match[1].replace(/\?/g, '0'), 16);
+          const high = parseInt(match[1].replace(/\?/g, 'F'), 16);
+          return codepoint >= low && codepoint <= high;
+        }
+        const low = parseInt(match[1], 16);
+        const high = match[2] ? parseInt(match[2], 16) : low;
+        return codepoint >= low && codepoint <= high;
+      });
+    };
+
+    const parseFontBlocks = (css) => {
+      const blocks = [];
+      const matches = String(css || '').match(/@font-face\s*{[^}]+}/g) || [];
+      for (const block of matches) {
+        const urlMatch = block.match(/url\((https:[^)]+)\)/i);
+        if (!urlMatch) continue;
+        const rangeMatch = block.match(/unicode-range\s*:\s*([^;]+)/i);
+        blocks.push({
+          css: block,
+          url: urlMatch[1].replace(/^['"]|['"]$/g, ''),
+          range: rangeMatch ? rangeMatch[1].trim() : ''
+        });
+      }
+      return blocks;
+    };
+
+    const fetchFontBlocks = () => {
+      if (!cssPromise) {
+        cssPromise = fetch(CSS_URL, { credentials: 'omit', cache: 'force-cache' })
+          .then((response) => {
+            if (!response.ok) throw new Error('emoji font css ' + response.status);
+            return response.text();
+          })
+          .then(parseFontBlocks)
+          .catch((error) => {
+            cssPromise = null;
+            throw error;
+          });
+      }
+      return cssPromise;
+    };
+
+    const toBase64 = (buffer) => {
+      const bytes = new Uint8Array(buffer);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      }
+      return btoa(binary);
+    };
+
+    const appendFontCss = (css) => {
+      let style = document.getElementById('__maam-emoji-fallback-style');
+      if (!style) {
+        style = document.createElement('style');
+        style.id = '__maam-emoji-fallback-style';
+        (document.head || document.documentElement).appendChild(style);
+      }
+      style.textContent += css;
+    };
+
+    const loadNeededSubsets = async () => {
+      const codepoints = Array.from(pendingCodepoints);
+      pendingCodepoints.clear();
+      if (!codepoints.length) return;
+      try {
+        const blocks = await fetchFontBlocks();
+        const selected = blocks.filter((block) =>
+          !loadedSubsets.has(block.url) &&
+          !loadingSubsets.has(block.url) &&
+          codepoints.some((codepoint) => rangeMatches(block.range, codepoint))
+        );
+        await Promise.all(selected.map(async (block) => {
+          loadingSubsets.add(block.url);
+          try {
+            const response = await fetch(block.url, { credentials: 'omit', cache: 'force-cache' });
+            if (!response.ok) throw new Error('emoji font subset ' + response.status);
+            const dataUrl = 'data:font/woff2;base64,' + toBase64(await response.arrayBuffer());
+            appendFontCss(block.css.replace(block.url, dataUrl));
+            loadedSubsets.add(block.url);
+          } catch (_) {
+            addFallbackLink();
+          } finally {
+            loadingSubsets.delete(block.url);
+          }
+        }));
+      } catch (_) {
+        addFallbackLink();
+      }
+      if (pendingCodepoints.size) queueFontLoad();
+    };
+
+    const queueFontLoad = () => {
+      if (fontTimer) return;
+      fontTimer = setTimeout(() => {
+        fontTimer = 0;
+        loadNeededSubsets();
+      }, 120);
+    };
+
+    const collectCodepoints = (text) => {
+      for (const ch of String(text || '')) {
+        if (EMOJI_RE.test(ch)) {
+          pendingCodepoints.add(ch.codePointAt(0));
+          pendingCodepoints.add(0x200d);
+          pendingCodepoints.add(0xfe0f);
+        }
+      }
+    };
+
+    const applyToElement = (element, text) => {
+      if (!element) return;
+      if (element.closest && element.closest(SKIP_SELECTOR)) return;
+      collectCodepoints(text);
+      if (element.dataset.maamEmojiFallback === '1') {
+        queueFontLoad();
+        return;
+      }
+      const computed = window.getComputedStyle(element).fontFamily;
+      element.style.setProperty('font-family', withEmojiFallback(computed), 'important');
+      element.dataset.maamEmojiFallback = '1';
+      queueFontLoad();
+    };
+
+    const scan = (root, budget) => {
+      if (!root) return;
+      if (root.nodeType === Node.TEXT_NODE) {
+        if (EMOJI_RE.test(root.nodeValue || '')) applyToElement(root.parentElement, root.nodeValue);
+        return;
+      }
+      if (root.nodeType !== Node.ELEMENT_NODE && root.nodeType !== Node.DOCUMENT_NODE) return;
+      if (root.id === '__maam-emoji-fallback-style' || root.id === '__maam-emoji-fallback-link') return;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let visited = 0;
+      let node = walker.nextNode();
+      while (node && visited < budget) {
+        visited += 1;
+        if (EMOJI_RE.test(node.nodeValue || '')) {
+          applyToElement(node.parentElement, node.nodeValue);
+        }
+        node = walker.nextNode();
+      }
+    };
+
+    const queueScan = (root) => {
+      if (!root) return;
+      pendingRoots.add(root);
+      if (scanTimer) return;
+      scanTimer = setTimeout(() => {
+        scanTimer = 0;
+        const roots = Array.from(pendingRoots);
+        pendingRoots.clear();
+        roots.forEach((item) => scan(item, 3000));
+      }, 200);
+    };
+
+    const start = () => {
+      if (!document.documentElement) return;
+      scan(document.body || document.documentElement, 8000);
+      if (typeof MutationObserver !== 'function') return;
+      const observer = new MutationObserver((mutations) => {
+        for (const mutation of mutations) {
+          if (mutation.type === 'characterData') {
+            queueScan(mutation.target);
+          } else {
+            mutation.addedNodes.forEach((node) => {
+              if (node.id !== '__maam-emoji-fallback-style' &&
+                  node.id !== '__maam-emoji-fallback-link') {
+                queueScan(node);
+              }
+            });
+          }
+        }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        characterData: true,
+        subtree: true
+      });
+    };
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', start, { once: true });
+    } else {
+      start();
+    }
+  } catch (_) {}
+})();"#;
+
 // 链接弹窗顶栏：弹窗是无边框窗口，里面装的是外部网页（不是应用自己的前端），
 // 所以顶栏不能靠 React 画，只能由初始化脚本注入一条 52px 的固定顶栏，样式跟主窗口
 // 的 .wx-stage-header（浅色 #f5f5f5）保持一致。顶栏占的 52px 用 body padding-top
@@ -12106,6 +12374,7 @@ impl SessionManager {
     ))
     .initialization_script(LOGIN_CAPTURE_INIT_JS)
     .initialization_script(BACKGROUND_RAF_INIT_JS)
+    .initialization_script(EMOJI_FALLBACK_INIT_JS)
     .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
     .initialization_script(PROTOCOL_CAPTURE_INIT_JS);
 
