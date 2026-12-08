@@ -1462,7 +1462,9 @@ function saveScrollPosition(): void {
   if (pickerEl) {
     groupMemberPickerScrollTop = pickerEl.scrollTop;
   }
-  const modalCardEl = document.querySelector<HTMLElement>(".modal-card");
+  const modalCardEl =
+    document.querySelector<HTMLElement>(".settings-modal-body") ??
+    document.querySelector<HTMLElement>(".modal-card");
   if (modalCardEl) {
     modalCardScrollTop = modalCardEl.scrollTop;
   }
@@ -1491,7 +1493,9 @@ function restoreScrollPosition(): void {
     if (pickerEl) {
       pickerEl.scrollTop = groupMemberPickerScrollTop;
     }
-    const modalCardEl = document.querySelector<HTMLElement>(".modal-card");
+    const modalCardEl =
+      document.querySelector<HTMLElement>(".settings-modal-body") ??
+      document.querySelector<HTMLElement>(".modal-card");
     if (modalCardEl) {
       modalCardEl.scrollTop = modalCardScrollTop;
     }
@@ -1652,7 +1656,7 @@ async function setModal(next: ModalMode): Promise<void> {
   } else if (next.kind === "group-knowledge") {
     document.querySelector<HTMLTextAreaElement>("#modal-group-context-input")?.focus();
   } else if (next.kind === "settings") {
-    document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus();
+    document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus({ preventScroll: true });
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
   }
@@ -2129,9 +2133,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const bridgeBusy = Boolean(modal.bridgeBusy);
     const savedBridgeToken = state.settings.browserBridge?.token ?? "";
     return `
-      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card">
+      <div class="${modalOverlayClass()} settings-modal-overlay" role="dialog" aria-modal="true">
+        <div class="modal-card settings-modal-card">
           <div class="modal-title">${isMobile ? "应用设置" : "桌面端设置"}</div>
+          <div class="settings-modal-body">
           ${!isMobile ? `
           <label class="setting-row" for="modal-tray-checkbox">
             <span class="setting-label">关闭主窗口时最小化到系统托盘</span>
@@ -2262,6 +2267,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           ` : ""}
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
+          </div>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>取消</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? "保存中..." : "保存"}</button>
