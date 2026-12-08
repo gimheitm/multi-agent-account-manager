@@ -1890,17 +1890,36 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
         }
       }
 
+      // 清掉旧版 Today 失败时留下的无百分比占位明细，避免继续显示在卡片上。
+      const isLegacyTodayPlaceholder = (d) => Boolean(
+        d && d.planLabel === 'Today 用量' && typeof d.planUsedPercent !== 'number'
+      );
+      const clearLegacyTodayPlaceholder = () => {
+        window.__maamQuotaDetail = null;
+        window.__maamQuota = null;
+        try {
+          localStorage.removeItem('__maam_cached_quota__');
+          localStorage.removeItem('__maam_cached_quota_detail_v2__');
+        } catch (_) {}
+      };
+
       if (window.__maamQuotaDetail && window.__maamQuotaDetail.planLabel) {
         const d = window.__maamQuotaDetail;
-        const rem = typeof d.planUsedPercent === 'number' ? Math.max(0, 100 - d.planUsedPercent) : null;
-        return { text: d.planValue || d.planLabel, pct: rem, detail: d };
+        if (isLegacyTodayPlaceholder(d)) {
+          clearLegacyTodayPlaceholder();
+        } else {
+          const rem = typeof d.planUsedPercent === 'number' ? Math.max(0, 100 - d.planUsedPercent) : null;
+          return { text: d.planValue || d.planLabel, pct: rem, detail: d };
+        }
       }
 
       try {
         const cachedV2 = localStorage.getItem('__maam_cached_quota_detail_v2__');
         if (cachedV2) {
           const d = JSON.parse(cachedV2);
-          if (d && d.planLabel) {
+          if (isLegacyTodayPlaceholder(d)) {
+            clearLegacyTodayPlaceholder();
+          } else if (d && d.planLabel) {
             window.__maamQuotaDetail = d;
             const rem = typeof d.planUsedPercent === 'number' ? Math.max(0, 100 - d.planUsedPercent) : null;
             return { text: d.planValue || d.planLabel, pct: rem, detail: d };
@@ -2046,40 +2065,23 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       if (window.__maamTodayUsageAt && now - window.__maamTodayUsageAt < 5 * 60 * 1000) return;
       window.__maamTodayUsageAt = now;
       window.__maamTodayUsageBusy = true;
-      let diag = '';
-      const saveDiag = () => {
-        if (!diag) return;
-        try { window.__maamTodayUsageDiag = diag; } catch (_) {}
-        try {
-          if (typeof window.__maamSaveDetail === 'function') {
-            window.__maamSaveDetail({
-              planLabel: 'Today 用量',
-              planValue: '未同步：' + diag,
-              planSubtext: '诊断信息，修好后恢复正常显示',
-              planUsedPercent: null,
-              extraLabel: null, extraValue: null, extraSubtext: null, extraUsedPercent: null
-            });
-          }
-        } catch (_) {}
-      };
       try {
         const token = await getTodayToken(false);
-        if (!token) { diag = '造 token 失败'; saveDiag(); return; }
+        if (!token) return;
         let res = await fetch('https://api.todayai.cn/v1/pricing/status', {
           headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' }
         });
         if (res && res.status === 401) {
           const fresh = await getTodayToken(true);
-          if (!fresh) { diag = '造 token 失败(401后)'; saveDiag(); return; }
+          if (!fresh) return;
           res = await fetch('https://api.todayai.cn/v1/pricing/status', {
             headers: { Authorization: 'Bearer ' + fresh, Accept: 'application/json' }
           });
         }
-        if (!res) { diag = '用量接口无响应'; saveDiag(); return; }
-        if (!res.ok) { diag = '用量接口 ' + res.status; saveDiag(); return; }
+        if (!res || !res.ok) return;
         const data = await res.json();
         const usage = findTodayUsage(data, 0);
-        if (!usage) { diag = '接口返回无用量字段'; saveDiag(); return; }
+        if (!usage) return;
         // remainingPercent 是剩余（86）；progress 是已用进度（14），不能直接当剩余；
         // progressText 要看措辞：含“剩余”才是剩余，含“已使用/使用”则是已用。
         let remaining = typeof usage.remainingPercent === 'number' ? usage.remainingPercent : null;
@@ -2093,7 +2095,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
             else remaining = v;
           }
         }
-        if (remaining === null) { diag = '用量无剩余百分比'; saveDiag(); return; }
+        if (remaining === null) return;
         remaining = Math.max(0, Math.min(100, Math.round(remaining)));
         const used = 100 - remaining;
         const period = usage.period === 'weekly' ? '每周' : (usage.period === 'monthly' ? '每月' : '');
@@ -2126,10 +2128,8 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
         };
         if (typeof window.__maamSaveDetail === 'function') window.__maamSaveDetail(detail);
         window.__maamTodayUsageOkAt = Date.now();
-        try { window.__maamTodayUsageDiag = ''; } catch (_) {}
-      } catch (e) {
-        diag = '异常：' + (e && e.message ? String(e.message).slice(0, 40) : '未知');
-        saveDiag();
+      } catch (_) {
+        // 同步失败时保留已有正常用量，等待下一次节流重试。
       } finally {
         window.__maamTodayUsageBusy = false;
       }
@@ -14596,9 +14596,18 @@ impl SessionManager {
         // Today 没有额度探测：探针永远只会返回“正在同步额度…”占位符，绝不存它，
         // 已存的占位符也清掉，否则卡片会一直显示正在同步。
         if target.provider_id.is_today() && is_placeholder {
-          if target.quota_text.is_some() || target.quota_percent.is_some() {
+          let has_legacy_placeholder_detail = target.quota_detail.as_ref().is_some_and(|detail| {
+            detail.plan_label == "Today 用量" && detail.plan_used_percent.is_none()
+          });
+          if target.quota_text.is_some()
+            || target.quota_percent.is_some()
+            || has_legacy_placeholder_detail
+          {
             target.quota_text = None;
             target.quota_percent = None;
+            if has_legacy_placeholder_detail {
+              target.quota_detail = None;
+            }
             changed = true;
           }
         } else {

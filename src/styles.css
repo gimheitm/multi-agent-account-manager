@@ -6892,13 +6892,13 @@ body.wx-col-resizing * {
 }
 
 
-/* 桌面端设置：脱离账号栏，在整个窗口中央打开（尺寸对齐上游 v0.6.0）。
+/* 桌面端弹窗：脱离账号栏，在整个窗口中央打开（尺寸对齐上游 v0.6.0）。
    移动端不套用这组规则，settings-modal-body 在移动端保持 display: contents。 */
 .settings-modal-body {
   display: contents;
 }
 
-.desktop-shell .settings-modal-overlay {
+.desktop-shell .inline-modal {
   position: fixed;
   inset: 0;
   z-index: 90;
@@ -6909,17 +6909,42 @@ body.wx-col-resizing * {
   background: rgba(15, 23, 42, 0.42);
 }
 
-:root[data-theme="dark"] .desktop-shell .settings-modal-overlay {
+:root[data-theme="dark"] .desktop-shell .inline-modal {
   background: rgba(0, 0, 0, 0.52);
 }
 
-.desktop-shell .settings-modal-card {
+.desktop-shell .inline-modal .modal-card {
+  width: min(500px, calc(100vw - 48px));
+  max-width: none;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.18);
+}
+
+.desktop-shell .inline-modal .modal-card:not(.settings-modal-card):not(.direct-modal) > * {
+  flex-shrink: 0;
+}
+
+.desktop-shell .inline-modal .sync-modal-card,
+.desktop-shell .inline-modal .group-modal-card,
+.desktop-shell .inline-modal .group-knowledge-modal-card,
+.desktop-shell .inline-modal .proxy-pool-modal {
+  width: min(620px, calc(100vw - 48px));
+}
+
+.desktop-shell .inline-modal .direct-modal {
+  width: min(680px, calc(100vw - 48px));
+  height: min(84vh, 720px, calc(100vh - 48px));
+  max-height: calc(100vh - 48px);
+  overflow: hidden;
+}
+
+.desktop-shell .inline-modal .settings-modal-card {
   width: min(680px, calc(100vw - 48px));
   height: min(640px, calc(100vh - 48px));
-  max-width: none;
+  max-height: calc(100vh - 48px);
   padding: 18px;
   overflow: hidden;
-  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.18);
 }
 
 .desktop-shell .settings-modal-card > .modal-title,
