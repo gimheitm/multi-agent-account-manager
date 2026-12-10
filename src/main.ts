@@ -1459,11 +1459,17 @@ function formatLocalDateTime(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function formatCookieExpiry(acc: AccountRecord): CookieExpiryDisplay | null {
+function formatCookieExpiry(
+  acc: AccountRecord,
+  warningOnly = false
+): CookieExpiryDisplay | null {
   if (acc.authState === "logged_out") return null;
 
   if (typeof acc.cookieExpiresAtMs === "number") {
     const diffMs = acc.cookieExpiresAtMs - Date.now();
+    // 紧凑卡片只把 Cookie 当临期预警：剩 7 天以上不占一行，
+    // 账号设置详情仍可查看完整到期时间。
+    if (warningOnly && diffMs > 7 * 86_400_000) return null;
     const absStr = formatLocalDateTime(acc.cookieExpiresAtMs);
     if (diffMs <= 0) {
       return {
@@ -3106,7 +3112,7 @@ function renderAccountRowHtml(
   const pageError = isLoggedOut ? null : findAccountPageError(state, acc);
   const hasPageError = Boolean(pageError);
   const hasDetail = !isLoggedOut && !hasPageError && Boolean(acc.quotaDetail);
-  const cookieInfo = isLoggedOut || hasPageError ? null : formatCookieExpiry(acc);
+  const cookieInfo = isLoggedOut || hasPageError ? null : formatCookieExpiry(acc, true);
 
   const quotaState =
     isLoggedOut || hasPageError
@@ -3179,7 +3185,7 @@ function renderAccountRowHtml(
   // 卡片体：有明细时用详情面板；无明细时也按同一骨架渲染（额度条 + 百分比 + 文案行），
   // 不退回迷你行，这样每张卡形状一致，明细同步到后直接补全，不跳变。
   // Today 用量来自探针调 api.todayai.cn/v1/pricing/status：有真实额度数据时显示额度区，
-  // 还没拿到数据时不渲染（避免一直显示“正在同步额度…”）；Cookie 行始终保留。
+  // 还没拿到数据时不渲染（避免一直显示“正在同步额度…”）；Cookie 仅临期 7 天内显示。
   const hasQuotaSection = acc.providerId !== "today" || acc.quotaText != null || acc.quotaDetail != null;
   let cardBodyHtml = "";
   if (!isLoggedOut && !hasPageError && acc.quotaDetail) {
@@ -4340,7 +4346,7 @@ function renderNativeDirectStageCard(
   acc: AccountRecord,
   isModal: boolean
 ): string {
-  const cookieInfo = formatCookieExpiry(acc);
+  const cookieInfo = formatCookieExpiry(acc, true);
   const boundPool = acc.proxyPoolId
     ? (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId)
     : undefined;

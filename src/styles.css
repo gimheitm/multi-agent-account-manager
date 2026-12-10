@@ -6440,7 +6440,7 @@ body,
   color: var(--wx-text-sub);
 }
 
-/* 桌面左栏账号卡再收紧一档：完整卡约省 15px，信息不删，Cookie 行仍独立常显。 */
+/* 桌面左栏账号卡再收紧一档：完整卡约省 15px；Cookie 仅剩 7 天内才显示。 */
 .desktop-shell .middle-column .account-list {
   padding: 6px 9px 12px;
   gap: 5px;
