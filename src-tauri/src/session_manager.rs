@@ -5027,11 +5027,52 @@ pub struct ScanQrResult {
 }
 
 #[cfg(desktop)]
+struct PendingHarkLogin {
+  uuid: String,
+  verifier: String,
+  region: Option<String>,
+  expires_at: std::time::Instant,
+  browser_url: String,
+}
+
+#[cfg(desktop)]
 #[derive(Default)]
 struct PendingHarkLoginState {
-  nonces: HashMap<String, (String, String, Option<String>)>,
-  latest_nonce: Option<String>,
-  last_oauth_urls: HashMap<String, String>,
+  nonces: HashMap<String, PendingHarkLogin>,
+}
+
+#[cfg(desktop)]
+impl PendingHarkLoginState {
+  fn register(
+    &mut self,
+    uuid: &str,
+    started: crate::protocol_hark::HarkSocialOAuthStart,
+  ) -> (String, String) {
+    let now = std::time::Instant::now();
+    self
+      .nonces
+      .retain(|_, pending| pending.uuid != uuid && pending.expires_at > now);
+    self.nonces.insert(
+      started.pkce.nonce.clone(),
+      PendingHarkLogin {
+        uuid: uuid.to_string(),
+        verifier: started.pkce.verifier,
+        region: started.region,
+        expires_at: now + std::time::Duration::from_secs(600),
+        browser_url: started.browser_url.clone(),
+      },
+    );
+    (started.pkce.nonce, started.browser_url)
+  }
+
+  fn browser_url(&self, uuid: &str) -> Option<String> {
+    let now = std::time::Instant::now();
+    self
+      .nonces
+      .values()
+      .find(|pending| pending.uuid == uuid && pending.expires_at > now)
+      .map(|pending| pending.browser_url.clone())
+  }
 }
 
 const MAX_PROTOCOL_AUTO_APPROVALS: usize = 6;
@@ -5297,6 +5338,10 @@ pub struct SessionManager {
   recent_downloads: std::sync::Mutex<HashMap<u64, PathBuf>>,
   #[cfg(desktop)]
   group_worker_semaphore: Arc<tokio::sync::Semaphore>,
+  #[cfg(windows)]
+  windows_cookie_read_semaphore: Arc<tokio::sync::Semaphore>,
+  #[cfg(windows)]
+  windows_protocol_cookie_cache: std::sync::Mutex<HashMap<AccountKey, (String, u64)>>,
   #[cfg(desktop)]
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
   #[cfg(desktop)]
@@ -5337,6 +5382,10 @@ impl SessionManager {
       recent_downloads: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       group_worker_semaphore: Arc::new(tokio::sync::Semaphore::new(GROUP_MAX_CONCURRENT_WORKERS)),
+      #[cfg(windows)]
+      windows_cookie_read_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+      #[cfg(windows)]
+      windows_protocol_cookie_cache: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
       #[cfg(desktop)]
@@ -7016,6 +7065,19 @@ impl SessionManager {
     }
   }
 
+  fn invalidate_windows_protocol_cookie_cache(&self, key: &AccountKey) {
+    #[cfg(windows)]
+    {
+      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+        cache.remove(key);
+      }
+    }
+    #[cfg(not(windows))]
+    {
+      let _ = key;
+    }
+  }
+
   #[cfg(windows)]
   async fn read_windows_webview_cookies(
     webview: tauri::Webview,
@@ -7049,9 +7111,9 @@ impl SessionManager {
       let summary = platform::summarize_cookie_expiry(&metas, current_ms);
       Ok((header, summary))
     });
-    // v0.4.1 同款兜底：WebView2 读 Cookie 卡住时 6 秒超时返回干净错误，
+    // WebView2 读 Cookie 卡住时 12 秒超时返回干净错误（上游 v0.6.2 由 6 秒放宽），
     // 而不是无限挂起拖住切号/同步（同文件 read_windows_cookie_specs_for_hosts 已有）。
-    tokio::time::timeout(std::time::Duration::from_secs(6), task)
+    tokio::time::timeout(std::time::Duration::from_secs(12), task)
       .await
       .map_err(|_| "读取账号 Cookie 超时".to_string())?
       .map_err(|_| "读取账号 Cookie 中断".to_string())?
@@ -7063,7 +7125,7 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
     label_prefix: &str,
-  ) -> Result<Option<(PathBuf, Uuid, tauri::Webview, bool)>, String> {
+  ) -> Result<Option<(PathBuf, Uuid, tauri::Webview, Option<tokio::sync::OwnedSemaphorePermit>)>, String> {
     let uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
     let (profile_dir, existing, proxy) = {
       let locked = self.inner.lock().await;
@@ -7087,13 +7149,29 @@ impl SessionManager {
     };
 
     if let Some(webview) = existing {
-      return Ok(Some((profile_dir, uuid, webview, false)));
+      return Ok(Some((profile_dir, uuid, webview, None)));
     }
     if !profile_dir.is_dir() {
       return Ok(None);
     }
 
-    let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    // 临时读 Cookie 的 webview 并发限流 2（上游 v0.6.2），避免多账号同时冷读挤爆 WebView2。
+    let permit = Arc::clone(&self.windows_cookie_read_semaphore)
+      .acquire_owned()
+      .await
+      .map_err(|_| "Cookie 读取队列不可用".to_string())?;
+    {
+      let locked = self.inner.lock().await;
+      if let Some(webview) = locked
+        .warm_pool
+        .get(key)
+        .and_then(|entry| app.get_webview(&entry.webview_label))
+      {
+        return Ok(Some((profile_dir, uuid, webview, None)));
+      }
+    }
+
+    let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let webview = loop {
       let window = app
         .get_window("main")
@@ -7123,7 +7201,7 @@ impl SessionManager {
         Err(_) => return Err("无法打开该账号的会话资料，请重试".to_string()),
       }
     };
-    Ok(Some((profile_dir, uuid, webview, true)))
+    Ok(Some((profile_dir, uuid, webview, Some(permit))))
   }
 
   #[cfg(windows)]
@@ -7133,7 +7211,7 @@ impl SessionManager {
     key: &AccountKey,
     url: Url,
   ) -> Result<(String, platform::CookieExpirySummary), String> {
-    let Some((profile_dir, uuid, webview, temporary)) = self
+    let Some((profile_dir, uuid, webview, permit)) = self
       .resolve_or_create_windows_cookie_webview(app, key, "cookie")
       .await?
     else {
@@ -7145,9 +7223,10 @@ impl SessionManager {
       Self::read_windows_webview_cookies(webview.clone(), url).await
     }
     .await;
-    if temporary {
+    if permit.is_some() {
       let _ = webview.close();
     }
+    drop(permit);
     result
   }
 
@@ -7159,7 +7238,7 @@ impl SessionManager {
     allowed_hosts: Vec<String>,
     urls: Vec<Url>,
   ) -> Result<Vec<platform::ImportedCookieSpec>, String> {
-    let Some((profile_dir, uuid, webview, temporary)) = self
+    let Some((profile_dir, uuid, webview, permit)) = self
       .resolve_or_create_windows_cookie_webview(app, key, "sync-cookie")
       .await?
     else {
@@ -7247,16 +7326,17 @@ impl SessionManager {
         }
         Ok::<Vec<platform::ImportedCookieSpec>, String>(out)
       });
-      tokio::time::timeout(std::time::Duration::from_secs(6), task)
+      tokio::time::timeout(std::time::Duration::from_secs(12), task)
         .await
         .map_err(|_| "读取账号 Cookie 超时".to_string())?
         .map_err(|_| "读取账号 Cookie 中断".to_string())?
     }
     .await;
 
-    if temporary {
+    if permit.is_some() {
       let _ = webview.close();
     }
+    drop(permit);
     result
   }
 
@@ -7349,6 +7429,9 @@ impl SessionManager {
       if created_temp {
         let _ = wv.close();
       }
+      if apply_res.is_ok() {
+        self.invalidate_windows_protocol_cookie_cache(key);
+      }
       apply_res
     }
 
@@ -7380,6 +7463,7 @@ impl SessionManager {
         mobile_specs,
       )
       .await?;
+      self.invalidate_windows_protocol_cookie_cache(key);
       Ok(None)
     }
 
@@ -7448,6 +7532,11 @@ impl SessionManager {
     let win_cold_summary = self
       .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs)
       .await?;
+    self.invalidate_windows_protocol_cookie_cache(&key);
+    #[cfg(desktop)]
+    if provider_id.is_hark() {
+      self.clear_pending_hark_login(&uuid);
+    }
 
     #[cfg(desktop)]
     {
@@ -7552,6 +7641,11 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
 
+    self.invalidate_windows_protocol_cookie_cache(&key);
+    #[cfg(desktop)]
+    if provider_id.is_hark() {
+      self.clear_pending_hark_login(&uuid);
+    }
     let closed_desktop_view = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -7703,43 +7797,59 @@ impl SessionManager {
 
   
   #[cfg(desktop)]
+  fn clear_pending_hark_login(&self, uuid: &str) {
+    if let Ok(mut state) = self.hark_login_state.lock() {
+      state.nonces.retain(|_, pending| pending.uuid != uuid);
+    }
+  }
+
+  #[cfg(desktop)]
   async fn handle_hark_oauth_callback(
     self: &Arc<Self>,
     app: &AppHandle,
     payload: platform::HarkOAuthCallbackPayload,
   ) {
-    let entry = {
-      let mut state = self.hark_login_state.lock().unwrap();
-      let picked = payload
-        .nonce
-        .as_deref()
-        .and_then(|n| state.nonces.remove(n).map(|v| (n.to_string(), v)))
-        .or_else(|| {
-          let latest = state.latest_nonce.take()?;
-          state.nonces.remove(&latest).map(|v| (latest, v))
-        });
-      if let Some((ref used_nonce, _)) = picked {
-        if state.latest_nonce.as_deref() == Some(used_nonce.as_str()) {
-          state.latest_nonce = None;
-        }
-      }
-      picked.map(|(_, v)| v)
-    };
-    let Some((uuid, verifier, stored_region)) = entry else {
+    // 上游 v0.6.2 收紧：nonce 必带且精确匹配，不再 latest 兜底；10 分钟过期。
+    let Some(nonce) = payload.nonce.as_deref() else {
       return;
     };
+    let entry = self.hark_login_state.lock().unwrap().nonces.remove(nonce);
+    let Some(PendingHarkLogin {
+      uuid,
+      verifier,
+      region: stored_region,
+      expires_at,
+      ..
+    }) = entry
+    else {
+      return;
+    };
+    if expires_at <= std::time::Instant::now() {
+      self
+        .finish_hark_oauth_error(app, &uuid, "等待浏览器授权超过 10 分钟，请重新登录".to_string())
+        .await;
+      return;
+    }
 
     if let Some(code) = payload.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-      let proxy_url = {
+      let proxy_result = {
         let locked = self.inner.lock().await;
         locked
           .store
           .accounts
           .iter()
           .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-          .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+          .map(|acc| Self::resolve_account_effective_proxy(&locked.store, acc))
+          .transpose()
       };
-      let region = payload.region.as_deref().or(stored_region.as_deref());
+      let proxy_url = match proxy_result {
+        Ok(proxy) => proxy.flatten(),
+        Err(err) => {
+          self.finish_hark_oauth_error(app, &uuid, err).await;
+          return;
+        }
+      };
+      let region = stored_region.as_deref().or(payload.region.as_deref());
       match crate::protocol_hark::redeem_hark_desktop_code(
         proxy_url.as_ref(),
         code,
@@ -7749,10 +7859,6 @@ impl SessionManager {
       .await
       {
         Ok(cookies_json) => {
-          {
-            let mut state = self.hark_login_state.lock().unwrap();
-            state.last_oauth_urls.remove(&uuid);
-          }
           match self
             .import_account_cookies(app, "hark", &uuid, &cookies_json)
             .await
@@ -7760,6 +7866,10 @@ impl SessionManager {
             Ok(_) => {
               let snap = {
                 let mut locked = self.inner.lock().await;
+                if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+                  locked.hark_browser_waiting_uuid = None;
+                  Self::apply_desktop_layout_locked(app, &locked);
+                }
                 locked.notice = None;
                 Self::snapshot_from_locked(&locked)
               };
@@ -7775,15 +7885,22 @@ impl SessionManager {
     }
 
     if let Some(raw_cookie) = payload.cookie.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-      {
-        let mut state = self.hark_login_state.lock().unwrap();
-        state.last_oauth_urls.remove(&uuid);
-      }
       match self
         .import_account_cookies(app, "hark", &uuid, raw_cookie)
         .await
       {
-        Ok(_) => platform::focus_main_window(app),
+        Ok(_) => {
+          let snap = {
+            let mut locked = self.inner.lock().await;
+            if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+              locked.hark_browser_waiting_uuid = None;
+              Self::apply_desktop_layout_locked(app, &locked);
+            }
+            Self::snapshot_from_locked(&locked)
+          };
+          self.emit_snapshot(app, &snap);
+          platform::focus_main_window(app);
+        }
         Err(err) => self.finish_hark_oauth_error(app, &uuid, err).await,
       }
       return;
@@ -7827,14 +7944,22 @@ impl SessionManager {
       })
       .unwrap_or_else(|| "google".to_string());
 
-    let proxy_url = {
+    let proxy_result = {
       let locked = self.inner.lock().await;
       locked
         .store
         .accounts
         .iter()
         .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+        .map(|acc| Self::resolve_account_effective_proxy(&locked.store, acc))
+        .transpose()
+    };
+    let proxy_url = match proxy_result {
+      Ok(proxy) => proxy.flatten(),
+      Err(err) => {
+        self.finish_hark_oauth_error(app, uuid, err).await;
+        return;
+      }
     };
 
     let mgr_cb = Arc::clone(self);
@@ -7883,18 +8008,7 @@ impl SessionManager {
       }
     };
 
-    let browser_url = started.browser_url.clone();
-    {
-      let mut state = self.hark_login_state.lock().unwrap();
-      state.nonces.insert(
-        started.pkce.nonce.clone(),
-        (uuid.to_string(), started.pkce.verifier, started.region),
-      );
-      state.latest_nonce = Some(started.pkce.nonce);
-      state
-        .last_oauth_urls
-        .insert(uuid.to_string(), browser_url.clone());
-    }
+    let (nonce, browser_url) = self.hark_login_state.lock().unwrap().register(uuid, started);
 
     {
       let mut locked = self.inner.lock().await;
@@ -7906,18 +8020,13 @@ impl SessionManager {
       self.emit_snapshot(app, &snap);
     }
 
-    let url_to_open = browser_url.clone();
-    let res = tokio::task::spawn_blocking(move || platform::open_external_browser(&url_to_open))
+    let res = tokio::task::spawn_blocking(move || platform::open_external_browser(&browser_url))
       .await
       .map_err(|e| format!("拉起系统浏览器失败: {e}"))
       .and_then(|r| r);
     if let Err(err) = res {
-      let snap = {
-        let mut locked = self.inner.lock().await;
-        locked.notice = Some(err);
-        Self::snapshot_from_locked(&locked)
-      };
-      self.emit_snapshot(app, &snap);
+      self.hark_login_state.lock().unwrap().nonces.remove(&nonce);
+      self.finish_hark_oauth_error(app, uuid, err).await;
     }
   }
 
@@ -7939,14 +8048,12 @@ impl SessionManager {
     }
     #[cfg(desktop)]
     {
-      let url = {
-        let state = self.hark_login_state.lock().unwrap();
-        state
-          .last_oauth_urls
-          .get(&uuid)
-          .cloned()
-          .unwrap_or_else(|| "https://app.hark.com/login".to_string())
-      };
+      let url = self
+        .hark_login_state
+        .lock()
+        .unwrap()
+        .browser_url(&uuid)
+        .ok_or_else(|| "Hark 授权已失效，请返回登录页重试".to_string())?;
       tokio::task::spawn_blocking(move || platform::open_external_browser(&url))
         .await
         .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
@@ -7962,9 +8069,7 @@ impl SessionManager {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     #[cfg(desktop)]
     {
-      let mut state = self.hark_login_state.lock().unwrap();
-      state.last_oauth_urls.remove(&uuid);
-      state.nonces.retain(|_, (u, _, _)| u != &uuid);
+      self.clear_pending_hark_login(&uuid);
     }
     let snap = {
       let mut locked = self.inner.lock().await;
@@ -8087,9 +8192,30 @@ impl SessionManager {
     #[cfg(windows)]
     {
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
+      // 5 分钟协议 Cookie 缓存（上游 v0.6.2）：仅账号不在 warm pool 时用，
+      // warm 时页面可能刚刷新登录态，必须现读；失效点见 invalidate 调用处。
+      let in_warm_pool = {
+        let locked = self.inner.lock().await;
+        locked.warm_pool.contains_key(key)
+      };
+      if !in_warm_pool {
+        let now = now_ms();
+        if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+          if let Some((header, ts)) = cache.get(key) {
+            if now.saturating_sub(*ts) < 300_000 && !header.trim().is_empty() {
+              return Ok(header.clone());
+            }
+          }
+        }
+      }
       let (header, _) = self
         .read_windows_cookies_for_url(app, key, url)
         .await?;
+      if !header.trim().is_empty() {
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          cache.insert(key.clone(), (header.clone(), now_ms()));
+        }
+      }
       return Ok(header);
     }
     #[cfg(mobile)]
@@ -8937,6 +9063,7 @@ impl SessionManager {
           });
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+          mgr.invalidate_windows_protocol_cookie_cache(&key);
           mgr
             .update_direct_reply(
               &app_handle,
@@ -9428,6 +9555,7 @@ impl SessionManager {
           });
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+          mgr.invalidate_windows_protocol_cookie_cache(&key);
           mgr
             .update_direct_reply(
               &app_handle,
@@ -9896,6 +10024,11 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
 
+    self.invalidate_windows_protocol_cookie_cache(&key);
+    #[cfg(desktop)]
+    if provider_id.is_hark() {
+      self.clear_pending_hark_login(&uuid);
+    }
     let (was_active, closed_desktop_view) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -10307,7 +10440,10 @@ impl SessionManager {
 
     match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(reply.text),
-      crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => Err(msg),
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+        self.invalidate_windows_protocol_cookie_cache(&key);
+        Err(msg)
+      }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
       crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
         Err(format!("服务端需要高危操作确认：{}", approval.summary))
@@ -12216,8 +12352,10 @@ impl SessionManager {
     target_dir.join(format!("{stem}-{}", now_ms()))
   }
 
+  // 明确下载信号（上游 v0.6.2）：签名/附件类 query。带这类信号的链接
+  // 不当外链用系统浏览器打开，而是放行给 webview 下载处理。
   #[cfg(desktop)]
-  fn is_probable_download_url(url: &Url) -> bool {
+  fn has_explicit_download_hint(url: &Url) -> bool {
     if !matches!(url.scheme(), "https" | "http") {
       return false;
     }
@@ -12230,15 +12368,28 @@ impl SessionManager {
         || ql.contains("attachment")
         || ql.contains("dl=1")
         || ql.contains("x-amz-signature=")
+        || ql.contains("x-goog-signature=")
+        || ql.contains("ossaccesskeyid=")
       {
         return true;
       }
+    }
+    false
+  }
+
+  #[cfg(desktop)]
+  fn is_probable_download_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "https" | "http") {
+      return false;
+    }
+    if Self::has_explicit_download_hint(url) {
+      return true;
     }
     let path_low = url.path().to_ascii_lowercase();
     [
       ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".mp4", ".webm", ".mov", ".mp3", ".wav",
       ".pdf", ".zip", ".tar", ".gz", ".7z", ".rar", ".csv", ".tsv", ".json", ".md", ".txt", ".docx",
-      ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".py", ".js", ".ts", ".html", ".xml", ".yaml",
+      ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".py", ".js", ".ts", ".xml", ".yaml",
       ".yml", ".apk", ".dmg", ".exe", ".msi", ".deb", ".epub",
     ]
     .iter()
@@ -12246,12 +12397,12 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  const LINK_SHIM_HOSTS: &[&str] = &["l.meta.ai", "l.facebook.com", "lm.facebook.com", "l.instagram.com"];
+
+  #[cfg(desktop)]
   fn unwrap_link_shim_url(url: &Url) -> Option<Url> {
     let host = url.host_str()?.to_ascii_lowercase();
-    if !matches!(
-      host.as_str(),
-      "l.meta.ai" | "l.facebook.com" | "lm.facebook.com" | "l.instagram.com"
-    ) {
+    if !Self::LINK_SHIM_HOSTS.contains(&host.as_str()) {
       return None;
     }
     for (k, v) in url.query_pairs() {
@@ -12419,6 +12570,47 @@ impl SessionManager {
     let app_for_popup_dl = app.clone();
     let pending_for_popup_dl = Arc::clone(&pending_downloads);
 
+    // 外链拦截（上游 v0.6.2）：非白名单域名点击改为新窗口（最终系统浏览器），
+    // 不把账号页导航走；Google 登录/reCAPTCHA/嵌入 widget 放行，link-shim 仍解包。
+    let allowed_link_hosts: Vec<_> = provider_spec
+      .allowed_hosts
+      .iter()
+      .map(String::as_str)
+      .chain(crate::providers::EMBEDDED_WIDGET_HOSTS.iter().copied())
+      .collect();
+    let external_links_script = format!(
+      r#"(() => {{
+        const allowed = {};
+        const shims = {};
+        const matches = (host, domain) => host === domain || host.endsWith('.' + domain);
+        function openExternal(event) {{
+          if (!event.isTrusted || event.defaultPrevented) return;
+          if (event.type === 'auxclick' && event.button !== 1) return;
+          const anchor = event.composedPath().find(node => node instanceof HTMLAnchorElement && node.hasAttribute('href'));
+          if (!anchor || anchor.hasAttribute('download')) return;
+          let url;
+          try {{
+            url = new URL(anchor.href, location.href);
+          }} catch (_) {{
+            return;
+          }}
+          if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return;
+          const host = url.hostname.toLowerCase();
+          if (matches(host, 'accounts.google.com')) return;
+          const captcha = (host === 'google.com' || host === 'www.google.com') && url.pathname.startsWith('/recaptcha');
+          if (url.protocol === 'https:' && !shims.includes(host) &&
+              (captcha || allowed.some(domain => domain === '*' || matches(host, domain)))) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          window.open(url.href, '_blank', 'noopener,noreferrer');
+        }}
+        window.addEventListener('click', openExternal, true);
+        window.addEventListener('auxclick', openExternal, true);
+      }})();"#,
+      serde_json::json!(allowed_link_hosts),
+      serde_json::json!(Self::LINK_SHIM_HOSTS),
+    );
+
     let proto_capture_active = self.protocol_capture.load(Ordering::SeqCst);
     #[allow(unused_mut)]
     let mut builder = tauri::webview::WebviewBuilder::new(
@@ -12445,7 +12637,8 @@ impl SessionManager {
     .initialization_script(BACKGROUND_RAF_INIT_JS)
     .initialization_script(EMOJI_FALLBACK_INIT_JS)
     .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
-    .initialization_script(PROTOCOL_CAPTURE_INIT_JS);
+    .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
+    .initialization_script(external_links_script);
 
     if key_for_load.provider_id.is_hark() {
       builder = builder.initialization_script(
@@ -12502,6 +12695,9 @@ impl SessionManager {
           false
         }
         NavigationDecision::Deny => {
+          if Self::has_explicit_download_hint(url) {
+            return true;
+          }
           if Self::is_probable_download_url(url) {
             let _ = open::that_detached(url.as_str());
           }
@@ -12519,7 +12715,7 @@ impl SessionManager {
         if matches!(
           classify_top_level_url(&spec_for_popup, &unwrapped, false),
           NavigationDecision::Deny
-        ) && !Self::is_probable_download_url(&unwrapped)
+        ) && !Self::has_explicit_download_hint(&unwrapped)
         {
           let _ = open::that_detached(unwrapped.as_str());
           return tauri::webview::NewWindowResponse::Deny;
@@ -12540,10 +12736,12 @@ impl SessionManager {
           return tauri::webview::NewWindowResponse::Deny;
         }
         NavigationDecision::Deny => {
-          if matches!(url.scheme(), "https" | "http") {
-            let _ = open::that_detached(url.as_str());
+          if !Self::has_explicit_download_hint(&url) {
+            if matches!(url.scheme(), "https" | "http") {
+              let _ = open::that_detached(url.as_str());
+            }
+            return tauri::webview::NewWindowResponse::Deny;
           }
-          return tauri::webview::NewWindowResponse::Deny;
         }
         NavigationDecision::AllowBlank | NavigationDecision::AllowHttps => {}
       }
@@ -12638,7 +12836,7 @@ impl SessionManager {
           }
           NavigationDecision::Deny => {
             let target = Self::unwrap_link_shim_url(nav_url).unwrap_or_else(|| nav_url.clone());
-            if Self::is_probable_download_url(&target) {
+            if Self::has_explicit_download_hint(&target) || Self::is_probable_download_url(&target) {
               return true;
             }
             if matches!(target.scheme(), "https" | "http") {
@@ -14715,6 +14913,7 @@ impl SessionManager {
     key: AccountKey,
     view_instance_id: u64,
   ) {
+    self.invalidate_windows_protocol_cookie_cache(&key);
     let snap_opt = {
       let mut locked = self.inner.lock().await;
       Self::apply_logged_out_state_locked(&mut locked, &key, view_instance_id)
@@ -15046,6 +15245,9 @@ impl SessionManager {
       }
     }
 
+    if became_authenticated {
+      self.invalidate_windows_protocol_cookie_cache(&key);
+    }
     #[allow(unused_mut)]
     if let Some(mut snap) = snap_opt {
       if became_authenticated && key.provider_id.is_hark() {
@@ -17963,6 +18165,7 @@ impl SessionManager {
         Some(Some(reply.text))
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
+        self.invalidate_windows_protocol_cookie_cache(&member_key);
         eprintln!(
           "[protocol] {:?} {} -> NeedsAuth: {}",
           member_key.provider_id, member_key.uuid, reason

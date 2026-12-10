@@ -198,7 +198,7 @@ pub fn host_matches(host: &str, domain: &str) -> bool {
   host.to_ascii_lowercase().ends_with(&suffix)
 }
 
-const EMBEDDED_WIDGET_HOSTS: &[&str] = &[
+pub(crate) const EMBEDDED_WIDGET_HOSTS: &[&str] = &[
   "challenges.cloudflare.com",
   "turnstile.cloudflare.com",
   "hcaptcha.com",
