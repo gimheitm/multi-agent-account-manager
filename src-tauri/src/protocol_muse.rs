@@ -531,53 +531,108 @@ pub async fn fetch_gateway_creds(
   client: &reqwest::Client,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
-  let _ = client
-    .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
-    .headers(muse_headers(cookie_header))
-    .json(&serde_json::json!({ "retry_count": 0 }))
-    .send()
-    .await;
-
+  // 上游 v0.6.2 唤醒重试：VM 冷启动/网络抖动时在 50 秒内反复 wake + lease，
+  // 单次 lease 网络错误不再立刻放弃（连续 3 次才停），浏览器伴侣等协议线受益。
   let mut leased: Option<(String, String, String)> = None;
-  for vm_type in ["standard", "hatch_vm"] {
-    let resp = match client
-      .post(format!("{MUSE_ORIGIN}/api/hatch/lease-vm"))
-      .headers(muse_headers(cookie_header))
-      .json(&serde_json::json!({ "vmType": vm_type }))
-      .send()
-      .await
-    {
-      Ok(r) => r,
-      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse lease-vm 失败: {e}")),
-    };
-    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-      return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  let mut fatal_status: Option<String> = None;
+  let mut last_lease_err: Option<String> = None;
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+  let mut consecutive_net_errs = 0usize;
+
+  'wake_loop: for round in 0..14usize {
+    let rem_secs = deadline
+      .saturating_duration_since(tokio::time::Instant::now())
+      .as_secs();
+    if rem_secs < 2 {
+      break 'wake_loop;
     }
-    if !resp.status().is_success() {
-      continue;
+    if round % 3 == 0 {
+      let _ = client
+        .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
+        .headers(muse_headers(cookie_header))
+        .timeout(Duration::from_secs(rem_secs.min(4)))
+        .json(&serde_json::json!({ "retry_count": round }))
+        .send()
+        .await;
     }
-    if let Ok(v) = resp.json::<Value>().await {
-      let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
-      let gw = v.get("gatewayUrl").and_then(|s| s.as_str()).unwrap_or("");
-      let vm_name = v.get("vmName").and_then(|s| s.as_str()).unwrap_or("");
-      let vm_id = v
-        .get("vmId")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(vm_name);
-      if status == "assigned" && !gw.is_empty() && !vm_id.is_empty() {
-        leased = Some((
-          vm_id.to_string(),
-          if vm_name.is_empty() { vm_id.to_string() } else { vm_name.to_string() },
-          gw.to_string(),
-        ));
-        break;
+
+    for vm_type in ["standard", "hatch_vm"] {
+      let step_rem_secs = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_secs();
+      if step_rem_secs < 2 {
+        break 'wake_loop;
       }
+      let resp = match client
+        .post(format!("{MUSE_ORIGIN}/api/hatch/lease-vm"))
+        .headers(muse_headers(cookie_header))
+        .timeout(Duration::from_secs(step_rem_secs.min(15)))
+        .json(&serde_json::json!({ "vmType": vm_type }))
+        .send()
+        .await
+      {
+        Ok(r) => {
+          consecutive_net_errs = 0;
+          r
+        }
+        Err(e) => {
+          consecutive_net_errs += 1;
+          last_lease_err = Some(e.to_string());
+          if consecutive_net_errs >= 3 {
+            break 'wake_loop;
+          }
+          continue;
+        }
+      };
+      if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+        return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+      }
+      if !resp.status().is_success() {
+        continue;
+      }
+      if let Ok(v) = resp.json::<Value>().await {
+        let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        let gw = v.get("gatewayUrl").and_then(|s| s.as_str()).unwrap_or("");
+        let vm_name = v.get("vmName").and_then(|s| s.as_str()).unwrap_or("");
+        let vm_id = v
+          .get("vmId")
+          .and_then(|s| s.as_str())
+          .filter(|s| !s.is_empty())
+          .unwrap_or(vm_name);
+        if status == "assigned" && !gw.is_empty() && !vm_id.is_empty() {
+          leased = Some((
+            vm_id.to_string(),
+            if vm_name.is_empty() { vm_id.to_string() } else { vm_name.to_string() },
+            gw.to_string(),
+          ));
+          break 'wake_loop;
+        }
+        let status_l = status.trim().to_ascii_lowercase();
+        if matches!(
+          status_l.as_str(),
+          "error" | "failed" | "disconnected" | "suspended" | "banned" | "denied" | "disabled"
+        ) {
+          fatal_status = Some(status.trim().to_string());
+          break 'wake_loop;
+        }
+      }
+    }
+
+    if round < 13 {
+      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if rem <= Duration::from_millis(200) {
+        break 'wake_loop;
+      }
+      tokio::time::sleep(rem.min(Duration::from_millis(1800))).await;
     }
   }
 
   let Some((vm_id, vm_name, gateway_url)) = leased else {
-    return ProtocolOutcome::FallbackWebView("Muse VM 暂未分配，回退 WebView".to_string());
+    let msg = fatal_status
+      .map(|s| format!("Muse VM 状态异常 ({s})，回退 WebView"))
+      .or_else(|| last_lease_err.map(|e| format!("Muse lease-vm 失败: {e}")))
+      .unwrap_or_else(|| "Muse VM 暂未分配，回退 WebView".to_string());
+    return ProtocolOutcome::FallbackWebView(msg);
   };
 
   let tok_resp = match client
@@ -1426,7 +1481,10 @@ async fn connect_muse_noise(
 ) -> ProtocolOutcome<MuseNoiseConn> {
   let mut connected_ws = None;
   let mut last_ws_err = None;
-  for attempt in 0..2 {
+  for attempt in 0..3 {
+    if attempt > 0 {
+      tokio::time::sleep(Duration::from_millis(800)).await;
+    }
     let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt > 0).await {
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
@@ -1508,7 +1566,7 @@ async fn connect_muse_noise(
     return ProtocolOutcome::FallbackWebView("Muse Noise Msg1 发送失败".to_string());
   }
 
-  let msg2 = match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+  let msg2 = match tokio::time::timeout(Duration::from_secs(15), ws.next()).await {
     Ok(Some(Ok(Message::Binary(b)))) => b,
     _ => return ProtocolOutcome::FallbackWebView("Muse Noise Msg2 读取失败".to_string()),
   };
