@@ -240,7 +240,7 @@ pub struct AccountRecord {
   pub timezone: Option<String>,
   #[serde(default)]
   pub avatar_url: Option<String>,
-  // 用户手动上传的自定义头像（仅 Hark 账号有上传入口）；平台探针只写 avatar_url，
+  // 用户手动上传的自定义头像（Muse 可为 MP4 动态头像）；平台探针只写 avatar_url，
   // 永远不碰这个字段，所以自定义头像不会被同步覆盖。
   #[serde(default)]
   pub custom_avatar_url: Option<String>,
@@ -663,7 +663,12 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("custom_avatar_url"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .filter(|s| s.starts_with("data:image/") && s.len() <= 80_000);
+        .filter(|s| {
+          (s.starts_with("data:image/") && s.len() <= 80_000)
+            || (provider_id.is_muse()
+              && s.starts_with("data:video/mp4;base64,")
+              && s.len() <= 4_194_400)
+        });
       let auth_state = item_obj
         .get("authState")
         .or_else(|| item_obj.get("auth_state"))
@@ -1570,6 +1575,32 @@ mod tests {
     assert_eq!(store.accounts[3].proxy_url, None);
     assert!(store.settings.minimize_to_tray);
     assert!(!store.settings.global_shortcut.is_empty());
+  }
+
+  #[test]
+  fn migrate_muse_mp4_custom_avatar_survives_reload() {
+    let mp4 = "data:video/mp4;base64,AAAA";
+    let raw = json!({
+      "version": 2,
+      "accounts": [
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000005",
+          "alias": "muse_mp4",
+          "customAvatarUrl": mp4
+        },
+        {
+          "providerId": "hark",
+          "uuid": "00000000-0000-4000-8000-000000000006",
+          "alias": "hark_mp4",
+          "customAvatarUrl": mp4
+        }
+      ]
+    });
+
+    let (store, _) = migrate_from_value(raw).expect("migrate custom avatar should succeed");
+    assert_eq!(store.accounts[0].custom_avatar_url.as_deref(), Some(mp4));
+    assert_eq!(store.accounts[1].custom_avatar_url, None);
   }
 
   #[test]
