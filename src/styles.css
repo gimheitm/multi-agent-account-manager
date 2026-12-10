@@ -706,7 +706,7 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   flex: 1 1 auto;
-  min-width: 36px;
+  min-width: 0;
 }
 
 .proxy-status-icon {
@@ -740,8 +740,12 @@ body,
   opacity: 0.55;
 }
 
-.tz-pill {
+.account-alias-row .tz-pill {
+  display: inline-block;
   max-width: 72px;
+  /* 时区是次要信息：空间不够时先截断它，不能和加载中/未登录等状态徽标重叠。 */
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
