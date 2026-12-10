@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-custom-avatar-video"
+description = "Enables the get_custom_avatar_video command without any pre-configured scope."
+commands.allow = ["get_custom_avatar_video"]
+
+[[permission]]
+identifier = "deny-get-custom-avatar-video"
+description = "Denies the get_custom_avatar_video command without any pre-configured scope."
+commands.deny = ["get_custom_avatar_video"]

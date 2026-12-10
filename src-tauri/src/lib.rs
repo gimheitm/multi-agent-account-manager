@@ -310,6 +310,15 @@ async fn rename_account(
 }
 
 #[tauri::command]
+async fn get_custom_avatar_video(
+  mgr: State<'_, Arc<SessionManager>>,
+  provider_id: String,
+  uuid: String,
+) -> Result<Option<String>, String> {
+  mgr.get_custom_avatar_video(&provider_id, &uuid).await
+}
+
+#[tauri::command]
 async fn copy_account_cookie(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1612,6 +1621,7 @@ pub fn run() {
       select_provider,
       add_account,
       rename_account,
+      get_custom_avatar_video,
       test_account_proxy,
       save_proxy_pool,
       delete_proxy_pool,

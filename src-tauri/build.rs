@@ -3,6 +3,7 @@ const APP_COMMANDS: &[&str] = &[
   "select_provider",
   "add_account",
   "rename_account",
+  "get_custom_avatar_video",
   "test_account_proxy",
   "copy_account_cookie",
   "import_account_cookies",

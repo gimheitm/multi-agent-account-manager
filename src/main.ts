@@ -968,6 +968,133 @@ function resolveAccountAvatarUrl(acc: AccountRecord | undefined): string | null 
   return acc.customAvatarUrl || acc.avatarUrl || null;
 }
 
+const VIDEO_AVATAR_MARKER_PREFIX = "maam-video-avatar:";
+const MAX_MP4_AVATAR_BYTES = 3 * 1024 * 1024;
+const videoAvatarCache = new Map<
+  string,
+  { marker: string; url?: string; loading?: Promise<string | null> }
+>();
+
+function isVideoAvatarUrl(url: string | null | undefined): boolean {
+  return Boolean(
+    url &&
+      (url.startsWith("data:video/mp4;base64,") ||
+        url.startsWith(VIDEO_AVATAR_MARKER_PREFIX))
+  );
+}
+
+function resolveStillAvatarUrl(acc: AccountRecord | undefined): string | null {
+  if (!acc) return null;
+  if (acc.customAvatarUrl && !isVideoAvatarUrl(acc.customAvatarUrl)) {
+    return acc.customAvatarUrl;
+  }
+  return acc.avatarUrl || null;
+}
+
+function videoAvatarIdentity(url: string): string {
+  if (url.startsWith(VIDEO_AVATAR_MARKER_PREFIX)) return url;
+  let hash = 2166136261;
+  const step = Math.max(1, Math.floor(url.length / 4096));
+  for (let i = 0; i < url.length; i += step) {
+    hash ^= url.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${VIDEO_AVATAR_MARKER_PREFIX}${url.length}:${(hash >>> 0).toString(16)}`;
+}
+
+function renderVideoAvatarHtml(
+  acc: AccountRecord,
+  site: "account" | "preview",
+  extraClass = ""
+): string {
+  const marker = videoAvatarIdentity(acc.customAvatarUrl ?? "");
+  const cacheKey = `${acc.providerId}:${acc.uuid}`;
+  const cached = videoAvatarCache.get(cacheKey);
+  const src = cached?.marker === marker ? cached.url : undefined;
+  return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><video class="avatar-video" data-avatar-video-key="${site}:${escapeHtml(cacheKey)}" data-avatar-video-marker="${escapeHtml(marker)}" data-avatar-provider-id="${escapeHtml(acc.providerId)}" data-avatar-uuid="${escapeHtml(acc.uuid)}"${src ? ` src="${escapeHtml(src)}"` : ""} muted loop autoplay playsinline preload="auto" aria-hidden="true" draggable="false"></video></div>`;
+}
+
+function dataUrlToBlobUrl(dataUrl: string): string {
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) throw new Error("动态头像数据无效");
+  const binary = atob(dataUrl.slice(comma + 1));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return URL.createObjectURL(new Blob([bytes], { type: "video/mp4" }));
+}
+
+function hydrateAvatarVideos(root: ParentNode = document): void {
+  root.querySelectorAll<HTMLVideoElement>("video.avatar-video[data-avatar-video-marker]").forEach((video) => {
+    video.muted = true;
+    if (video.getAttribute("src")) {
+      if (!document.hidden) void video.play().catch(() => {});
+      return;
+    }
+    const providerId = video.dataset.avatarProviderId;
+    const uuid = video.dataset.avatarUuid;
+    const marker = video.dataset.avatarVideoMarker;
+    if (!providerId || !uuid || !marker) return;
+    const cacheKey = `${providerId}:${uuid}`;
+    let entry = videoAvatarCache.get(cacheKey);
+    if (entry && entry.marker !== marker) {
+      if (entry.url) URL.revokeObjectURL(entry.url);
+      videoAvatarCache.delete(cacheKey);
+      entry = undefined;
+    }
+    if (entry?.url) {
+      video.src = entry.url;
+      if (!document.hidden) void video.play().catch(() => {});
+      return;
+    }
+    if (!entry) {
+      const loading = invoke<string | null>("get_custom_avatar_video", {
+        providerId,
+        uuid,
+      })
+        .then((dataUrl) => {
+          if (!dataUrl || !dataUrl.startsWith("data:video/mp4;base64,")) return null;
+          const url = dataUrlToBlobUrl(dataUrl);
+          const current = videoAvatarCache.get(cacheKey);
+          if (current?.marker === marker) current.url = url;
+          return url;
+        })
+        .catch(() => null);
+      entry = { marker, loading };
+      videoAvatarCache.set(cacheKey, entry);
+    }
+    void entry.loading?.then((url) => {
+      if (!url || !video.isConnected) return;
+      if (video.dataset.avatarVideoMarker !== marker) return;
+      if (!video.getAttribute("src")) video.src = url;
+      if (!document.hidden) void video.play().catch(() => {});
+    });
+  });
+}
+
+function collectAvatarVideos(root: HTMLElement): Map<string, HTMLVideoElement> {
+  const preserved = new Map<string, HTMLVideoElement>();
+  root.querySelectorAll<HTMLVideoElement>("video.avatar-video[data-avatar-video-key]").forEach((video) => {
+    const key = video.dataset.avatarVideoKey;
+    const marker = video.dataset.avatarVideoMarker;
+    if (key && marker) preserved.set(`${key}|${marker}`, video);
+  });
+  return preserved;
+}
+
+function restoreAvatarVideos(preserved: Map<string, HTMLVideoElement>): void {
+  document.querySelectorAll<HTMLVideoElement>("video.avatar-video[data-avatar-video-key]").forEach((placeholder) => {
+    const key = placeholder.dataset.avatarVideoKey;
+    const marker = placeholder.dataset.avatarVideoMarker;
+    const old = key && marker ? preserved.get(`${key}|${marker}`) : undefined;
+    if (old && old !== placeholder) {
+      placeholder.replaceWith(old);
+      old.muted = true;
+      if (!document.hidden && old.paused) void old.play().catch(() => {});
+    }
+  });
+  hydrateAvatarVideos();
+}
+
 function renderMemberAvatarNode(
   _state: ManagerSnapshot,
   acc: AccountRecord | undefined,
@@ -980,7 +1107,8 @@ function renderMemberAvatarNode(
     const badge = externalKind === "openai_api" ? "API" : "CLI";
     return `<div class="avatar ${extCls} ${escapeHtml(extraClass)}">${badge}</div>`;
   }
-  const photoUrl = resolveAccountAvatarUrl(acc);
+  // 群聊/成员等次要位置不重复播放视频，避免多份解码；MP4 自定义头像在此回退平台图/首字母。
+  const photoUrl = resolveStillAvatarUrl(acc);
   if (photoUrl) {
     return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(photoUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`;
   }
@@ -1076,6 +1204,46 @@ async function downscaleAvatarImageToDataUrl(file: File): Promise<string> {
     }
   }
   return encode(128, 0.4);
+}
+
+async function readMp4AvatarToDataUrl(file: File): Promise<string> {
+  if (file.size > MAX_MP4_AVATAR_BYTES) {
+    throw new Error("MP4 动态头像不能超过 3MB");
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const video = document.createElement("video");
+      const timer = window.setTimeout(() => reject(new Error("MP4 无法读取或解码超时")), 10_000);
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "metadata";
+      video.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        if (video.videoWidth > 0 && video.videoHeight > 0 && Number.isFinite(video.duration) && video.duration > 0) {
+          resolve();
+        } else {
+          reject(new Error("MP4 没有可播放的视频轨道"));
+        }
+      };
+      video.onerror = () => {
+        window.clearTimeout(timer);
+        reject(new Error("MP4 无法解码，请换一个可正常播放的文件"));
+      };
+      video.src = objectUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => reject(new Error("读取 MP4 失败"));
+    reader.readAsDataURL(file);
+  });
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) throw new Error("MP4 读取失败");
+  return `data:video/mp4;base64,${dataUrl.slice(comma + 1)}`;
 }
 
 function splitQuotaValue(raw: string): { main: string; note: string | null } {
@@ -2295,7 +2463,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ) ?? renameAcc)
       : null;
     const cookieInfo = currentAcc ? formatCookieExpiry(currentAcc) : null;
-    // Hark 自定义头像预览：草稿优先（"" 表示待恢复默认），否则用账号的自定义头像，再 fallback 平台头像
+    // 自定义头像预览：草稿优先（"" 表示待恢复默认），否则用账号的自定义头像，再 fallback 平台头像
     const pendingCustomAvatar =
       modal.customAvatarDraft !== undefined ? modal.customAvatarDraft : currentAcc?.customAvatarUrl;
     const previewAvatarUrl =
@@ -2309,19 +2477,23 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card">
           <div class="modal-title">${title}</div>
           <input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="备注名称" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />
-          ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "today") ? `
-            <label class="modal-desc">账号头像（Hark / Today 账号可自定义）</label>
+          ${!creating && (currentAcc?.providerId === "muse" || currentAcc?.providerId === "hark" || currentAcc?.providerId === "today") ? `
+            <label class="modal-desc">账号头像（${currentAcc?.providerId === "muse" ? "Muse 可上传图片或 MP4 动态头像" : "Hark / Today 账号可自定义"}）</label>
             <div class="avatar-upload-row">
-              ${previewAvatarUrl
-                ? `<div class="avatar has-photo avatar-upload-preview"><img src="${escapeHtml(previewAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
-                : `<div class="avatar ${escapeHtml(currentAcc?.providerId ?? "hark")} avatar-upload-preview">${escapeHtml(currentAcc ? computeAvatarText(currentAcc) : "#")}</div>`}
+              ${previewAvatarUrl && currentAcc && isVideoAvatarUrl(previewAvatarUrl)
+                ? (previewAvatarUrl.startsWith("data:video/mp4;base64,")
+                    ? `<div class="avatar has-photo avatar-upload-preview"><video class="avatar-video" data-avatar-video-key="preview:${escapeHtml(currentAcc.providerId)}:${escapeHtml(currentAcc.uuid)}" data-avatar-video-marker="${escapeHtml(videoAvatarIdentity(previewAvatarUrl))}" src="${escapeHtml(previewAvatarUrl)}" muted loop autoplay playsinline preload="auto" aria-hidden="true" draggable="false"></video></div>`
+                    : renderVideoAvatarHtml(currentAcc, "preview", "avatar-upload-preview"))
+                : previewAvatarUrl
+                  ? `<div class="avatar has-photo avatar-upload-preview"><img src="${escapeHtml(previewAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
+                  : `<div class="avatar ${escapeHtml(currentAcc?.providerId ?? "hark")} avatar-upload-preview">${escapeHtml(currentAcc ? computeAvatarText(currentAcc) : "#")}</div>`}
               <div class="avatar-upload-actions">
                 <button id="modal-avatar-upload-btn" class="btn" type="button" ${saving || avatarBusy ? "disabled" : ""}>${avatarBusy ? "处理中..." : "上传头像"}</button>
-                <input id="modal-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+                <input id="modal-avatar-file-input" type="file" accept="${currentAcc?.providerId === "muse" ? "image/png,image/jpeg,image/webp,video/mp4,.mp4" : "image/png,image/jpeg,image/webp"}" hidden />
                 ${hasCustomAvatar ? `<button id="modal-avatar-reset-btn" class="btn" type="button" ${saving || avatarBusy ? "disabled" : ""}>恢复默认</button>` : ""}
               </div>
             </div>
-            <div class="modal-hint">图片会先压到 256px 以内再保存，只存在本机配置里，不会上传到任何服务器；恢复默认后用回平台头像或首字母。</div>
+            <div class="modal-hint">${currentAcc?.providerId === "muse" ? "图片会压到 256px 以内；MP4 动态头像不超过 3MB。都只存在本机，不会上传到服务器，也不会进入同步包；恢复默认后用回 Muse 平台头像或首字母。" : "图片会先压到 256px 以内再保存，只存在本机配置里，不会上传到任何服务器；恢复默认后用回平台头像或首字母。"}</div>
           ` : ""}
           ${supportsProxy ? `
             <label class="modal-desc" for="modal-proxy-input">独立代理（HTTP / SOCKS5，留空使用系统网络）</label>
@@ -3061,9 +3233,11 @@ function renderAccountRowHtml(
   ].join(" ");
 
   const rowAvatarUrl = resolveAccountAvatarUrl(acc);
-  const avatarNodeHtml = rowAvatarUrl
-    ? `<div class="avatar has-photo"><img src="${escapeHtml(rowAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
-    : `<div class="${avatarClass}">${escapeHtml(avatarText)}</div>`;
+  const avatarNodeHtml = isVideoAvatarUrl(acc.customAvatarUrl)
+    ? renderVideoAvatarHtml(acc, "account")
+    : rowAvatarUrl
+      ? `<div class="avatar has-photo"><img src="${escapeHtml(rowAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
+      : `<div class="${avatarClass}">${escapeHtml(avatarText)}</div>`;
 
   const showManualAliasHint =
     !isLoggedOut &&
@@ -3275,7 +3449,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     const acc = state.accounts.find((a) => a.providerId === pid && a.uuid === chat.accountUuid);
     if (!acc) continue;
     const pInfo = state.providers.find((p) => p.id === acc.providerId);
-    const chatAvatarUrl = resolveAccountAvatarUrl(acc);
+    const chatAvatarUrl = resolveStillAvatarUrl(acc);
     const avatarNode = chatAvatarUrl
       ? `<div class="avatar has-photo"><img src="${escapeHtml(chatAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
       : `<div class="avatar ${acc.autoAlias ? "pending-identity" : acc.providerId}">${escapeHtml(computeAvatarText(acc))}</div>`;
@@ -4175,7 +4349,7 @@ function renderNativeDirectStageCard(
     : acc.proxyUrl ?? "";
   const authBadge = `<span class="direct-proto-pill ok">轻量协议模式</span>`;
 
-  const headerAvatarUrl = resolveAccountAvatarUrl(acc);
+  const headerAvatarUrl = resolveStillAvatarUrl(acc);
   const headerAvatar = headerAvatarUrl
     ? `<img src="${escapeHtml(headerAvatarUrl)}" alt="" class="direct-avatar" />`
     : `<div class="direct-logo">${renderProviderLogo(provider)}</div>`;
@@ -5620,6 +5794,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  const preservedAvatarVideos = collectAvatarVideos(root);
   saveChatMessageScrollPositions();
 
   const focusedInput = document.activeElement;
@@ -5784,6 +5959,7 @@ function render(): void {
     applyDesktopSidebarDom(false);
   }
 
+  restoreAvatarVideos(preservedAvatarVideos);
   bindEvents(snapshot, provider);
   if (accountInputSelection) {
     const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
@@ -8538,12 +8714,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (currentModal.kind !== "rename" || currentModal.saving || currentModal.customAvatarBusy) {
         return;
       }
-      if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
-        currentModal.error = "仅支持 PNG / JPG / WebP 图片";
+      const isMuse = currentModal.account.providerId === "muse";
+      const isImage = ["image/png", "image/jpeg", "image/webp"].includes(file.type);
+      const isMp4 =
+        isMuse &&
+        /\.mp4$/i.test(file.name) &&
+        (file.type === "video/mp4" || file.type === "" || file.type === "application/octet-stream");
+      if (!isImage && !isMp4) {
+        currentModal.error = isMuse
+          ? "仅支持 PNG / JPG / WebP 图片或 MP4 动态头像"
+          : "仅支持 PNG / JPG / WebP 图片";
         render();
         return;
       }
-      if (file.size > 10 * 1024 * 1024) {
+      if (isMp4 && file.size > MAX_MP4_AVATAR_BYTES) {
+        currentModal.error = "MP4 动态头像不能超过 3MB";
+        render();
+        return;
+      }
+      if (isImage && file.size > 10 * 1024 * 1024) {
         currentModal.error = "图片太大了（超过 10MB）";
         render();
         return;
@@ -8552,7 +8741,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       currentModal.error = undefined;
       render();
       try {
-        const dataUrl = await downscaleAvatarImageToDataUrl(file);
+        const dataUrl = isMp4
+          ? await readMp4AvatarToDataUrl(file)
+          : await downscaleAvatarImageToDataUrl(file);
         if (modal === currentModal) {
           currentModal.customAvatarDraft = dataUrl;
         }
@@ -9865,6 +10056,10 @@ async function bootstrap(): Promise<void> {
     void maybeAutoCheckForUpdates();
   });
   document.addEventListener("visibilitychange", () => {
+    document.querySelectorAll<HTMLVideoElement>("video.avatar-video").forEach((video) => {
+      if (document.hidden) video.pause();
+      else void video.play().catch(() => {});
+    });
     if (document.visibilityState === "visible") {
       void maybeAutoCheckForUpdates();
     }

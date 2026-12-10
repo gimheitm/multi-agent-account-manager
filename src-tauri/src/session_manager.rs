@@ -4697,6 +4697,22 @@ pub struct AccountPageError {
   pub message: String,
 }
 
+const MAX_MP4_AVATAR_DATA_URL_LEN: usize = 4_194_400;
+const VIDEO_AVATAR_MARKER_PREFIX: &str = "maam-video-avatar:";
+
+fn is_video_avatar_data_url(value: &str) -> bool {
+  value.starts_with("data:video/mp4;base64,")
+}
+
+fn video_avatar_marker(value: &str) -> String {
+  let mut hash: u64 = 1469598103934665603;
+  for byte in value.bytes() {
+    hash ^= u64::from(byte);
+    hash = hash.wrapping_mul(1099511628211);
+  }
+  format!("{VIDEO_AVATAR_MARKER_PREFIX}{}:{hash:016x}", value.len())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
@@ -5447,7 +5463,20 @@ impl SessionManager {
     ManagerSnapshot {
       platform: current_platform_name(),
       providers,
-      accounts: locked.store.accounts.clone(),
+      accounts: locked
+        .store
+        .accounts
+        .iter()
+        .cloned()
+        .map(|mut account| {
+          if let Some(custom) = account.custom_avatar_url.as_deref() {
+            if is_video_avatar_data_url(custom) {
+              account.custom_avatar_url = Some(video_avatar_marker(custom));
+            }
+          }
+          account
+        })
+        .collect(),
       selected_provider_id: locked.selected_provider_id.clone(),
       active_account,
       switching_account,
@@ -6430,6 +6459,23 @@ impl SessionManager {
     platform::test_account_proxy(&entry_url, &resolved).await
   }
 
+  pub async fn get_custom_avatar_video(
+    &self,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<Option<String>, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let locked = self.inner.lock().await;
+    Ok(locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+      .and_then(|a| a.custom_avatar_url.clone())
+      .filter(|custom| is_video_avatar_data_url(custom)))
+  }
+
   pub async fn update_account_settings(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -6476,16 +6522,24 @@ impl SessionManager {
     if let Some(tz) = timezone_update {
       updated.timezone = tz;
     }
-    // 自定义头像：只经账号设置保存；None = 不动，空串 = 恢复默认（清掉），
-    // data:image/ 且 ≤80KB 才接受（与探针写 avatar_url 的上限一致）。
-    // 探针、登出、同步合并都不写这个字段，所以传上去的头像不会被覆盖。
+    // 自定义头像：只经账号设置保存；None = 不动，空串 = 恢复默认（清掉）。
+    // 图片 data:image/ 且 ≤80KB；Muse 另可保存 ≤3MB 的 MP4 动态头像
+    // （base64 后约 4MB）。探针、登出、同步合并都不写这个字段，
+    // 所以传上去的头像不会被平台头像覆盖。
     if let Some(custom) = raw_custom_avatar_url {
       if custom.is_empty() {
         updated.custom_avatar_url = None;
       } else if custom.starts_with("data:image/") && custom.len() <= 80_000 {
         updated.custom_avatar_url = Some(custom.to_string());
+      } else if provider_id.as_str() == "muse"
+        && is_video_avatar_data_url(custom)
+        && custom.len() <= MAX_MP4_AVATAR_DATA_URL_LEN
+      {
+        updated.custom_avatar_url = Some(custom.to_string());
+      } else if is_video_avatar_data_url(custom) {
+        return Err("MP4 动态头像仅支持 Muse 账号，且大小不能超过 3MB".to_string());
       } else {
-        return Err("自定义头像无效（仅支持图片，大小不超过 80KB）".to_string());
+        return Err("自定义头像无效（图片不超过 80KB；Muse 的 MP4 动态头像不超过 3MB）".to_string());
       }
     }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url;
@@ -10419,6 +10473,14 @@ impl SessionManager {
           if !include_proxy {
             cloned.proxy_url = None;
           }
+          // MP4 动态头像只存本机，不进入同步包，避免包体膨胀。
+          if cloned
+            .custom_avatar_url
+            .as_deref()
+            .is_some_and(is_video_avatar_data_url)
+          {
+            cloned.custom_avatar_url = None;
+          }
           cloned
         })
         .collect::<Vec<_>>();
@@ -10616,6 +10678,13 @@ impl SessionManager {
           continue;
         }
         incoming.uuid = norm_uuid.clone();
+        if incoming
+          .custom_avatar_url
+          .as_deref()
+          .is_some_and(is_video_avatar_data_url)
+        {
+          incoming.custom_avatar_url = None;
+        }
         if locked.store.accounts.iter().any(|existing| {
           existing.uuid == norm_uuid && existing.provider_id != incoming.provider_id
         }) {

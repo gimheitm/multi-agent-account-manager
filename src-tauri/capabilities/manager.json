@@ -11,6 +11,7 @@
     "allow-select-provider",
     "allow-add-account",
     "allow-rename-account",
+    "allow-get-custom-avatar-video",
     "allow-test-account-proxy",
     "allow-copy-account-cookie",
     "allow-import-account-cookies",
