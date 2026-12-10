@@ -50,6 +50,34 @@ pub struct SyncBundlePayload {
   pub direct_chats: Vec<DirectChatRecord>,
 }
 
+/// 同步包内容指纹：剔除导出时间与易变字段（额度/Cookie 到期/登录态时间戳/Cookie 剩余寿命），
+/// 自动同步靠它判断本地内容是否真的变了，避免探针噪声触发整包上传。
+pub fn sync_payload_fingerprint(payload: &SyncBundlePayload) -> String {
+  let mut normalized = payload.clone();
+  normalized.exported_at_ms = 0;
+  normalized.source_platform = String::new();
+  for acc in &mut normalized.accounts {
+    acc.quota_text = None;
+    acc.quota_percent = None;
+    acc.quota_detail = None;
+    acc.cookie_expires_at_ms = None;
+    acc.cookie_session_only = false;
+    acc.auth_updated_at_ms = 0;
+  }
+  normalized
+    .accounts
+    .sort_by(|a, b| (a.provider_id.as_str(), &a.uuid).cmp(&(b.provider_id.as_str(), &b.uuid)));
+  for specs in normalized.account_cookies.values_mut() {
+    for spec in specs.iter_mut() {
+      spec.max_age_secs = None;
+    }
+    specs.sort_by(|a, b| (&a.domain, &a.path, &a.name).cmp(&(&b.domain, &b.path, &b.name)));
+  }
+  let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
+  let digest = Sha256::digest(&bytes);
+  digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EncryptedSyncEnvelope {
@@ -1315,6 +1343,7 @@ mod tests {
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: false,
+        auth_updated_at_ms: 0,
       }],
       account_cookies: cookies,
       group_chats: Vec::new(),
@@ -1344,5 +1373,44 @@ mod tests {
 
     let err = parse_lan_target("8.8.8.8:8080", "123456").unwrap_err();
     assert!(err.contains("内网"));
+  }
+
+  #[test]
+  fn fingerprint_ignores_volatile_fields_but_not_cookie_values() {
+    let base = SyncBundlePayload {
+      schema_version: 1,
+      exported_at_ms: 100,
+      source_platform: "windows".to_string(),
+      accounts: Vec::new(),
+      account_cookies: BTreeMap::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      direct_chats: Vec::new(),
+    };
+    let mut later = base.clone();
+    later.exported_at_ms = 999;
+    later.source_platform = "macos".to_string();
+    assert_eq!(
+      sync_payload_fingerprint(&base),
+      sync_payload_fingerprint(&later)
+    );
+    let mut changed = base.clone();
+    changed.account_cookies.insert(
+      "muse:x".to_string(),
+      vec![ImportedCookieSpec {
+        name: "sid".to_string(),
+        value: "v".to_string(),
+        domain: ".muse.ai".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: None,
+        max_age_secs: Some(10),
+      }],
+    );
+    assert_ne!(
+      sync_payload_fingerprint(&base),
+      sync_payload_fingerprint(&changed)
+    );
   }
 }

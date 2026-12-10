@@ -24,6 +24,13 @@ export interface WebDavConfig {
   username: string;
   password: string;
   filename: string;
+  autoSyncEnabled?: boolean;
+  syncPassphrase?: string;
+  autoPullIntervalMins?: number;
+  autoIncludeProxy?: boolean;
+  lastSyncAtMs?: number;
+  lastRemoteExportedAtMs?: number;
+  lastSyncStatus?: string;
 }
 
 export interface BrowserBridgeConfig {

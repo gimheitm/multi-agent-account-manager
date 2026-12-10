@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -26,6 +27,13 @@ fn default_webdav_filename() -> String {
   "maam-sync.maam".to_string()
 }
 
+fn default_webdav_auto_pull_interval_mins() -> u16 {
+  15
+}
+
+/// 每次成功落盘自增；WebDAV 自动同步 watcher 靠它感知本地变更做防抖推送。
+pub static STORE_SAVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebDavConfig {
@@ -37,6 +45,21 @@ pub struct WebDavConfig {
   pub password: String,
   #[serde(default = "default_webdav_filename")]
   pub filename: String,
+  #[serde(default)]
+  pub auto_sync_enabled: bool,
+  /// 自动同步用的端到端加密口令，明文存本地 accounts.json（与 WebDAV 密码同级）。
+  #[serde(default)]
+  pub sync_passphrase: String,
+  #[serde(default = "default_webdav_auto_pull_interval_mins")]
+  pub auto_pull_interval_mins: u16,
+  #[serde(default)]
+  pub auto_include_proxy: bool,
+  #[serde(default)]
+  pub last_sync_at_ms: u64,
+  #[serde(default)]
+  pub last_remote_exported_at_ms: u64,
+  #[serde(default)]
+  pub last_sync_status: String,
 }
 
 impl Default for WebDavConfig {
@@ -46,6 +69,13 @@ impl Default for WebDavConfig {
       username: String::new(),
       password: String::new(),
       filename: default_webdav_filename(),
+      auto_sync_enabled: false,
+      sync_passphrase: String::new(),
+      auto_pull_interval_mins: default_webdav_auto_pull_interval_mins(),
+      auto_include_proxy: false,
+      last_sync_at_ms: 0,
+      last_remote_exported_at_ms: 0,
+      last_sync_status: String::new(),
     }
   }
 }
@@ -258,6 +288,9 @@ pub struct AccountRecord {
   pub cookie_session_only: bool,
   #[serde(default)]
   pub lightweight_chat: bool,
+  /// 最近一次确认登录态（探针变为已登录/导入 Cookie）的时间，同步合并时门控 Cookie 写入。
+  #[serde(default)]
+  pub auth_updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -708,6 +741,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("lightweight_chat"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+      let auth_updated_at_ms = item_obj
+        .get("authUpdatedAtMs")
+        .or_else(|| item_obj.get("auth_updated_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
       if cookie_expires_at_ms.is_some() {
         cookie_session_only = false;
       }
@@ -745,6 +783,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         cookie_expires_at_ms,
         cookie_session_only,
         lightweight_chat,
+        auth_updated_at_ms,
       });
     }
   }
@@ -871,6 +910,53 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .filter(|s| !s.is_empty())
       {
         settings.webdav.filename = f.to_string();
+      }
+      let get_bool = |camel: &str, snake: &str| {
+        webdav_obj
+          .get(camel)
+          .or_else(|| webdav_obj.get(snake))
+          .and_then(|v| v.as_bool())
+      };
+      if let Some(v) = get_bool("autoSyncEnabled", "auto_sync_enabled") {
+        settings.webdav.auto_sync_enabled = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("syncPassphrase")
+        .or_else(|| webdav_obj.get("sync_passphrase"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.sync_passphrase = v.to_string();
+      }
+      if let Some(v) = webdav_obj
+        .get("autoPullIntervalMins")
+        .or_else(|| webdav_obj.get("auto_pull_interval_mins"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.auto_pull_interval_mins = (v as u16).clamp(5, 60);
+      }
+      if let Some(v) = get_bool("autoIncludeProxy", "auto_include_proxy") {
+        settings.webdav.auto_include_proxy = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("lastSyncAtMs")
+        .or_else(|| webdav_obj.get("last_sync_at_ms"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.last_sync_at_ms = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("lastRemoteExportedAtMs")
+        .or_else(|| webdav_obj.get("last_remote_exported_at_ms"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.last_remote_exported_at_ms = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("lastSyncStatus")
+        .or_else(|| webdav_obj.get("last_sync_status"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.last_sync_status = v.to_string();
       }
     }
   }
@@ -1457,7 +1543,9 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
   fs::rename(&tmp_path, path).map_err(|e| {
     let _ = fs::remove_file(&tmp_path);
     format!("原子替换 accounts.json 失败: {e}")
-  })
+  })?;
+  STORE_SAVE_GENERATION.fetch_add(1, Ordering::SeqCst);
+  Ok(())
 }
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {

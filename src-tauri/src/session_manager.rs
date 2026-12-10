@@ -5348,6 +5348,12 @@ pub struct SessionManager {
   browser_bridge: Arc<crate::browser_bridge::BrowserBridgeRuntime>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
+  /// WebDAV 同步全局互斥：手动/自动推拉全程持有，防本机并发互相覆盖。
+  webdav_sync_lock: Mutex<()>,
+  /// 已推送（或已拉取合并）对应的落盘代次，watcher 只推更新的代次，防拉取回环。
+  webdav_synced_generation: AtomicU64,
+  webdav_last_pull_attempt_ms: AtomicU64,
+  webdav_last_pushed_fingerprint: std::sync::Mutex<String>,
   inner: Mutex<InnerState>,
 }
 
@@ -5394,6 +5400,12 @@ impl SessionManager {
         initial_bridge_cfg,
       ),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
+      webdav_sync_lock: Mutex::new(()),
+      webdav_synced_generation: AtomicU64::new(
+        crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst),
+      ),
+      webdav_last_pull_attempt_ms: AtomicU64::new(0),
+      webdav_last_pushed_fingerprint: std::sync::Mutex::new(String::new()),
       inner: Mutex::new(InnerState {
         store_path,
         app_data_dir,
@@ -5703,6 +5715,8 @@ impl SessionManager {
     let app_periodic = app.clone();
     tauri::async_runtime::spawn(async move {
       tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+      // 启动时先拉一次 WebDAV 自动同步，对齐另一台设备的最新数据。
+      mgr_periodic.run_webdav_auto_pull(&app_periodic).await;
       let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
       interval.tick().await;
       loop {
@@ -5713,6 +5727,59 @@ impl SessionManager {
         };
         if interval_mins > 0 {
           mgr_periodic.trigger_silent_sync(&app_periodic, false).await;
+        }
+        // WebDAV 定时拉取（间隔在同步弹窗里选，默认 15 分钟）。
+        let (auto_enabled, pull_interval_mins) = {
+          let locked = mgr_periodic.inner.lock().await;
+          (
+            locked.store.settings.webdav.auto_sync_enabled,
+            locked.store.settings.webdav.auto_pull_interval_mins,
+          )
+        };
+        if auto_enabled {
+          let last = mgr_periodic
+            .webdav_last_pull_attempt_ms
+            .load(Ordering::SeqCst);
+          if now_ms().saturating_sub(last) >= u64::from(pull_interval_mins.max(5)) * 60_000 {
+            mgr_periodic.run_webdav_auto_pull(&app_periodic).await;
+          }
+        }
+      }
+    });
+
+    // WebDAV 自动推送 watcher：本地落盘代次变化后静默 3 秒防抖再推送。
+    let mgr_watch = Arc::clone(self);
+    let app_watch = app.clone();
+    tauri::async_runtime::spawn(async move {
+      let mut seen_generation =
+        crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst);
+      let mut quiet_since: Option<tokio::time::Instant> = None;
+      loop {
+        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        let generation = crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst);
+        if generation != seen_generation {
+          seen_generation = generation;
+          quiet_since = Some(tokio::time::Instant::now());
+          continue;
+        }
+        let Some(since) = quiet_since else { continue };
+        if since.elapsed() < tokio::time::Duration::from_secs(3) {
+          continue;
+        }
+        quiet_since = None;
+        if generation
+          <= mgr_watch.webdav_synced_generation.load(Ordering::SeqCst)
+        {
+          continue;
+        }
+        let enabled = {
+          let locked = mgr_watch.inner.lock().await;
+          locked.store.settings.webdav.auto_sync_enabled
+        };
+        if enabled {
+          mgr_watch.run_webdav_auto_push(&app_watch).await;
+          seen_generation =
+            crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst);
         }
       }
     });
@@ -6432,6 +6499,7 @@ impl SessionManager {
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: false,
+        auth_updated_at_ms: 0,
       });
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.accounts.pop();
@@ -7558,6 +7626,7 @@ impl SessionManager {
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
           target.auth_state = AuthState::Unknown;
+          target.auth_updated_at_ms = now_ms();
           target.cookie_expires_at_ms = None;
           target.cookie_session_only = false;
         }
@@ -10800,12 +10869,34 @@ impl SessionManager {
       Vec<platform::ImportedCookieSpec>,
     )> = Vec::new();
 
+    // 远端各账号的登录态时间，Cookie 合并门控用（旧包无此字段为 0）。
+    let incoming_auth_updated: HashMap<String, u64> = payload
+      .accounts
+      .iter()
+      .map(|a| {
+        (
+          format!("{}:{}", a.provider_id.as_str(), a.uuid.to_ascii_lowercase()),
+          a.auth_updated_at_ms,
+        )
+      })
+      .collect();
     {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("存在 UUID 归属冲突，请先处理冲突后再导入".to_string());
       }
 
+      let local_auth_updated: HashMap<String, u64> = locked
+        .store
+        .accounts
+        .iter()
+        .map(|a| {
+          (
+            format!("{}:{}", a.provider_id.as_str(), a.uuid.to_ascii_lowercase()),
+            a.auth_updated_at_ms,
+          )
+        })
+        .collect();
       for mut incoming in payload.accounts {
         let Some(norm_uuid) = normalize_uuid(&incoming.uuid) else {
           continue;
@@ -10863,6 +10954,9 @@ impl SessionManager {
           }
           if incoming.lightweight_chat {
             existing.lightweight_chat = true;
+          }
+          if incoming.auth_updated_at_ms > existing.auth_updated_at_ms {
+            existing.auth_updated_at_ms = incoming.auth_updated_at_ms;
           }
           updated_accounts += 1;
         } else {
@@ -11006,6 +11100,30 @@ impl SessionManager {
         let Some(specs) = payload.account_cookies.get(&key_str) else {
           continue;
         };
+        // 本地已登录且登录态不旧于远端时不覆盖 Cookie，防旧包盖掉新登录态；
+        // 两边都无时间戳（旧版本数据）时保持旧行为接受写入。
+        let remote_auth = incoming_auth_updated
+          .get(&format!(
+            "{}:{}",
+            acc.provider_id.as_str(),
+            acc.uuid.to_ascii_lowercase()
+          ))
+          .copied()
+          .unwrap_or(0);
+        let local_auth = local_auth_updated
+          .get(&format!(
+            "{}:{}",
+            acc.provider_id.as_str(),
+            acc.uuid.to_ascii_lowercase()
+          ))
+          .copied()
+          .unwrap_or(0);
+        let accept_cookie = acc.auth_state != AuthState::Authenticated
+          || remote_auth > local_auth
+          || (remote_auth == 0 && local_auth == 0);
+        if !accept_cookie {
+          continue;
+        }
         if specs.is_empty() {
           continue;
         }
@@ -11351,6 +11469,12 @@ impl SessionManager {
     }
   }
 
+  async fn webdav_config_snapshot(&self) -> crate::storage::WebDavConfig {
+    let locked = self.inner.lock().await;
+    locked.store.settings.webdav.clone()
+  }
+
+  /// 回写连接配置，保留自动同步设置与元数据不被手动操作抹掉。
   async fn persist_webdav_config(
     &self,
     app: &AppHandle,
@@ -11367,12 +11491,10 @@ impl SessionManager {
     let snap = {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.webdav.clone();
-      locked.store.settings.webdav = crate::storage::WebDavConfig {
-        url: url.trim().to_string(),
-        username: username.trim().to_string(),
-        password: password.to_string(),
-        filename: clean_file,
-      };
+      locked.store.settings.webdav.url = url.trim().to_string();
+      locked.store.settings.webdav.username = username.trim().to_string();
+      locked.store.settings.webdav.password = password.to_string();
+      locked.store.settings.webdav.filename = clean_file;
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.settings.webdav = previous;
         return Err(err);
@@ -11381,6 +11503,42 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(())
+  }
+
+  /// 更新同步元数据（上次成功时间/远端版本标记/状态文案），远端标记只增不减。
+  async fn update_webdav_sync_meta(
+    &self,
+    app: &AppHandle,
+    status: &str,
+    success: bool,
+    remote_exported_at_ms: Option<u64>,
+  ) {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let previous = locked.store.settings.webdav.clone();
+      if success {
+        locked.store.settings.webdav.last_sync_at_ms = now_ms();
+      }
+      if let Some(ts) = remote_exported_at_ms {
+        if ts > locked.store.settings.webdav.last_remote_exported_at_ms {
+          locked.store.settings.webdav.last_remote_exported_at_ms = ts;
+        }
+      }
+      locked.store.settings.webdav.last_sync_status = status.to_string();
+      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+        locked.store.settings.webdav = previous;
+        return;
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
+  fn mark_webdav_synced_generation(&self) {
+    self.webdav_synced_generation.store(
+      crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst),
+      Ordering::SeqCst,
+    );
   }
 
   pub async fn test_webdav_sync(
@@ -11406,7 +11564,7 @@ impl SessionManager {
   }
 
   pub async fn push_webdav_sync(
-    &self,
+    self: &Arc<Self>,
     app: &AppHandle,
     url: String,
     username: String,
@@ -11416,12 +11574,45 @@ impl SessionManager {
     include_proxy: bool,
     account_keys: Option<Vec<String>>,
   ) -> Result<crate::sync_bundle::WebDavPushResult, String> {
+    let _guard = self.webdav_sync_lock.lock().await;
     let _ = crate::sync_bundle::normalize_webdav_target(&url, filename.as_deref())?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    // 推送前先看远端：有更新的包先合并再推；远端读不到/解不开（非 404）中止，
+    // 绝不盲目覆盖另一台的新数据。手动选了账号子集时跳过前置合并（子集推送语义）。
+    if account_keys.is_none() {
+      match crate::sync_bundle::download_webdav_bundle(
+        app,
+        &url,
+        &username,
+        &password,
+        filename.as_deref(),
+      )
+      .await
+      {
+        Ok(encrypted) => {
+          let remote = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)
+            .map_err(|e| format!("远端同步包无法解密，已中止推送以免覆盖：{e}"))?;
+          let cfg = self.webdav_config_snapshot().await;
+          if remote.exported_at_ms > cfg.last_remote_exported_at_ms {
+            let remote_ts = remote.exported_at_ms;
+            self.apply_sync_bundle(app, remote, include_proxy).await?;
+            self
+              .update_webdav_sync_meta(app, "推送前已合并远端更新", false, Some(remote_ts))
+              .await;
+          }
+        }
+        Err(err) if err.contains("尚无备份") => {}
+        Err(err) => {
+          return Err(format!("推送前检查远端失败，已中止以免覆盖：{err}"));
+        }
+      }
+    }
     let (payload, cookie_account_count) = self
       .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref())
       .await?;
     let account_count = payload.accounts.len();
+    let fingerprint = crate::sync_bundle::sync_payload_fingerprint(&payload);
+    let exported_at_ms = payload.exported_at_ms;
     let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
     let size_bytes = encrypted.len();
     let remote_url = crate::sync_bundle::upload_webdav_bundle(
@@ -11436,6 +11627,15 @@ impl SessionManager {
     let _ = self
       .persist_webdav_config(app, &url, &username, &password, filename.as_deref())
       .await;
+    if account_keys.is_none() {
+      if let Ok(mut fp) = self.webdav_last_pushed_fingerprint.lock() {
+        *fp = fingerprint;
+      }
+      self
+        .update_webdav_sync_meta(app, "已推送到 WebDAV", true, Some(exported_at_ms))
+        .await;
+      self.mark_webdav_synced_generation();
+    }
     Ok(crate::sync_bundle::WebDavPushResult {
       remote_url,
       account_count,
@@ -11454,6 +11654,7 @@ impl SessionManager {
     passphrase: String,
     include_proxy: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
+    let _guard = self.webdav_sync_lock.lock().await;
     let _ = crate::sync_bundle::normalize_webdav_target(&url, filename.as_deref())?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
     let encrypted = crate::sync_bundle::download_webdav_bundle(
@@ -11465,10 +11666,292 @@ impl SessionManager {
     )
     .await?;
     let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)?;
+    let remote_ts = payload.exported_at_ms;
     let _ = self
       .persist_webdav_config(app, &url, &username, &password, filename.as_deref())
       .await;
-    self.apply_sync_bundle(app, payload, include_proxy).await
+    let res = self.apply_sync_bundle(app, payload, include_proxy).await?;
+    self
+      .update_webdav_sync_meta(app, "已从 WebDAV 拉取合并", true, Some(remote_ts))
+      .await;
+    self.mark_webdav_synced_generation();
+    Ok(res)
+  }
+
+  /// 保存自动同步设置（连接配置+口令+开关+间隔+代理开关一次写入）。
+  #[allow(clippy::too_many_arguments)]
+  pub async fn update_webdav_auto_sync(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    url: String,
+    username: String,
+    password: String,
+    filename: Option<String>,
+    passphrase: String,
+    enabled: bool,
+    pull_interval_mins: u16,
+    include_proxy: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    if enabled {
+      let _ = crate::sync_bundle::normalize_webdav_target(&url, filename.as_deref())?;
+      let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    }
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let previous = locked.store.settings.webdav.clone();
+      let cfg = &mut locked.store.settings.webdav;
+      cfg.url = url.trim().to_string();
+      cfg.username = username.trim().to_string();
+      cfg.password = password;
+      cfg.filename = filename
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| "maam-sync.maam".to_string());
+      cfg.sync_passphrase = passphrase;
+      cfg.auto_sync_enabled = enabled;
+      cfg.auto_pull_interval_mins = pull_interval_mins.clamp(5, 60);
+      cfg.auto_include_proxy = include_proxy;
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        locked.store.settings.webdav = previous;
+        return Err(err);
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    if enabled {
+      // 开启后立即拉一次，让本机先对齐远端；拉取完成后的本地变更由 watcher 推送。
+      let mgr = Arc::clone(self);
+      let app_clone = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr.run_webdav_auto_pull(&app_clone).await;
+      });
+    }
+    Ok(snap)
+  }
+
+  fn webdav_auto_ready(cfg: &crate::storage::WebDavConfig) -> bool {
+    cfg.auto_sync_enabled
+      && !cfg.url.trim().is_empty()
+      && cfg.sync_passphrase.trim().chars().count() >= 4
+  }
+
+  /// 自动拉取：远端无更新则跳过合并；失败只记状态不打扰。
+  pub async fn run_webdav_auto_pull(self: &Arc<Self>, app: &AppHandle) {
+    let cfg = self.webdav_config_snapshot().await;
+    if !Self::webdav_auto_ready(&cfg) {
+      return;
+    }
+    self
+      .webdav_last_pull_attempt_ms
+      .store(now_ms(), Ordering::SeqCst);
+    let _guard = self.webdav_sync_lock.lock().await;
+    // 拿锁后复查，避免排队期间设置已被关掉。
+    let cfg = self.webdav_config_snapshot().await;
+    if !Self::webdav_auto_ready(&cfg) {
+      return;
+    }
+    let encrypted = match crate::sync_bundle::download_webdav_bundle(
+      app,
+      &cfg.url,
+      &cfg.username,
+      &cfg.password,
+      Some(&cfg.filename),
+    )
+    .await
+    {
+      Ok(v) => v,
+      Err(err) if err.contains("尚无备份") => {
+        self
+          .update_webdav_sync_meta(app, "云端尚无备份，本地变更后将自动创建", false, None)
+          .await;
+        return;
+      }
+      Err(err) => {
+        self
+          .update_webdav_sync_meta(app, &format!("自动拉取失败：{err}"), false, None)
+          .await;
+        return;
+      }
+    };
+    let payload = match crate::sync_bundle::decrypt_sync_bundle(&encrypted, &cfg.sync_passphrase) {
+      Ok(v) => v,
+      Err(err) => {
+        self
+          .update_webdav_sync_meta(app, &format!("自动拉取失败：{err}"), false, None)
+          .await;
+        return;
+      }
+    };
+    if payload.exported_at_ms <= cfg.last_remote_exported_at_ms {
+      return;
+    }
+    let remote_ts = payload.exported_at_ms;
+    match self
+      .apply_sync_bundle(app, payload, cfg.auto_include_proxy)
+      .await
+    {
+      Ok(_) => {
+        // 合并产生的落盘不算本地变更，推进基线防回环推送。
+        self.mark_webdav_synced_generation();
+        if let Ok(mut fp) = self.webdav_last_pushed_fingerprint.lock() {
+          fp.clear();
+        }
+        self
+          .update_webdav_sync_meta(app, "已自动拉取合并", true, Some(remote_ts))
+          .await;
+        self.mark_webdav_synced_generation();
+      }
+      Err(err) => {
+        self
+          .update_webdav_sync_meta(app, &format!("自动拉取合并失败：{err}"), false, None)
+          .await;
+      }
+    }
+  }
+
+  /// 自动推送：先合并远端更新（读不到远端则中止），内容指纹未变则跳过上传。
+  pub async fn run_webdav_auto_push(self: &Arc<Self>, app: &AppHandle) {
+    let cfg = self.webdav_config_snapshot().await;
+    if !Self::webdav_auto_ready(&cfg) {
+      return;
+    }
+    let _guard = self.webdav_sync_lock.lock().await;
+    let cfg = self.webdav_config_snapshot().await;
+    if !Self::webdav_auto_ready(&cfg) {
+      return;
+    }
+    match crate::sync_bundle::download_webdav_bundle(
+      app,
+      &cfg.url,
+      &cfg.username,
+      &cfg.password,
+      Some(&cfg.filename),
+    )
+    .await
+    {
+      Ok(encrypted) => {
+        let remote = match crate::sync_bundle::decrypt_sync_bundle(&encrypted, &cfg.sync_passphrase)
+        {
+          Ok(v) => v,
+          Err(err) => {
+            self
+              .update_webdav_sync_meta(
+                app,
+                &format!("自动推送中止（远端无法解密）：{err}"),
+                false,
+                None,
+              )
+              .await;
+            return;
+          }
+        };
+        if remote.exported_at_ms > cfg.last_remote_exported_at_ms {
+          let remote_ts = remote.exported_at_ms;
+          if let Err(err) = self
+            .apply_sync_bundle(app, remote, cfg.auto_include_proxy)
+            .await
+          {
+            self
+              .update_webdav_sync_meta(
+                app,
+                &format!("自动推送中止（合并远端失败）：{err}"),
+                false,
+                None,
+              )
+              .await;
+            return;
+          }
+          self
+            .update_webdav_sync_meta(app, "推送前已合并远端更新", false, Some(remote_ts))
+            .await;
+          if let Ok(mut fp) = self.webdav_last_pushed_fingerprint.lock() {
+            fp.clear();
+          }
+        }
+      }
+      Err(err) if err.contains("尚无备份") => {}
+      Err(err) => {
+        self
+          .update_webdav_sync_meta(
+            app,
+            &format!("自动推送中止（检查远端失败）：{err}"),
+            false,
+            None,
+          )
+          .await;
+        return;
+      }
+    }
+    let (payload, _) = match self
+      .build_sync_bundle_payload(app, cfg.auto_include_proxy, None)
+      .await
+    {
+      Ok(v) => v,
+      Err(err) => {
+        self
+          .update_webdav_sync_meta(app, &format!("自动推送失败：{err}"), false, None)
+          .await;
+        return;
+      }
+    };
+    let fingerprint = crate::sync_bundle::sync_payload_fingerprint(&payload);
+    let unchanged = self
+      .webdav_last_pushed_fingerprint
+      .lock()
+      .map(|fp| !fp.is_empty() && *fp == fingerprint)
+      .unwrap_or(false);
+    if unchanged {
+      self.mark_webdav_synced_generation();
+      return;
+    }
+    let exported_at_ms = payload.exported_at_ms;
+    let encrypted = match crate::sync_bundle::encrypt_sync_bundle(&payload, &cfg.sync_passphrase) {
+      Ok(v) => v,
+      Err(err) => {
+        self
+          .update_webdav_sync_meta(app, &format!("自动推送失败：{err}"), false, None)
+          .await;
+        return;
+      }
+    };
+    match crate::sync_bundle::upload_webdav_bundle(
+      app,
+      &cfg.url,
+      &cfg.username,
+      &cfg.password,
+      Some(&cfg.filename),
+      encrypted,
+    )
+    .await
+    {
+      Ok(_) => {
+        if let Ok(mut fp) = self.webdav_last_pushed_fingerprint.lock() {
+          *fp = fingerprint;
+        }
+        self
+          .update_webdav_sync_meta(app, "已自动推送到 WebDAV", true, Some(exported_at_ms))
+          .await;
+        self.mark_webdav_synced_generation();
+      }
+      Err(err) => {
+        self
+          .update_webdav_sync_meta(app, &format!("自动推送失败：{err}"), false, None)
+          .await;
+      }
+    }
+  }
+
+  /// 窗口切回前台时触发自动拉取，60 秒冷却防频繁切换刷请求。
+  pub fn trigger_webdav_auto_pull_on_focus(self: &Arc<Self>, app: &AppHandle) {
+    let last = self.webdav_last_pull_attempt_ms.load(Ordering::SeqCst);
+    if now_ms().saturating_sub(last) < 60_000 {
+      return;
+    }
+    let mgr = Arc::clone(self);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+      mgr.run_webdav_auto_pull(&app_clone).await;
+    });
   }
 
   pub async fn set_modal_active(
@@ -15083,6 +15566,7 @@ impl SessionManager {
 
     if target.auth_state != AuthState::Authenticated {
       target.auth_state = AuthState::Authenticated;
+      target.auth_updated_at_ms = now_ms();
       became_authenticated = true;
       changed = true;
     }
@@ -19637,6 +20121,7 @@ mod tests {
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
+      auth_updated_at_ms: 0,
     }
   }
 

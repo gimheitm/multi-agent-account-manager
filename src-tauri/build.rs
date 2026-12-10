@@ -61,6 +61,7 @@ const APP_COMMANDS: &[&str] = &[
   "test_webdav_sync",
   "push_webdav_sync",
   "pull_webdav_sync",
+  "update_webdav_auto_sync",
   "get_browser_bridge_status",
   "update_browser_bridge_config",
   "open_browser_extension_dir",

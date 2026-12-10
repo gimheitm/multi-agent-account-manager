@@ -1095,6 +1095,39 @@ async fn pull_webdav_sync(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_webdav_auto_sync(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  url: String,
+  username: String,
+  password: String,
+  filename: Option<String>,
+  passphrase: String,
+  enabled: bool,
+  pull_interval_mins: u16,
+  include_proxy: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以设置 WebDAV 自动同步".to_string());
+  }
+  mgr
+    .update_webdav_auto_sync(
+      &app,
+      url,
+      username,
+      password,
+      filename,
+      passphrase,
+      enabled,
+      pull_interval_mins,
+      include_proxy,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn select_group_chat(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1549,6 +1582,7 @@ pub fn run() {
           tauri::WindowEvent::Focused(focused) if *focused => {
             let app_inner = app_for_resize.clone();
             let mgr_inner = Arc::clone(&mgr_for_resize);
+            mgr_inner.trigger_webdav_auto_pull_on_focus(&app_inner);
             tauri::async_runtime::spawn(async move {
               mgr_inner.trigger_silent_sync(&app_inner, false).await;
             });
@@ -1689,6 +1723,7 @@ pub fn run() {
       test_webdav_sync,
       push_webdav_sync,
       pull_webdav_sync,
+      update_webdav_auto_sync,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

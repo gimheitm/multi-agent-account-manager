@@ -208,6 +208,9 @@ type ModalMode =
       webdavPushBusy?: boolean;
       webdavPullBusy?: boolean;
       webdavHint?: string;
+      webdavAutoEnabled: boolean;
+      webdavAutoIntervalMins: number;
+      webdavAutoSaving?: boolean;
       fileExportPassDraft: string;
       fileExportResult?: ExportSyncBundleResponse | null;
       fileExportBusy?: boolean;
@@ -2073,6 +2076,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         modal.webdavTestBusy ||
         modal.webdavPushBusy ||
         modal.webdavPullBusy ||
+        modal.webdavAutoSaving ||
         modal.fileExportBusy ||
         modal.fileImportBusy
     );
@@ -2080,6 +2084,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const isRelayActive = shareInfo?.mode === "relay";
     const exportRes = modal.fileExportResult;
     const summary = modal.importSummary;
+    const webdavAutoIntervalMins = modal.webdavAutoIntervalMins;
     const selectedKeySet = new Set(modal.selectedAccountKeys.map((k) => k.toLowerCase()));
     const totalSyncAccounts = state.accounts.length;
     const selectedSyncAccounts = state.accounts.filter((a) =>
@@ -2206,12 +2211,28 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           <div class="sync-section">
             <div class="sync-section-title">端到端加密上传与增量拉取</div>
-            <div class="sync-privacy-note">所有账号、时区、群聊与 Cookie（代理配置按上方开关决定）均在本地使用 AES-256-GCM 加密后上传，WebDAV 网盘仅保存密文（加密口令不会保存或上传）；拉取采用增量合并，不删除本机已有账号。</div>
+            <div class="sync-privacy-note">所有账号、时区、群聊与 Cookie（代理配置按上方开关决定）均在本地使用 AES-256-GCM 加密后上传，WebDAV 网盘仅保存密文（加密口令不会上传；开启自动同步后口令会保存在本机配置中）；拉取采用增量合并，不删除本机已有账号。</div>
             <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="设置/输入端到端加密口令（至少 4 位，两端需一致）" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
             <div class="sync-ops-row">
               <button id="sync-webdav-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? "加密上传中..." : "加密上传到 WebDAV"}</button>
               <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? "拉取解密中..." : "从 WebDAV 拉取并合并"}</button>
             </div>
+          </div>
+          <div class="sync-section">
+            <div class="sync-section-title">WebDAV 自动同步</div>
+            <div class="modal-hint">开启后：本地变更约 3 秒后自动推送，启动、切回前台与定时自动拉取合并（增量合并，删除不传播）。加密口令会明文保存在本机配置中（与 WebDAV 密码同级），请勿在不可信设备开启。自动同步包含全部账号，代理按上方开关。</div>
+            <label class="sync-relay-toggle">
+              <input id="sync-webdav-auto-toggle" type="checkbox" ${modal.webdavAutoEnabled ? "checked" : ""} ${busyAny ? "disabled" : ""} />
+              <span>开启 WebDAV 自动同步</span>
+            </label>
+            <div class="sync-inline-row">
+              <label class="modal-hint" for="sync-webdav-auto-interval">定时拉取间隔</label>
+              <select id="sync-webdav-auto-interval" class="modal-input" ${busyAny ? "disabled" : ""}>
+                ${[5, 15, 30, 60].map((m) => `<option value="${m}" ${webdavAutoIntervalMins === m ? "selected" : ""}>每 ${m} 分钟</option>`).join("")}
+              </select>
+              <button id="sync-webdav-auto-save-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavAutoSaving ? "保存中..." : "保存自动同步设置"}</button>
+            </div>
+            ${state.settings.webdav?.lastSyncStatus ? `<div class="modal-hint">最近同步：${escapeHtml(state.settings.webdav.lastSyncStatus)}${state.settings.webdav.lastSyncAtMs ? `（${new Date(state.settings.webdav.lastSyncAtMs).toLocaleString()}）` : ""}</div>` : ""}
           </div>
         `
           : `
@@ -5989,8 +6010,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
     await setModal({
       kind: "sync",
-      tab: "lan",
-      includeProxy: false,
+      tab: state.settings.webdav?.autoSyncEnabled ? "webdav" : "lan",
+      includeProxy: state.settings.webdav?.autoIncludeProxy ?? false,
       selectedAccountKeys: state.accounts.map((a) => `${a.providerId}:${a.uuid}`),
       accountPickerExpanded: false,
       relayEnabled: false,
@@ -6003,8 +6024,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       webdavUserDraft: state.settings.webdav?.username ?? "",
       webdavPassDraft: state.settings.webdav?.password ?? "",
       webdavFilenameDraft: state.settings.webdav?.filename || "maam-sync.maam",
-      webdavSyncPassDraft: "",
+      webdavSyncPassDraft: state.settings.webdav?.syncPassphrase ?? "",
       webdavHint: undefined,
+      webdavAutoEnabled: state.settings.webdav?.autoSyncEnabled ?? false,
+      webdavAutoIntervalMins: state.settings.webdav?.autoPullIntervalMins ?? 15,
       fileExportPassDraft: "",
       fileExportResult: null,
       fileImportJsonDraft: "",
@@ -7344,6 +7367,52 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } finally {
       if (modal === cur) {
         cur.webdavPullBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector<HTMLInputElement>("#sync-webdav-auto-toggle")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.webdavAutoEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    modal.error = undefined;
+  });
+
+  document.querySelector<HTMLSelectElement>("#sync-webdav-auto-interval")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.webdavAutoIntervalMins = Number((ev.currentTarget as HTMLSelectElement).value) || 15;
+  });
+
+  document.querySelector("#sync-webdav-auto-save-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.webdavAutoSaving) return;
+    cur.webdavAutoSaving = true;
+    cur.error = undefined;
+    cur.webdavHint = undefined;
+    render();
+    try {
+      const snap = await invoke<ManagerSnapshot>("update_webdav_auto_sync", {
+        url: cur.webdavUrlDraft.trim(),
+        username: cur.webdavUserDraft.trim(),
+        password: cur.webdavPassDraft,
+        filename: cur.webdavFilenameDraft.trim() || null,
+        passphrase: cur.webdavSyncPassDraft,
+        enabled: cur.webdavAutoEnabled,
+        pullIntervalMins: cur.webdavAutoIntervalMins,
+        includeProxy: cur.includeProxy,
+      });
+      snapshot = snap;
+      syncViewModeFromSnapshot(snapshot);
+      if (modal === cur) {
+        cur.webdavHint = cur.webdavAutoEnabled
+          ? "自动同步已开启，正在拉取远端数据"
+          : "自动同步已关闭";
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.webdavAutoSaving = false;
         render();
       }
     }
