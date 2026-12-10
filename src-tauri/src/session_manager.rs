@@ -639,9 +639,12 @@ const POPUP_TOPBAR_INIT_JS: &str = r#"(() => {
         } catch (_) {}
       }
       if (action === 'close') {
-        try { window.close(); } catch (_) {}
+        try { nativeClose.call(window); } catch (_) {}
       }
     };
+    var nativeClose = window.close;
+    // 页面自己的关闭按钮通常调 window.close()，Tauri webview 默认不响应，转到窗口控制。
+    try { window.close = function () { callWin('close'); }; } catch (_) {}
     var setTitle = function (bar) {
       try {
         var t = (document.title || '').trim();
@@ -654,7 +657,7 @@ const POPUP_TOPBAR_INIT_JS: &str = r#"(() => {
       try {
         if (!document.body || document.getElementById('__maam-popup-topbar')) return;
         var st = document.createElement('style');
-        st.textContent = '#__maam-popup-topbar{position:fixed;top:0;left:0;right:0;height:52px;z-index:2147483647;display:flex;align-items:center;gap:12px;padding:0 8px 0 16px;background:#f5f5f5;border-bottom:1px solid #e5e5e5;color:#111111;font-family:system-ui,-apple-system,\'Segoe UI\',sans-serif;font-size:14px;user-select:none;-webkit-user-select:none;box-sizing:border-box;}#__maam-popup-topbar .__maam-popup-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;}#__maam-popup-topbar .__maam-popup-btns{flex:0 0 auto;display:flex;align-items:center;gap:2px;}#__maam-popup-topbar button{width:32px;height:32px;border:0;background:transparent;color:#111111;font-size:14px;line-height:1;cursor:pointer;border-radius:6px;padding:0;}#__maam-popup-topbar button:hover{background:rgba(0,0,0,0.08);}#__maam-popup-topbar button.__maam-popup-close:hover{background:#e81123;color:#ffffff;}';
+        st.textContent = '#__maam-popup-topbar{position:fixed;top:0;left:0;right:0;height:52px;z-index:2147483647;display:flex;align-items:center;gap:12px;padding:0 8px 0 16px;background:#f5f5f5;border-bottom:1px solid #e5e5e5;color:#111111;font-family:system-ui,-apple-system,\'Segoe UI\',sans-serif;font-size:14px;user-select:none;-webkit-user-select:none;box-sizing:border-box;}#__maam-popup-topbar .__maam-popup-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;}#__maam-popup-topbar .__maam-popup-btns{flex:0 0 auto;display:flex;align-items:center;gap:2px;}#__maam-popup-topbar button{width:32px;height:32px;border:0;background:transparent;color:#111111;font-size:14px;line-height:1;cursor:pointer;border-radius:6px;padding:0;}#__maam-popup-topbar button:hover{background:rgba(0,0,0,0.08);}#__maam-popup-topbar button.__maam-popup-close:hover{background:#e81123;color:#ffffff;}html{overflow:hidden !important;}body{margin-top:52px !important;height:calc(100vh - 52px) !important;overflow-y:auto !important;box-sizing:border-box !important;}';
         (document.head || document.documentElement).appendChild(st);
         var bar = document.createElement('div');
         bar.id = '__maam-popup-topbar';
@@ -677,7 +680,6 @@ const POPUP_TOPBAR_INIT_JS: &str = r#"(() => {
         btns.appendChild(mkBtn('\u2715', 'close', '__maam-popup-close'));
         bar.appendChild(btns);
         document.body.appendChild(bar);
-        document.body.style.paddingTop = BAR_H + 'px';
         setTitle(bar);
         bar.addEventListener('mousedown', function (e) {
           if (e.target && e.target.closest && e.target.closest('button')) return;

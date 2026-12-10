@@ -1,1 +1,8 @@
-{"description":"Allow link popup windows to control only themselves via window_control. The command enforces the boundary in Rust (auth-popup-* controls itself, manager controls main, everything else is rejected), so this capability intentionally has no windows/webviews restriction — popup labels are created dynamically per link.","identifier":"popup-window-control","permissions":["allow-window-control"]}
+{
+  "identifier": "popup-window-control",
+  "description": "Allow link popup windows (auth-popup-*) to control only themselves via window_control. Remote pages need the remote URL grant; the Rust command enforces the label boundary.",
+  "windows": ["auth-popup-*"],
+  "webviews": ["auth-popup-*"],
+  "remote": { "urls": ["https://*", "http://*"] },
+  "permissions": ["allow-window-control"]
+}
