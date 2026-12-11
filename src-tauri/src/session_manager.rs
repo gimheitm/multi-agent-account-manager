@@ -6416,6 +6416,15 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn apply_desktop_layout_locked(app: &AppHandle, locked: &InnerState) {
+    Self::apply_desktop_layout_locked_inner(app, locked, false);
+  }
+
+  // bounds_only：左栏折叠动画/拖拽的中间帧专用。只挪当前可见的原生网页，
+  // 跳过 manager 全窗 set_bounds、warm 池逐个 hide、show/raise 和每次
+  // set_right_webview_input_frozen 的 eval——那些在逐帧调用时纯属浪费，
+  // 终点帧（settle）会走一次完整 layout 兜底。
+  #[cfg(desktop)]
+  fn apply_desktop_layout_locked_inner(app: &AppHandle, locked: &InnerState, bounds_only: bool) {
     let Some(main_win) = app.get_window("main") else {
       return;
     };
@@ -6495,6 +6504,22 @@ impl SessionManager {
     // 群成员改移到离屏坐标但保持 show()，切去看别的账号时 worker 继续跑。
     // 不要求 active_committed_label 为空——切到别的账号正是要保活的场景。
     let group_work_offscreen_win = cfg!(windows) && right_phys > 1 && wv_height_phys > 1;
+
+    if bounds_only && !stage_loading_behind && !group_work_behind {
+      if let Some(active_label) = &active_committed_label {
+        if !locked.modal_active && right_phys > 1 && wv_height_phys > 1 {
+          if let Some(acc_wv) = app.get_webview(active_label) {
+            let _ = acc_wv.set_bounds(tauri::Rect {
+              position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
+              size: tauri::PhysicalSize::new(right_phys, wv_height_phys).into(),
+            });
+          }
+        }
+      }
+      // 没有可见原生网页（群聊/轻量/弹窗中）时中间帧无事可做：
+      // manager 恒全窗，隐藏的 warm 页和离屏群成员等终点完整 layout。
+      return;
+    }
 
     if let Some(mgr_wv) = app.get_webview("manager") {
       let _ = mgr_wv.set_bounds(tauri::Rect {
@@ -12286,6 +12311,7 @@ impl SessionManager {
     &self,
     app: &AppHandle,
     width: f64,
+    settle: bool,
   ) -> Result<(), String> {
     let clamped = if width.is_finite() {
       width.clamp(0.0, 560.0)
@@ -12293,12 +12319,14 @@ impl SessionManager {
       LEFT_PANE_WIDTH
     };
     let mut locked = self.inner.lock().await;
-    if (locked.desktop_left_pane_width - clamped).abs() < 0.5 {
+    // 中间帧同宽直接跳过；终点帧（settle）即使同宽也要跑一次完整 layout，
+    // 把动画期间跳过的 warm/离屏/焦点状态对齐。
+    if !settle && (locked.desktop_left_pane_width - clamped).abs() < 0.5 {
       return Ok(());
     }
     locked.desktop_left_pane_width = clamped;
     #[cfg(desktop)]
-    Self::apply_desktop_layout_locked(app, &locked);
+    Self::apply_desktop_layout_locked_inner(app, &locked, !settle);
     #[cfg(not(desktop))]
     let _ = app;
     Ok(())

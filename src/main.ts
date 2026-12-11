@@ -517,9 +517,22 @@ function loadDesktopLeftPaneLayout(): DesktopLeftPaneLayout {
 }
 
 let desktopLeftPaneLayout: DesktopLeftPaneLayout = loadDesktopLeftPaneLayout();
-let desktopLayoutAnimTimer: number | null = null;
 let desktopBackendWidthRaf: number | null = null;
 let lastSyncedLeftPaneWidth = -1;
+// 左栏动画由一条 JS 时间线同时驱动 DOM 宽度和后端原生 WebView bounds。
+// 旧做法是 CSS 用 150ms 滑、后端却在点击瞬间跳到终点：收起时网页立刻
+// 盖住左栏动画，展开时网页先跳开、左栏再慢慢填空隙，看起来就是卡和慢。
+const DESKTOP_LEFT_PANE_ANIM_MS = 140;
+let lastAppliedLeftPaneWidth: number | null = null;
+let desktopLeftPaneAnim: {
+  from: number;
+  to: number;
+  current: number;
+  startedAt: number;
+  raf: number | null;
+} | null = null;
+let desktopBackendWidthInFlight = false;
+let pendingDesktopBackendWidth: { width: number; settle: boolean } | null = null;
 
 function saveDesktopLeftPaneLayout(): void {
   try {
@@ -533,74 +546,150 @@ function getDesktopLeftPaneWidth(): number {
   return desktopLeftPaneLayout.leftVisible ? desktopLeftPaneLayout.leftWidth : 0;
 }
 
-// v0.4.0 原样：rAF 节流后把左栏总宽推给后端 set_desktop_left_pane_width。
-// 注意不搬 v0.5.0 的改动：这里不实测顶栏高度，后端 webview 顶偏固定 52。
+// 后端宽度只允许一个 invoke 在途，期间来的帧只留最新一份。这样逐帧同步
+// 不会排队积压，旧帧也不会在终点帧之后落到后端把宽度改回去。
+// settle=true 的终点帧即使宽度没变也要发，后端靠它做一次完整 layout。
+function pushDesktopLeftPaneWidthToBackend(width: number, settle: boolean): void {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+  if (!settle && !desktopBackendWidthInFlight && lastSyncedLeftPaneWidth === width) return;
+  pendingDesktopBackendWidth = { width, settle };
+  if (desktopBackendWidthInFlight) return;
+  desktopBackendWidthInFlight = true;
+  void (async () => {
+    try {
+      while (pendingDesktopBackendWidth) {
+        const next = pendingDesktopBackendWidth;
+        pendingDesktopBackendWidth = null;
+        lastSyncedLeftPaneWidth = next.width;
+        await invoke<void>("set_desktop_left_pane_width", {
+          width: next.width,
+          settle: next.settle,
+        }).catch(() => {});
+      }
+    } finally {
+      desktopBackendWidthInFlight = false;
+    }
+  })();
+}
+
+// rAF 节流后把左栏总宽推给后端（拖拽路径）；动画期间由动画帧直接推送，
+// 这里直接让路，避免调用方紧跟的 immediate 同步把网页跳到终点。
+// 不实测顶栏高度，后端 webview 顶偏固定 52。
 function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
   if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-  const target = getDesktopLeftPaneWidth();
-  const push = () => {
-    desktopBackendWidthRaf = null;
-    if (lastSyncedLeftPaneWidth === target) return;
-    lastSyncedLeftPaneWidth = target;
-    void invoke<void>("set_desktop_left_pane_width", { width: target }).catch(() => {});
-  };
+  if (desktopLeftPaneAnim) return;
   if (immediate) {
     if (desktopBackendWidthRaf !== null) {
       cancelAnimationFrame(desktopBackendWidthRaf);
       desktopBackendWidthRaf = null;
     }
-    push();
+    pushDesktopLeftPaneWidthToBackend(getDesktopLeftPaneWidth(), true);
     return;
   }
   if (desktopBackendWidthRaf === null) {
-    desktopBackendWidthRaf = requestAnimationFrame(push);
+    desktopBackendWidthRaf = requestAnimationFrame(() => {
+      desktopBackendWidthRaf = null;
+      if (!desktopLeftPaneAnim) {
+        pushDesktopLeftPaneWidthToBackend(getDesktopLeftPaneWidth(), false);
+      }
+    });
   }
 }
 
-// v0.4.0 applyDesktopSidebarDom 降维版：只驱动旧类名 .service-rail / .middle-column，
-// 用 --left-pane-w（总宽）+ --wx-stage-header-pl（mac 交通灯避让）两个 CSS 变量。
-function applyDesktopSidebarDom(animate = false): void {
+function cancelDesktopLeftPaneAnimation(): void {
+  if (desktopLeftPaneAnim && desktopLeftPaneAnim.raf !== null) {
+    cancelAnimationFrame(desktopLeftPaneAnim.raf);
+  }
+  desktopLeftPaneAnim = null;
+}
+
+// 把某个显示宽度（动画中间帧或终点）写进 DOM。rail 占前 68px，
+// middle-column 占剩余；总宽小于 68 时 rail 一并收窄，所以整栏是
+// 一个连续宽度，不再靠 is-left-collapsed 类把两列分别压到 0。
+function applyDesktopSidebarWidthDom(leftW: number): void {
   const shell = document.querySelector<HTMLElement>(".desktop-shell");
   if (!shell) return;
-  if (desktopLayoutAnimTimer !== null) {
-    clearTimeout(desktopLayoutAnimTimer);
-    desktopLayoutAnimTimer = null;
-  }
-  if (animate) {
-    shell.classList.add("wx-layout-animating");
-    desktopLayoutAnimTimer = window.setTimeout(() => {
-      shell.classList.remove("wx-layout-animating");
-      desktopLayoutAnimTimer = null;
-    }, 180);
-  } else {
-    shell.classList.remove("wx-layout-animating");
-  }
-
-  const leftW = getDesktopLeftPaneWidth();
+  lastAppliedLeftPaneWidth = leftW;
+  const collapsed = leftW <= 0.5;
   const isMac = snapshot?.platform === "macos";
-  const safePx = isMac ? 78 : 0;
-  const stageHeaderPl = desktopLeftPaneLayout.leftVisible ? 16 : Math.max(16, safePx);
+  const stageHeaderPl = isMac ? Math.max(16, 78 - leftW) : 16;
 
+  shell.classList.toggle("wx-layout-animating", desktopLeftPaneAnim !== null);
   shell.style.setProperty("--left-pane-w", `${leftW}px`);
+  shell.style.setProperty("--left-rail-w", `${Math.min(68, Math.max(0, leftW))}px`);
   shell.style.setProperty("--wx-stage-header-pl", `${stageHeaderPl}px`);
-  shell.classList.toggle("is-left-collapsed", !desktopLeftPaneLayout.leftVisible);
+  shell.classList.toggle("is-left-collapsed", collapsed);
 
   const rail = shell.querySelector<HTMLElement>(".service-rail");
   if (rail) {
-    rail.classList.toggle("is-collapsed", !desktopLeftPaneLayout.leftVisible);
+    rail.classList.toggle("is-collapsed", collapsed);
   }
   const listCol = shell.querySelector<HTMLElement>(".middle-column");
   if (listCol) {
-    listCol.classList.toggle("is-collapsed", !desktopLeftPaneLayout.leftVisible);
+    listCol.classList.toggle("is-collapsed", collapsed);
   }
   const resizer = shell.querySelector<HTMLElement>("#wx-left-resizer");
   if (resizer) {
-    resizer.style.display = desktopLeftPaneLayout.leftVisible ? "" : "none";
+    resizer.style.display =
+      desktopLeftPaneLayout.leftVisible && !desktopLeftPaneAnim ? "" : "none";
   }
 
   shell.querySelectorAll<HTMLElement>("[data-toggle-desktop-pane='left']").forEach((btn) => {
     btn.classList.toggle("active", desktopLeftPaneLayout.leftVisible);
   });
+}
+
+function applyDesktopSidebarDom(animate = false): void {
+  const target = getDesktopLeftPaneWidth();
+  if (desktopLeftPaneAnim) {
+    if (!animate && desktopLeftPaneAnim.to === target) {
+      // 动画中途的整页重渲染（快照回推/抽屉增删）只重贴当前帧，不打断动画。
+      applyDesktopSidebarWidthDom(desktopLeftPaneAnim.current);
+      return;
+    }
+    // 目标又变了（连点折叠/展开、拖拽接管）：从当前帧重新起算或直接到位。
+    const current = desktopLeftPaneAnim.current;
+    cancelDesktopLeftPaneAnimation();
+    lastAppliedLeftPaneWidth = current;
+    if (!animate) {
+      applyDesktopSidebarWidthDom(target);
+      return;
+    }
+  }
+  const from = lastAppliedLeftPaneWidth ?? target;
+  if (
+    !animate ||
+    Math.abs(target - from) < 0.5 ||
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    applyDesktopSidebarWidthDom(target);
+    return;
+  }
+  const anim = {
+    from,
+    to: target,
+    current: from,
+    startedAt: performance.now(),
+    raf: null as number | null,
+  };
+  desktopLeftPaneAnim = anim;
+  const step = (now: number) => {
+    if (desktopLeftPaneAnim !== anim) return;
+    const t = Math.min(1, (now - anim.startedAt) / DESKTOP_LEFT_PANE_ANIM_MS);
+    // ease-out-quad：起步快、收尾稳；旧 CSS ease 两头都慢，点击后先等一截。
+    const eased = 1 - (1 - t) * (1 - t);
+    anim.current = t >= 1 ? anim.to : anim.from + (anim.to - anim.from) * eased;
+    if (t >= 1) {
+      desktopLeftPaneAnim = null;
+      applyDesktopSidebarWidthDom(anim.to);
+      pushDesktopLeftPaneWidthToBackend(anim.to, true);
+      return;
+    }
+    applyDesktopSidebarWidthDom(anim.current);
+    pushDesktopLeftPaneWidthToBackend(Math.round(anim.current * 10) / 10, false);
+    anim.raf = requestAnimationFrame(step);
+  };
+  anim.raf = requestAnimationFrame(step);
 }
 
 const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
@@ -6406,6 +6495,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (ev.button !== 0 || modal.kind !== "none") return;
       ev.preventDefault();
       ev.stopPropagation();
+      cancelDesktopLeftPaneAnimation();
       el.setPointerCapture(ev.pointerId);
       el.classList.add("dragging");
       document.body.classList.add("wx-col-resizing");

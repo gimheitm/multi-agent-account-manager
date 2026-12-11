@@ -596,8 +596,11 @@ async fn set_desktop_left_pane_width(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   width: f64,
+  settle: Option<bool>,
 ) -> Result<(), String> {
-  mgr.set_desktop_left_pane_width(&app, width).await
+  mgr
+    .set_desktop_left_pane_width(&app, width, settle.unwrap_or(true))
+    .await
 }
 
 #[tauri::command]

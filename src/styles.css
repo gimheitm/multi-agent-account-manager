@@ -6079,16 +6079,22 @@ body,
   --wx-text-muted: #6b7280;
 }
 
-/* 左栏总宽驱动：rail 固定 68px，middle-column 占剩余总宽（原 min(312px, 100%-68px)
-   改为 min(var(--left-pane-w) - 68px, 100% - 68px)）；收起时整栏隐藏。 */
+/* 左栏总宽驱动：rail 占前 68px（动画帧总宽不足 68 时由 --left-rail-w 一并收窄），
+   middle-column 占剩余总宽。宽度由 JS 动画逐帧写变量，与后端原生 WebView
+   bounds 同一条时间线，不再用 CSS transition 各滑各的。 */
+.desktop-shell .service-rail {
+  width: var(--left-rail-w, 68px);
+  min-width: var(--left-rail-w, 68px);
+  flex: 0 0 var(--left-rail-w, 68px);
+  overflow: hidden;
+}
+
 .desktop-shell .middle-column {
   width: min(max(calc(var(--left-pane-w, 380px) - 68px), 0px), calc(100% - 68px));
 }
 
-/* 收起时 rail / middle-column 用 v0.4.0 的做法（宽、flex-basis、内边距动画到 0，
-   配合 .wx-layout-animating 的 0.15s 过渡平滑滑出/滑入），不用 display: none——
-   display 不可动画，收起会瞬间消失、展开时 rail 瞬间弹出，看起来就是卡顿。
-   注意 rail 基础样式有 min-width: 68px，这里必须一并压到 0 否则宽缩不下去。 */
+/* 完全收起的终态：宽、flex-basis、内边距、边框全压到 0，不用 display: none
+   （动画帧由 --left-pane-w / --left-rail-w 驱动，终点才挂 is-left-collapsed）。 */
 .desktop-shell.is-left-collapsed .service-rail {
   width: 0;
   min-width: 0;
@@ -6940,12 +6946,17 @@ body.wx-col-resizing * {
   cursor: col-resize !important;
 }
 
+/* 折叠/展开动画期间：宽度由 JS 逐帧写，这里只做隔离——左栏内部重排不外溢
+   到舞台，卡片 hover/过渡不跟宽度帧抢主线程。 */
 .desktop-shell.wx-layout-animating .service-rail,
-.desktop-shell.wx-layout-animating .middle-column,
-.desktop-shell.wx-layout-animating .wx-stage-header,
-.desktop-shell.wx-layout-animating .group-chat-header,
-.desktop-shell.wx-layout-animating .direct-header {
-  transition: width 0.15s ease, flex-basis 0.15s ease, padding 0.15s ease;
+.desktop-shell.wx-layout-animating .middle-column {
+  contain: layout paint;
+  pointer-events: none;
+}
+
+.desktop-shell.wx-layout-animating .service-rail *,
+.desktop-shell.wx-layout-animating .middle-column * {
+  transition: none !important;
 }
 
 
