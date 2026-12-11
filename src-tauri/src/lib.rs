@@ -560,6 +560,20 @@ async fn switch_account(
 }
 
 #[tauri::command]
+async fn prewarm_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以预热账号".to_string());
+  }
+  mgr.prewarm_account(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
 async fn set_modal_active(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1680,6 +1694,7 @@ pub fn run() {
       clear_account_data,
       reveal_downloaded_file,
       switch_account,
+      prewarm_account,
       set_modal_active,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,

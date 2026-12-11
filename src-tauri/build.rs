@@ -24,6 +24,7 @@ const APP_COMMANDS: &[&str] = &[
   "clear_account_data",
   "reveal_downloaded_file",
   "switch_account",
+  "prewarm_account",
   "set_modal_active",
   "open_official_site",
   "resolve_uuid_conflict",

@@ -12898,7 +12898,11 @@ impl SessionManager {
           if need_identity_watcher {
             self.spawn_desktop_identity_watcher(app.clone(), key, view_instance_id, probe_notify);
           } else {
-            probe_notify.notify_one();
+            // 身份/额度探针延后 400ms，别在切过去正想打字时抢页面主线程。
+            tauri::async_runtime::spawn(async move {
+              tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+              probe_notify.notify_one();
+            });
           }
           Ok(self.get_snapshot().await)
         }
@@ -14072,38 +14076,59 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &loading_snap);
 
-    let result = self
-      .attach_desktop_account_webview(
-        app,
-        &key,
-        parsed_uuid,
-        &profile_dir,
-        &webview_label,
-        view_instance_id,
-        &alive_flag,
-        &load_gen,
-      )
-      .await;
-    if let Err(err) = result {
-      let mut locked = self.inner.lock().await;
-      self.discard_desktop_view_locked(app, &mut locked, &key, view_instance_id, err);
-      return Ok(Self::snapshot_from_locked(&locked));
-    }
-
-    {
-      let locked = self.inner.lock().await;
-      if locked
-        .active_slot
-        .as_ref()
-        .is_some_and(|slot| {
-          slot.account_key == key && slot.view_instance_id == view_instance_id && !slot.committed
-        })
-      {
-        Self::apply_desktop_layout_locked(app, &locked);
+    // v0.4.1 切号卡顿修复：建 WebView2 放到后台，命令立即返回 loading
+    // 快照，前端 busy 先释放、左栏还能继续点（过期创建由 seq/实例守卫丢弃）。
+    let mgr_open = Arc::clone(self);
+    let app_open = app.clone();
+    let key_open = key.clone();
+    let profile_dir_open = profile_dir.clone();
+    let webview_label_open = webview_label.clone();
+    let alive_flag_open = Arc::clone(&alive_flag);
+    let load_gen_open = Arc::clone(&load_gen);
+    tauri::async_runtime::spawn(async move {
+      let result = mgr_open
+        .attach_desktop_account_webview(
+          &app_open,
+          &key_open,
+          parsed_uuid,
+          &profile_dir_open,
+          &webview_label_open,
+          view_instance_id,
+          &alive_flag_open,
+          &load_gen_open,
+        )
+        .await;
+      if let Err(err) = result {
+        let snap_opt = {
+          let mut locked = mgr_open.inner.lock().await;
+          if mgr_open.discard_desktop_view_locked(
+            &app_open,
+            &mut locked,
+            &key_open,
+            view_instance_id,
+            err,
+          ) {
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(snap) = snap_opt {
+          mgr_open.emit_snapshot(&app_open, &snap);
+        }
+        return;
       }
-    }
+      let locked = mgr_open.inner.lock().await;
+      if locked.active_slot.as_ref().is_some_and(|slot| {
+        slot.account_key == key_open
+          && slot.view_instance_id == view_instance_id
+          && !slot.committed
+      }) {
+        Self::apply_desktop_layout_locked(&app_open, &locked);
+      }
+    });
 
-    Ok(self.get_snapshot().await)
+    Ok(loading_snap)
   }
 
   #[cfg(desktop)]
@@ -14173,19 +14198,42 @@ impl SessionManager {
           let _ = wv.eval("window.__maamReadySince = 0; window.__maamReadyFrames = 0;");
         }
       }
+      // v0.6.0：前台等待满 2.5s 直接放行（判据不达标也先显示，
+      // 好过白屏干等十几秒），前台轮询加密到 50/100ms。
+      let mut fg_wait_started: Option<std::time::Instant> = None;
       for tick in 0..100 {
         if !alive_flag.load(Ordering::SeqCst)
           || load_gen.load(Ordering::SeqCst) != expected_load_gen
         {
           return;
         }
+        let is_fg_now = {
+          let locked = self.inner.lock().await;
+          locked.active_slot.as_ref().is_some_and(|s| {
+            s.account_key == key && s.view_instance_id == view_instance_id && !s.committed
+          })
+        };
+        if is_fg_now {
+          let started = fg_wait_started.get_or_insert_with(std::time::Instant::now);
+          if started.elapsed() >= std::time::Duration::from_millis(2500) {
+            break;
+          }
+        } else {
+          fg_wait_started = None;
+        }
         let Some(wv) = app.get_webview(&wv_label) else {
           return;
         };
+        let sleep_ms = if is_fg_now {
+          if tick < 20 { 50 } else { 100 }
+        } else if tick < 20 {
+          80
+        } else {
+          150
+        };
         #[cfg(target_os = "macos")]
         if platform::is_macos_webview_loading(&wv).await {
-          tokio::time::sleep(std::time::Duration::from_millis(if tick < 20 { 80 } else { 150 }))
-            .await;
+          tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
           continue;
         }
         if Self::eval_paint_ready(&wv).await {
@@ -14201,7 +14249,7 @@ impl SessionManager {
           }
           break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(if tick < 20 { 80 } else { 150 }))
+        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms))
           .await;
       }
     }
@@ -14470,6 +14518,91 @@ impl SessionManager {
     Ok(())
   }
 
+  /// 悬停预热指定冷账号（v0.6.0 形态 + 并发闸/失败记录）。尊重现有
+  /// 硬上限与同代理隔离，不抢焦点；隔离开着且同组时静默跳过。
+  pub async fn prewarm_account(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<(), String> {
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, raw_provider, raw_uuid);
+      Ok(())
+    }
+    #[cfg(desktop)]
+    {
+      let Some(provider_id) = ProviderId::parse(raw_provider) else {
+        return Ok(());
+      };
+      let Some(uuid) = normalize_uuid(raw_uuid) else {
+        return Ok(());
+      };
+      if provider_id.is_external() {
+        return Ok(());
+      }
+      if !resolve_provider(&provider_id).is_some_and(|s| s.info.enabled) {
+        return Ok(());
+      }
+      let key = AccountKey { provider_id, uuid };
+      let acc_opt = {
+        let mut locked = self.inner.lock().await;
+        let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
+        if locked.warm_pool.contains_key(&key)
+          || locked.store.pending_cleanup.contains(&key)
+          || locked.prewarm_failed.contains(&key)
+          || locked.active_group_id.is_some()
+          || in_flight >= MAX_CONCURRENT_PREWARMS
+          || (locked.store.settings.isolate_same_proxy_keep_alive
+            && Self::has_warm_proxy_conflict(&locked, &key))
+        {
+          return Ok(());
+        }
+        let Some(acc) = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| {
+            a.provider_id == key.provider_id
+              && a.uuid == key.uuid
+              && !Self::uses_native_direct_stage(a)
+          })
+          .cloned()
+        else {
+          return Ok(());
+        };
+        if locked.warm_pool.len() >= MAX_WARM_DESKTOP_VIEWS {
+          Self::evict_warm_pool_if_needed(
+            app,
+            &mut locked,
+            Some(&key),
+            MAX_WARM_DESKTOP_VIEWS.saturating_sub(1),
+          );
+        }
+        if locked.warm_pool.len() >= MAX_WARM_DESKTOP_VIEWS {
+          return Ok(());
+        }
+        Some(acc)
+      };
+      if let Some(acc) = acc_opt {
+        let mgr = Arc::clone(self);
+        let app_h = app.clone();
+        tauri::async_runtime::spawn(async move {
+          if mgr
+            .prewarm_desktop_account_with_limit(&app_h, acc, false)
+            .await
+            .is_err()
+          {
+            let mut locked = mgr.inner.lock().await;
+            locked.prewarm_failed.insert(key);
+          }
+        });
+      }
+      Ok(())
+    }
+  }
+
   #[cfg(desktop)]
   pub fn prewarm_next_cold_account(
     self: &Arc<Self>,
@@ -14523,7 +14656,26 @@ impl SessionManager {
             .accounts
             .iter()
             .filter(is_eligible_cold)
-            .find(|a| a.provider_id == locked.selected_provider_id)
+            .find(|a| {
+              a.auth_state == AuthState::Authenticated
+                && a.provider_id == locked.selected_provider_id
+            })
+            .or_else(|| {
+              locked
+                .store
+                .accounts
+                .iter()
+                .filter(is_eligible_cold)
+                .find(|a| a.auth_state == AuthState::Authenticated)
+            })
+            .or_else(|| {
+              locked
+                .store
+                .accounts
+                .iter()
+                .filter(is_eligible_cold)
+                .find(|a| a.provider_id == locked.selected_provider_id)
+            })
             .or_else(|| locked.store.accounts.iter().find(is_eligible_cold))
             .cloned()
         }

@@ -420,6 +420,10 @@ let snapshot: ManagerSnapshot | null = null;
 let modal: ModalMode = { kind: "none" };
 let optimisticSwitching: AccountKey | null = null;
 let busy = false;
+// busy 期间点账号不再静默丢弃：只保留最后一个目标，当前命令结束后补发。
+let pendingSwitch: { args: Record<string, unknown>; optimisticTarget: AccountKey | null } | null =
+  null;
+let snapshotRenderQueued = false;
 let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
 type MobileTab = "messages" | "contacts" | "me";
@@ -1976,9 +1980,16 @@ async function callCommand(
   args: Record<string, unknown> = {},
   optimisticTarget: AccountKey | null = null
 ): Promise<boolean> {
-  if (busy) return false;
+  if (busy) {
+    if (cmd === "switch_account") {
+      pendingSwitch = { args, optimisticTarget };
+    }
+    return false;
+  }
   busy = true;
   saveScrollPosition();
+  // 先发 IPC 再做乐观全量渲染，渲染耗时不挡在切换关键路径上。
+  const resultPromise = invoke<ManagerSnapshot>(cmd, args);
   if (optimisticTarget) {
     optimisticSwitching = optimisticTarget;
     if (snapshot) {
@@ -1988,7 +1999,7 @@ async function callCommand(
     restoreScrollPosition();
   }
   try {
-    snapshot = await invoke<ManagerSnapshot>(cmd, args);
+    snapshot = await resultPromise;
     syncViewModeFromSnapshot(snapshot);
     return true;
   } catch (err) {
@@ -2014,6 +2025,11 @@ async function callCommand(
     busy = false;
     render();
     restoreScrollPosition();
+    const queued = pendingSwitch;
+    pendingSwitch = null;
+    if (queued && modal.kind === "none") {
+      void callCommand("switch_account", queued.args, queued.optimisticTarget);
+    }
   }
 }
 
@@ -6205,6 +6221,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (usesNativeDirectStage(targetAccount)) {
       directStageError = "";
     }
+    if (alreadyWarm || usesNativeDirectStage(targetAccount)) {
+      // 热切即时反馈：只补丁行样式不整页渲染；随后快照渲染自然纠正。
+      document.querySelectorAll<HTMLElement>("[data-switch-uuid]").forEach((el) => {
+        el.classList.toggle(
+          "active",
+          el.dataset.switchUuid === uuid && el.dataset.providerId === targetPid
+        );
+      });
+    }
     const ok = await callCommand(
       "switch_account",
       { providerId: targetPid, uuid },
@@ -8857,6 +8882,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
     });
 
+    let hoverPrewarmTimer: number | undefined;
+    const cancelHoverPrewarm = () => {
+      if (hoverPrewarmTimer !== undefined) {
+        window.clearTimeout(hoverPrewarmTimer);
+        hoverPrewarmTimer = undefined;
+      }
+    };
+    row.addEventListener("pointerenter", () => {
+      const uuid = row.dataset.switchUuid;
+      if (!uuid || isMobilePlatform(state.platform)) return;
+      const targetPid = resolveElementProviderId(row, provider.id);
+      cancelHoverPrewarm();
+      hoverPrewarmTimer = window.setTimeout(() => {
+        hoverPrewarmTimer = undefined;
+        const cur = snapshot;
+        if (!cur || busy || modal.kind !== "none" || cur.conflicts.length > 0) return;
+        if (cur.activeAccount?.providerId === targetPid && cur.activeAccount?.uuid === uuid) return;
+        if (cur.warmAccounts.some((k) => k.providerId === targetPid && k.uuid === uuid)) return;
+        const acc = cur.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid);
+        if (!acc || acc.lightweightChat) return;
+        // 裸 invoke：不占 busy、不触发渲染；后端再查上限/并发/同代理隔离。
+        void invoke("prewarm_account", { providerId: targetPid, uuid }).catch(() => {});
+      }, 260);
+    });
+    row.addEventListener("pointerleave", cancelHoverPrewarm);
+    row.addEventListener("pointerdown", cancelHoverPrewarm);
+
     row.addEventListener("click", async () => {
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
@@ -10148,14 +10200,23 @@ async function bootstrap(): Promise<void> {
       pendingRenderAfterComposition = true;
       return;
     }
-    saveScrollPosition();
+    if (!snapshotRenderQueued) {
+      saveScrollPosition();
+    }
     snapshot = nextSnapshot;
     syncViewModeFromSnapshot(snapshot);
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
       optimisticSwitching = null;
     }
-    render();
-    restoreScrollPosition();
+    // 同帧多次回推只渲染最后一份。
+    if (!snapshotRenderQueued) {
+      snapshotRenderQueued = true;
+      requestAnimationFrame(() => {
+        snapshotRenderQueued = false;
+        render();
+        restoreScrollPosition();
+      });
+    }
   });
 
   await listen<DownloadNoticeEvent>("download-event", (event) => {

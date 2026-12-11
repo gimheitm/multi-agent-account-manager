@@ -32,6 +32,7 @@
     "allow-clear-account-data",
     "allow-reveal-downloaded-file",
     "allow-switch-account",
+    "allow-prewarm-account",
     "allow-set-modal-active",
     "allow-set-desktop-drawer-open",
     "allow-set-desktop-left-pane-width",
