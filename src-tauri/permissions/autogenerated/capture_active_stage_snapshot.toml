@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-capture-active-stage-snapshot"
+description = "Enables the capture_active_stage_snapshot command without any pre-configured scope."
+commands.allow = ["capture_active_stage_snapshot"]
+
+[[permission]]
+identifier = "deny-capture-active-stage-snapshot"
+description = "Denies the capture_active_stage_snapshot command without any pre-configured scope."
+commands.deny = ["capture_active_stage_snapshot"]

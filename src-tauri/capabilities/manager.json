@@ -36,6 +36,8 @@
     "allow-set-modal-active",
     "allow-set-desktop-drawer-open",
     "allow-set-desktop-left-pane-width",
+    "allow-capture-active-stage-snapshot",
+    "allow-set-stage-snapshot-frozen",
     "allow-window-control",
     "allow-open-official-site",
     "allow-resolve-uuid-conflict",

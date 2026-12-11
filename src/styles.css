@@ -6947,16 +6947,59 @@ body.wx-col-resizing * {
 }
 
 /* 折叠/展开动画期间：宽度由 JS 逐帧写，这里只做隔离——左栏内部重排不外溢
-   到舞台，卡片 hover/过渡不跟宽度帧抢主线程。 */
+   到舞台，卡片 hover/过渡不跟宽度帧抢主线程。左栏与抽屉抬到截图冻结层
+   （z-index: 1）之上：展开时左栏盖住图片左部，像覆盖式抽屉；抽屉同理
+   盖住图片右部。只在动画期间抬，免得 middle-column 的层叠上下文把
+   弹窗（fixed z-index: 90）压到舞台角落按钮底下。 */
 .desktop-shell.wx-layout-animating .service-rail,
 .desktop-shell.wx-layout-animating .middle-column {
   contain: layout paint;
   pointer-events: none;
+  position: relative;
+  z-index: 3;
+}
+
+.desktop-shell.wx-layout-animating .wx-detail-drawer {
+  position: relative;
+  z-index: 2;
 }
 
 .desktop-shell.wx-layout-animating .service-rail *,
 .desktop-shell.wx-layout-animating .middle-column * {
   transition: none !important;
+}
+
+/* 舞台截图冻结层：JS 挂在 body 上的 fixed 图片（顶栏 52 以下、后端给的
+   几何），动画期间只改 transform（translateX 贴左栏宽 + scaleX 填满
+   舞台，origin 在左缘），GPU 合成、不重排。整页重渲染只换 #app，丢不了它。 */
+.wx-stage-snapshot-freeze {
+  position: fixed;
+  left: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.wx-stage-snapshot-freeze img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* 折叠/展开时左栏内容固定为展开宽、只裁剪：列表子元素钉在展开宽
+   （--left-pane-content-w 减 rail 68 + 边框 1），卡片不逐帧重排，
+   middle-column 的 overflow: hidden + contain: paint 负责裁掉超出部分。
+   弹窗与拖拽手柄除外。rail 收窄到 68 以下时居中内容本会左移半程，
+   用 translateX 补回去，图标原地不动、被右缘裁掉。 */
+.desktop-shell.wx-pane-clip .middle-column > *:not(.wx-left-resizer):not(.inline-modal) {
+  width: calc(var(--left-pane-content-w, 380px) - 69px);
+  min-width: 0;
+}
+
+.desktop-shell.wx-pane-clip .service-rail > * {
+  transform: translateX(calc((68px - var(--left-rail-w, 68px)) / 2));
 }
 
 

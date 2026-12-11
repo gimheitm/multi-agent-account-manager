@@ -15,7 +15,8 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
+  ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, StageSnapshot,
+  APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
@@ -602,6 +603,31 @@ async fn set_desktop_left_pane_width(
   mgr
     .set_desktop_left_pane_width(&app, width, settle.unwrap_or(true), slide_base_width)
     .await
+}
+
+#[tauri::command]
+async fn capture_active_stage_snapshot(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Option<StageSnapshot>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以截取舞台截图".to_string());
+  }
+  mgr.capture_active_stage_snapshot(&app).await
+}
+
+#[tauri::command]
+async fn set_stage_snapshot_frozen(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  frozen: bool,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以冻结舞台截图".to_string());
+  }
+  mgr.set_stage_snapshot_frozen(&app, frozen).await
 }
 
 #[tauri::command]
@@ -1702,6 +1728,8 @@ pub fn run() {
       set_modal_active,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,
+      capture_active_stage_snapshot,
+      set_stage_snapshot_frozen,
       window_control,
       open_official_site,
       resolve_uuid_conflict,
