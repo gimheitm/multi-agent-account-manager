@@ -21,8 +21,8 @@ const MUSE_ORIGIN: &str = "https://muse.ai";
 const DEFAULT_MUSE_NOISE_WS: &str = "wss://hatch.metaaivm.com/v1/noise";
 const DEFAULT_MUSE_SUB_ACTION_ID: &str = "40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63";
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
-const MAX_NOISE_CHUNK: usize = 65489;
-const MUSE_FS_CHUNK_BYTES: usize = 524_288;
+const MAX_NOISE_CHUNK: usize = 60_000;
+const MUSE_FS_CHUNK_BYTES: usize = 262_144;
 const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
@@ -1391,6 +1391,57 @@ fn build_muse_upload_rel_path(filename: &str, idx: usize) -> String {
   format!("workspace/user/files/{safe_stem}_{idx}_{tag}{safe_ext}")
 }
 
+fn format_muse_fs_error_detail(resp: &Value) -> String {
+  if resp.is_null() {
+    return String::new();
+  }
+  let raw = resp
+    .get("error")
+    .or_else(|| resp.get("message"))
+    .or_else(|| resp.get("detail"))
+    .or_else(|| resp.get("msg"))
+    .and_then(|v| v.as_str())
+    .filter(|s| !s.trim().is_empty())
+    .map(ToString::to_string)
+    .or_else(|| resp.as_str().filter(|s| !s.trim().is_empty()).map(ToString::to_string))
+    .unwrap_or_else(|| resp.to_string());
+  raw
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .chars()
+    .take(180)
+    .collect()
+}
+
+async fn send_muse_fs_write(
+  conn: &mut MuseNoiseConn,
+  path: &str,
+  data_b64: &str,
+  overwrite: bool,
+  append: bool,
+  create_parent: bool,
+  timeout: Duration,
+) -> Result<(u64, Value), String> {
+  let write_body = serde_json::json!({
+    "path": path,
+    "data_base64": data_b64,
+    "overwrite": overwrite,
+    "append": append,
+    "create_parent": create_parent,
+  })
+  .to_string();
+  conn
+    .unary_json(
+      SERVICE_DAEMON,
+      "POST",
+      "/fs/write",
+      write_body.as_bytes(),
+      timeout,
+    )
+    .await
+}
+
 async fn upload_muse_attachments(
   conn: &mut MuseNoiseConn,
   attachments: &[DirectUploadAttachment],
@@ -1416,54 +1467,119 @@ async fn upload_muse_attachments(
     }
 
     let rel_path = build_muse_upload_rel_path(&att.name, idx);
-    let fs_path = format!("/{rel_path}");
+    let mut write_path = format!("/{rel_path}");
     if raw_bytes.is_empty() {
-      let write_body = serde_json::json!({
-        "path": fs_path,
-        "data_base64": "",
-        "overwrite": true,
-        "append": false,
-        "create_parent": true,
-      })
-      .to_string();
-      let (st, _) = conn
-        .unary_json(
-          SERVICE_DAEMON,
-          "POST",
-          "/fs/write",
-          write_body.as_bytes(),
+      let (mut st, mut resp) = send_muse_fs_write(
+        conn,
+        &write_path,
+        "",
+        true,
+        false,
+        true,
+        Duration::from_secs(20),
+      )
+      .await?;
+      if st == 400 {
+        let (retry_st, retry_resp) = send_muse_fs_write(
+          conn,
+          &rel_path,
+          "",
+          true,
+          false,
+          true,
           Duration::from_secs(20),
         )
         .await?;
+        st = retry_st;
+        resp = retry_resp;
+      }
       if !(200..300).contains(&st) {
-        return Err(format!("Muse 写入空文件返回 HTTP {st}"));
+        let detail = format_muse_fs_error_detail(&resp);
+        return Err(if detail.is_empty() {
+          format!("Muse 写入空文件返回 HTTP {st}")
+        } else {
+          format!("Muse 写入空文件返回 HTTP {st}: {detail}")
+        });
       }
     } else {
+      let mut need_single_write_fallback = false;
       for (c_idx, chunk) in raw_bytes.chunks(MUSE_FS_CHUNK_BYTES).enumerate() {
         let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
-        let write_body = serde_json::json!({
-          "path": fs_path,
-          "data_base64": chunk_b64,
-          "overwrite": c_idx == 0,
-          "append": c_idx > 0,
-          "create_parent": c_idx == 0,
-        })
-        .to_string();
-        let (st, _) = conn
-          .unary_json(
-            SERVICE_DAEMON,
-            "POST",
-            "/fs/write",
-            write_body.as_bytes(),
+        let (mut st, mut resp) = send_muse_fs_write(
+          conn,
+          &write_path,
+          &chunk_b64,
+          c_idx == 0,
+          c_idx > 0,
+          c_idx == 0,
+          Duration::from_secs(30),
+        )
+        .await?;
+        if st == 400 && c_idx == 0 && write_path != rel_path {
+          let (retry_st, retry_resp) = send_muse_fs_write(
+            conn,
+            &rel_path,
+            &chunk_b64,
+            true,
+            false,
+            true,
             Duration::from_secs(30),
           )
           .await?;
+          if (200..300).contains(&retry_st) {
+            write_path = rel_path.clone();
+          }
+          st = retry_st;
+          resp = retry_resp;
+        }
+        if st == 400 && c_idx > 0 {
+          need_single_write_fallback = true;
+          break;
+        }
         if !(200..300).contains(&st) {
-          return Err(format!("Muse 分片上传「{}」返回 HTTP {st}", att.name));
+          let detail = format_muse_fs_error_detail(&resp);
+          return Err(if detail.is_empty() {
+            format!("Muse 分片上传「{}」返回 HTTP {st}", att.name)
+          } else {
+            format!("Muse 分片上传「{}」返回 HTTP {st}: {detail}", att.name)
+          });
+        }
+      }
+      if need_single_write_fallback {
+        let (mut st, mut resp) = send_muse_fs_write(
+          conn,
+          &write_path,
+          att.data_base64.trim(),
+          true,
+          false,
+          true,
+          Duration::from_secs(45),
+        )
+        .await?;
+        if st == 400 && write_path != rel_path {
+          let (retry_st, retry_resp) = send_muse_fs_write(
+            conn,
+            &rel_path,
+            att.data_base64.trim(),
+            true,
+            false,
+            true,
+            Duration::from_secs(45),
+          )
+          .await?;
+          st = retry_st;
+          resp = retry_resp;
+        }
+        if !(200..300).contains(&st) {
+          let detail = format_muse_fs_error_detail(&resp);
+          return Err(if detail.is_empty() {
+            format!("Muse 分片上传「{}」返回 HTTP {st}", att.name)
+          } else {
+            format!("Muse 分片上传「{}」返回 HTTP {st}: {detail}", att.name)
+          });
         }
       }
     }
-
     items.push(serde_json::json!({
       "type": "file_ref",
       "mime_type": mime,
