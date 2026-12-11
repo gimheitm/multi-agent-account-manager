@@ -614,13 +614,68 @@ const EMOJI_FALLBACK_INIT_JS: &str = r#"(() => {
 
 // 链接弹窗顶栏：弹窗是无边框窗口，里面装的是外部网页（不是应用自己的前端），
 // 所以顶栏不能靠 React 画，只能由初始化脚本注入一条 52px 的固定顶栏，样式跟主窗口
-// 的 .wx-stage-header（浅色 #f5f5f5）保持一致。顶栏占的 52px 用 body padding-top
-// 顶出来，内容从顶栏下方开始，不留空白。窗口按钮走 window_control（弹窗只能管自己）。
+// 的 .wx-stage-header（浅色 #f5f5f5）保持一致。窗口按钮走 window_control（弹窗只能管自己）。
+// 滚动区不能只靠注入样式表的 html/body 规则：Meta 这类站点自己的样式能压过
+// 低特异性的 html{overflow:hidden !important}（真机截图里视口滚动条仍从窗口
+// 最顶端画起、顶栏 right:0 还停在滚动条槽左边，正是视口在滚）。所以布局用
+// inline !important 写死（压过任何样式表），body 做成顶栏以下的固定滚动盒，
+// 并用 MutationObserver 守着 style 被站点脚本改回去。body 带 transform，
+// 页面自己的 fixed 元素（页头/模态）便以 body 盒为基准，不再钻到顶栏底下；
+// 顶栏本身挂在 documentElement 上，不受 body 的 transform 与裁剪影响。
 const POPUP_TOPBAR_INIT_JS: &str = r#"(() => {
   try {
+    if (window !== window.top) return;
     if (window.__maamPopupTopbarInstalled) return;
     window.__maamPopupTopbarInstalled = true;
     var BAR_H = 52;
+    var setImp = function (el, prop, val) {
+      if (el.style.getPropertyValue(prop) !== val || el.style.getPropertyPriority(prop) !== 'important') {
+        el.style.setProperty(prop, val, 'important');
+      }
+    };
+    var applyLayout = function () {
+      try {
+        var de = document.documentElement;
+        // 视口不滚：否则经典滚动条按整个窗口高画，压在顶栏右侧。
+        if (de) setImp(de, 'overflow', 'hidden');
+        var b = document.body;
+        if (!b) return;
+        // 值都写浏览器规范化后的形态（0px/translateZ(0px)），守卫比对时不误判、不自触发。
+        var props = {
+          'position': 'fixed',
+          'top': BAR_H + 'px',
+          'left': '0px',
+          'right': '0px',
+          'bottom': '0px',
+          'margin': '0px',
+          'height': 'auto',
+          'min-height': '0px',
+          'max-height': 'none',
+          'overflow': 'auto',
+          'box-sizing': 'border-box',
+          'transform': 'translateZ(0px)'
+        };
+        for (var k in props) setImp(b, k, props[k]);
+      } catch (_) {}
+    };
+    var guardedBody = null;
+    var layoutObserver = null;
+    var guardLayout = function () {
+      try {
+        if (typeof MutationObserver !== 'function') return;
+        if (!layoutObserver) {
+          layoutObserver = new MutationObserver(function () { applyLayout(); });
+          if (document.documentElement) {
+            layoutObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
+          }
+        }
+        // SPA 换掉 body 时重新守新 body。
+        if (document.body && document.body !== guardedBody) {
+          guardedBody = document.body;
+          layoutObserver.observe(guardedBody, { attributes: true, attributeFilter: ['style'] });
+        }
+      } catch (_) {}
+    };
     var getInvoke = function () {
       try {
         if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
@@ -655,9 +710,12 @@ const POPUP_TOPBAR_INIT_JS: &str = r#"(() => {
     };
     var build = function () {
       try {
-        if (!document.body || document.getElementById('__maam-popup-topbar')) return;
+        if (!document.body) return;
+        applyLayout();
+        guardLayout();
+        if (document.getElementById('__maam-popup-topbar')) return;
         var st = document.createElement('style');
-        st.textContent = '#__maam-popup-topbar{position:fixed;top:0;left:0;right:0;height:52px;z-index:2147483647;display:flex;align-items:center;gap:12px;padding:0 8px 0 16px;background:#f5f5f5;border-bottom:1px solid #e5e5e5;color:#111111;font-family:system-ui,-apple-system,\'Segoe UI\',sans-serif;font-size:14px;user-select:none;-webkit-user-select:none;box-sizing:border-box;}#__maam-popup-topbar .__maam-popup-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;}#__maam-popup-topbar .__maam-popup-btns{flex:0 0 auto;display:flex;align-items:center;gap:2px;}#__maam-popup-topbar button{width:32px;height:32px;border:0;background:transparent;color:#111111;font-size:14px;line-height:1;cursor:pointer;border-radius:6px;padding:0;}#__maam-popup-topbar button:hover{background:rgba(0,0,0,0.08);}#__maam-popup-topbar button.__maam-popup-close:hover{background:#e81123;color:#ffffff;}html{overflow:hidden !important;}body{margin-top:52px !important;height:calc(100vh - 52px) !important;overflow-y:auto !important;box-sizing:border-box !important;}';
+        st.textContent = '#__maam-popup-topbar{position:fixed;top:0;left:0;right:0;height:52px;z-index:2147483647;display:flex;align-items:center;gap:12px;padding:0 8px 0 16px;background:#f5f5f5;border-bottom:1px solid #e5e5e5;color:#111111;font-family:system-ui,-apple-system,\'Segoe UI\',sans-serif;font-size:14px;user-select:none;-webkit-user-select:none;box-sizing:border-box;}#__maam-popup-topbar .__maam-popup-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;}#__maam-popup-topbar .__maam-popup-btns{flex:0 0 auto;display:flex;align-items:center;gap:2px;}#__maam-popup-topbar button{width:32px;height:32px;border:0;background:transparent;color:#111111;font-size:14px;line-height:1;cursor:pointer;border-radius:6px;padding:0;}#__maam-popup-topbar button:hover{background:rgba(0,0,0,0.08);}#__maam-popup-topbar button.__maam-popup-close:hover{background:#e81123;color:#ffffff;}';
         (document.head || document.documentElement).appendChild(st);
         var bar = document.createElement('div');
         bar.id = '__maam-popup-topbar';
@@ -679,7 +737,8 @@ const POPUP_TOPBAR_INIT_JS: &str = r#"(() => {
         btns.appendChild(mkBtn('\u25a2', 'toggle_maximize', ''));
         btns.appendChild(mkBtn('\u2715', 'close', '__maam-popup-close'));
         bar.appendChild(btns);
-        document.body.appendChild(bar);
+        // 挂在 html 上：body 是带 transform 的滚动盒，顶栏放进去会被裁剪/偏移。
+        (document.documentElement || document.body).appendChild(bar);
         setTitle(bar);
         bar.addEventListener('mousedown', function (e) {
           if (e.target && e.target.closest && e.target.closest('button')) return;
@@ -703,6 +762,11 @@ const POPUP_TOPBAR_INIT_JS: &str = r#"(() => {
       build();
     }
     window.addEventListener('load', build, { once: true });
+    try {
+      if (document.documentElement && typeof MutationObserver === 'function') {
+        new MutationObserver(function () { build(); }).observe(document.documentElement, { childList: true });
+      }
+    } catch (_) {}
   } catch (_) {}
 })()"#;
 
