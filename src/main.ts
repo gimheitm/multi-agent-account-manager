@@ -720,6 +720,31 @@ type ChatScrollState = {
 const chatScrollStates: Record<string, ChatScrollState> = {};
 const forceChatScrollBottomKeys = new Set<string>();
 let groupSending = false;
+// IME 组合输入保护（上游 v0.7.0）：中文输入法组合中不重渲染，流式快照
+// 先收下、组合结束再补渲染，避免 innerHTML 重建把候选/拼音打断。
+let imeComposing = false;
+let lastCompositionEndMs = 0;
+let pendingRenderAfterComposition = false;
+
+function isImeComposingKeyEvent(ev: KeyboardEvent): boolean {
+  return (
+    ev.isComposing ||
+    imeComposing ||
+    ev.keyCode === 229 ||
+    Date.now() - lastCompositionEndMs < 120
+  );
+}
+// 群聊输入框自适应高（上游 v0.7.0 autoResizeComposerTextarea）：hybrid 原先
+// 固定 rows=2 + 手动拖拽，无自适应。上限对齐 CSS max-height 132px；
+// border-box 下补回边框高，避免差 2px 出滚动条。手动拖拽的高会在下次
+// 输入时被自适应覆盖（上游同）。
+function autoResizeComposerTextarea(el: HTMLTextAreaElement | null): void {
+  if (!el) return;
+  el.style.height = "auto";
+  const borderH = el.offsetHeight - el.clientHeight;
+  const next = Math.min(Math.max(el.scrollHeight + borderH, 44), 132);
+  el.style.height = `${next}px`;
+}
 let lastRenderedUpdateStage: string | null = null;
 const copyingCookies = new Set<string>();
 let downloadToast: DownloadNoticeEvent | null = null;
@@ -1581,11 +1606,112 @@ function renderQuotaDetailPanel(
   `;
 }
 
+// 滚动追踪（上游 v0.6.0+v0.6.2，适配 hybrid 现有 save/restore）：区分程序
+// 滚动与用户滚动——只有用户真的滚过（wheel/触摸/按下后 scroll）才更新保存
+// 位置，程序恢复/内容变高触发的 scroll 不再把位置冲掉；图片/视频加载完
+// 按保存状态校正。hybrid 无上游的媒体尺寸缓存（computeMediaImgDisplaySize
+// 等），故只搬校正本身。atBottom 阈值 64→96px。
+function setChatScrollTopProgrammatically(
+  msgEl: HTMLElement,
+  targetTop: number,
+  atBottom: boolean
+): void {
+  const key = msgEl.dataset.chatScrollKey;
+  delete msgEl.dataset.userInteracted;
+  msgEl.scrollTop = targetTop;
+  msgEl.dataset.progScrollExpected = String(msgEl.scrollTop);
+  if (key && msgEl.clientHeight > 0) {
+    chatScrollStates[key] = {
+      scrollTop: atBottom ? msgEl.scrollTop : targetTop,
+      atBottom,
+    };
+  }
+}
+
+function reconcileChatScrollAfterMediaLoad(mediaEl: HTMLElement): void {
+  const msgEl = mediaEl.closest<HTMLElement>(".group-messages[data-chat-scroll-key]");
+  if (!msgEl || msgEl.clientHeight <= 0) return;
+  const key = msgEl.dataset.chatScrollKey;
+  if (!key) return;
+  const saved = chatScrollStates[key];
+  const forceBottom = forceChatScrollBottomKeys.has(key);
+  if (forceBottom || !saved || saved.atBottom) {
+    setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
+  } else if (msgEl.dataset.userScrolled !== "1") {
+    setChatScrollTopProgrammatically(msgEl, saved.scrollTop, false);
+  }
+}
+
+function bindChatMessageScrollTracking(): void {
+  document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
+    const key = msgEl.dataset.chatScrollKey;
+    if (!key || msgEl.dataset.scrollTrackingBound === "1") return;
+    msgEl.dataset.scrollTrackingBound = "1";
+    const markUserIntent = () => {
+      msgEl.dataset.userInteracted = "1";
+    };
+    msgEl.addEventListener("wheel", markUserIntent, { passive: true });
+    msgEl.addEventListener("touchstart", markUserIntent, { passive: true });
+    msgEl.addEventListener("pointerdown", markUserIntent, { passive: true });
+    msgEl.addEventListener("scroll", () => {
+      const expectedRaw = msgEl.dataset.progScrollExpected;
+      if (
+        msgEl.dataset.userInteracted !== "1" &&
+        expectedRaw !== undefined &&
+        Math.abs(msgEl.scrollTop - Number(expectedRaw)) <= 2
+      ) {
+        delete msgEl.dataset.progScrollExpected;
+        return;
+      }
+      delete msgEl.dataset.progScrollExpected;
+      if (msgEl.dataset.userInteracted !== "1") {
+        return;
+      }
+      msgEl.dataset.userScrolled = "1";
+      const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
+      chatScrollStates[key] = {
+        scrollTop: msgEl.scrollTop,
+        atBottom,
+      };
+      if (!atBottom) {
+        forceChatScrollBottomKeys.delete(key);
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLImageElement>(".group-messages img.group-media-img").forEach((img) => {
+    if (img.dataset.scrollTrackingBound === "1") return;
+    img.dataset.scrollTrackingBound = "1";
+    const onImgLoad = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        reconcileChatScrollAfterMediaLoad(img);
+      }
+    };
+    if (img.complete && img.naturalWidth > 0) {
+      onImgLoad();
+    }
+    img.addEventListener("load", onImgLoad);
+  });
+
+  document.querySelectorAll<HTMLVideoElement>(".group-messages video.group-media-video").forEach((video) => {
+    if (video.dataset.scrollTrackingBound === "1") return;
+    video.dataset.scrollTrackingBound = "1";
+    const onVideoMeta = () => reconcileChatScrollAfterMediaLoad(video);
+    if (video.readyState >= 1) {
+      onVideoMeta();
+    }
+    video.addEventListener("loadedmetadata", onVideoMeta);
+  });
+}
+
 function saveChatMessageScrollPositions(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
     if (!key || msgEl.clientHeight <= 0) return;
-    const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 64;
+    if (chatScrollStates[key] && msgEl.dataset.userScrolled !== "1") {
+      return;
+    }
+    const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
     chatScrollStates[key] = {
       scrollTop: msgEl.scrollTop,
       atBottom,
@@ -1600,18 +1726,24 @@ function restoreChatMessageScrollPositions(): void {
     const saved = chatScrollStates[key];
     const forceBottom = forceChatScrollBottomKeys.has(key);
     if (forceBottom || !saved || saved.atBottom) {
-      msgEl.scrollTop = msgEl.scrollHeight;
+      setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
       if (forceBottom && msgEl.clientHeight > 0) {
         forceChatScrollBottomKeys.delete(key);
       }
       if (msgEl.clientHeight > 0) {
-        chatScrollStates[key] = {
-          scrollTop: msgEl.scrollTop,
-          atBottom: true,
-        };
+        requestAnimationFrame(() => {
+          if (
+            msgEl.isConnected &&
+            msgEl.dataset.userScrolled !== "1" &&
+            (chatScrollStates[key]?.atBottom ?? true) &&
+            msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight > 2
+          ) {
+            setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
+          }
+        });
       }
     } else {
-      msgEl.scrollTop = saved.scrollTop;
+      setChatScrollTopProgrammatically(msgEl, saved.scrollTop, false);
     }
   });
 }
@@ -5491,8 +5623,16 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ? `<div class="chat-time-divider"><span>${escapeHtml(formatChatDividerTime(msg.createdAtMs))}</span></div>`
               : "";
             if (msg.role === "user") {
+              // 正文已 @ 到成员/全体时不再重复一行 @目标（上游是粗判
+              // !content.includes("@")，邮箱等也会误藏；hybrid 用现成的
+              // scanTextMentions 精确判，改过名的旧 @ 仍显示目标行）。
               const targetSummary =
-                msg.targets.length > 0 && msg.targets.length < activeGroup.members.length
+                scanTextMentions(
+                  msg.content,
+                  memberAliases.map((alias) => ({ alias }))
+                ).length === 0 &&
+                msg.targets.length > 0 &&
+                msg.targets.length < activeGroup.members.length
                   ? `<div class="group-msg-targets">@${msg.targets
                       .map((t) => {
                         const meta = resolveMemberMeta(state, t);
@@ -6976,6 +7116,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const nextVal = val.slice(0, activeMentionStart) + inserted + val.slice(cursor);
       groupInputEl.value = nextVal;
       groupDrafts[activeGid] = nextVal;
+      autoResizeComposerTextarea(groupInputEl);
       const nextCursor = activeMentionStart + inserted.length;
       groupInputEl.setSelectionRange(nextCursor, nextCursor);
       hideMentionMenu();
@@ -7052,8 +7193,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       renderMentionMenu();
     };
 
+    autoResizeComposerTextarea(groupInputEl);
     groupInputEl.addEventListener("input", () => {
       groupDrafts[activeGid] = groupInputEl.value;
+      autoResizeComposerTextarea(groupInputEl);
       syncInlineMentionAutoExclusion();
       updateComposerHint();
       syncMentionMenu();
@@ -7079,7 +7222,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           renderMentionMenu();
           return;
         }
-        if ((ev.key === "Enter" && !ev.isComposing) || ev.key === "Tab") {
+        if ((ev.key === "Enter" && !isImeComposingKeyEvent(ev)) || ev.key === "Tab") {
           ev.preventDefault();
           applyMentionCandidate(activeMentionIdx);
           return;
@@ -7091,7 +7234,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
       }
-      if (ev.key === "Enter" && !ev.isComposing && (!ev.shiftKey || ev.metaKey || ev.ctrlKey)) {
+      if (ev.key === "Enter" && !isImeComposingKeyEvent(ev) && (!ev.shiftKey || ev.metaKey || ev.ctrlKey)) {
         ev.preventDefault();
         void submitGroupMessage();
       }
@@ -8377,7 +8520,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
     directInput?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      if (e.key === "Enter" && !e.shiftKey && !isImeComposingKeyEvent(e)) {
         e.preventDefault();
         void submitDirect();
       }
@@ -9603,7 +9746,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       });
       input.addEventListener("keydown", async (ev) => {
-        if (ev.key === "Enter" && !ev.isComposing) {
+        if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
           ev.preventDefault();
           document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.click();
         } else if (ev.key === "Escape") {
@@ -9898,6 +10041,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     }
   });
+
+  bindChatMessageScrollTracking();
 }
 
 function groupModalVisualSignature(s: ManagerSnapshot): string {
@@ -9939,9 +10084,44 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
 }
 
 async function bootstrap(): Promise<void> {
+  document.addEventListener(
+    "compositionstart",
+    () => {
+      imeComposing = true;
+    },
+    true
+  );
+  const finishComposition = (): void => {
+    if (!imeComposing) return;
+    imeComposing = false;
+    lastCompositionEndMs = Date.now();
+    if (pendingRenderAfterComposition) {
+      pendingRenderAfterComposition = false;
+      // 上游用 queueMicrotask；这里延到下一任务，确保 compositionend 后
+      // 的最终 input 事件先把草稿写回 groupDrafts/directDrafts，再重渲染。
+      window.setTimeout(() => {
+        if (imeComposing) {
+          pendingRenderAfterComposition = true;
+          return;
+        }
+        // hybrid 的 render() 只恢复聊天区滚动，列表滚动靠 save/restore 包一层。
+        rerenderPreservingScroll();
+      }, 0);
+    }
+  };
+  document.addEventListener("compositionend", finishComposition, true);
+  document.addEventListener("focusout", finishComposition, true);
+
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
+    if (imeComposing) {
+      const ae = document.activeElement;
+      if (!ae || (ae.tagName !== "INPUT" && ae.tagName !== "TEXTAREA")) {
+        imeComposing = false;
+        pendingRenderAfterComposition = false;
+      }
+    }
     if (
       modal.kind === "group" &&
       !modal.saving &&
@@ -9953,6 +10133,19 @@ async function bootstrap(): Promise<void> {
       if (snapshot.activeAccount || !snapshot.switchingAccount) {
         optimisticSwitching = null;
       }
+      return;
+    }
+    if (imeComposing) {
+      // 组合中只收快照不重渲染；compositionend/focusout 时补渲染。
+      // 上游另有「群聊输入聚焦时只换消息区」的局部重渲染，需抽
+      // renderGroupMessagesHtml 等重构，本轮不搬（组合期流式文字会
+      // 暂停刷新，选完词即追上）。
+      snapshot = nextSnapshot;
+      syncViewModeFromSnapshot(snapshot);
+      if (snapshot.activeAccount || !snapshot.switchingAccount) {
+        optimisticSwitching = null;
+      }
+      pendingRenderAfterComposition = true;
       return;
     }
     saveScrollPosition();

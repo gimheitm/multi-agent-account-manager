@@ -2998,6 +2998,20 @@ pub struct ProxyTestResult {
   pub message: String,
 }
 
+/// 代理探测状态分类（上游 v0.4.1）：连通不等于可用。200/204/206/3xx/401/404 等
+/// 都算连通；鉴权失败/拦截/限流/地区受限/5xx 判不可用，状态码必须留在文案里。
+fn classify_proxy_probe_status(code: u16) -> Result<(), String> {
+  match code {
+    407 => Err("代理鉴权失败 (HTTP 407)".to_string()),
+    451 => Err("地区受限不可用 (HTTP 451)".to_string()),
+    // 无 Cookie 探测被 Cloudflare 等拦截也会 403，未必是代理断了——文案说清。
+    403 => Err("目标站返回 HTTP 403（可能拦截无 Cookie 探测，未必是代理断）".to_string()),
+    429 => Err("出口 IP 被限流 (HTTP 429)".to_string()),
+    500..=599 => Err(format!("上游或目标站异常 (HTTP {code})")),
+    _ => Ok(()),
+  }
+}
+
 pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<ProxyTestResult, String> {
   let proxy_opt = parse_account_proxy(raw_proxy)?;
   let parsed_target = url::Url::parse(target_url.trim())
@@ -3011,8 +3025,9 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
 
   let mut builder = reqwest::Client::builder()
     .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
-    .connect_timeout(std::time::Duration::from_secs(6))
-    .timeout(std::time::Duration::from_secs(10))
+    .connect_timeout(std::time::Duration::from_secs(4))
+    .timeout(std::time::Duration::from_secs(6))
+    .pool_max_idle_per_host(1)
     .redirect(reqwest::redirect::Policy::none());
 
   if let Some(ref proxy_url) = proxy_opt {
@@ -3026,28 +3041,58 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     .build()
     .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
 
+  let send_probe = |use_get: bool| {
+    if use_get {
+      client
+        .get(parsed_target.clone())
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+    } else {
+      client.head(parsed_target.clone()).send()
+    }
+  };
+
+  let mut use_get = false;
   let start = std::time::Instant::now();
-  let mut res = client.head(parsed_target.clone()).send().await;
+  let mut res = send_probe(false).await;
   if let Ok(ref resp) = res {
-    if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
-      res = client.get(parsed_target).send().await;
+    let st = resp.status();
+    if st == reqwest::StatusCode::METHOD_NOT_ALLOWED
+      || st == reqwest::StatusCode::NOT_IMPLEMENTED
+    {
+      // HEAD 不支持（含 501，别让它落进 5xx 误判）：改 GET 并重新计时。
+      use_get = true;
+      let retry_start = std::time::Instant::now();
+      let retry_res = send_probe(true).await;
+      let cold_ms = retry_start.elapsed().as_millis() as u64;
+      res = retry_res;
+      return finish_two_phase_probe(res, cold_ms, use_get, &send_probe, target_host, used_proxy)
+        .await;
     }
   }
-  let latency_ms = start.elapsed().as_millis() as u64;
+  let cold_ms = start.elapsed().as_millis() as u64;
+  finish_two_phase_probe(res, cold_ms, use_get, &send_probe, target_host, used_proxy).await
+}
 
-  match res {
-    Ok(resp) => {
-      let code = resp.status().as_u16();
-      let prefix = if used_proxy { "代理连通" } else { "系统网络连通" };
-      Ok(ProxyTestResult {
-        ok: true,
-        latency_ms,
-        status_code: Some(code),
-        target_host,
-        used_proxy,
-        message: format!("{prefix} · {latency_ms} ms (HTTP {code})"),
-      })
-    }
+/// 冷/热两阶段（上游 v0.4.1）：冷请求分类不过判不可用；冷过了再发热请求（复用连接），
+/// 热也过则 latency_ms = 热延迟；热失败/分类不过退回冷结果，不因第二次抖动判死。
+async fn finish_two_phase_probe<F, Fut>(
+  cold_res: Result<reqwest::Response, reqwest::Error>,
+  cold_ms: u64,
+  use_get: bool,
+  send_probe: &F,
+  target_host: String,
+  used_proxy: bool,
+) -> Result<ProxyTestResult, String>
+where
+  F: Fn(bool) -> Fut,
+  Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+  let prefix = if used_proxy { "代理连通" } else { "系统网络连通" };
+  let err_prefix = if used_proxy { "代理不可用" } else { "连接失败" };
+
+  let resp = match cold_res {
+    Ok(r) => r,
     Err(err) => {
       let reason = if err.is_timeout() {
         "连接超时".to_string()
@@ -3060,17 +3105,78 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
       } else {
         format!("请求失败: {err}")
       };
-      let prefix = if used_proxy { "代理不可用" } else { "连接失败" };
-      Ok(ProxyTestResult {
+      return Ok(ProxyTestResult {
         ok: false,
-        latency_ms,
+        latency_ms: cold_ms,
         status_code: None,
         target_host,
         used_proxy,
-        message: format!("{prefix}（{reason}，耗时 {latency_ms} ms）"),
-      })
+        message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
+      });
+    }
+  };
+
+  let code = resp.status().as_u16();
+  // 排干响应体，连接才能回池给热请求复用（GET 最多读 64KiB）。
+  let mut resp = resp;
+  if !use_get {
+    let _ = resp.bytes().await;
+  } else {
+    let mut drained = 0usize;
+    while drained < 65_536 {
+      match resp.chunk().await {
+        Ok(Some(chunk)) => drained += chunk.len(),
+        _ => break,
+      }
     }
   }
+
+  if let Err(reason) = classify_proxy_probe_status(code) {
+    return Ok(ProxyTestResult {
+      ok: false,
+      latency_ms: cold_ms,
+      status_code: Some(code),
+      target_host,
+      used_proxy,
+      message: format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）"),
+    });
+  }
+
+  let warm_start = std::time::Instant::now();
+  let warm_res = send_probe(use_get).await;
+  let warm_ms = warm_start.elapsed().as_millis() as u64;
+
+  if let Ok(warm_resp) = warm_res {
+    let warm_code = warm_resp.status().as_u16();
+    if !use_get {
+      let _ = warm_resp.bytes().await;
+    } else {
+      drop(warm_resp);
+    }
+    if classify_proxy_probe_status(warm_code).is_ok() {
+      let latency_ms = warm_ms.max(1);
+      return Ok(ProxyTestResult {
+        ok: true,
+        latency_ms,
+        status_code: Some(warm_code),
+        target_host: target_host.clone(),
+        used_proxy,
+        message: format!(
+          "{prefix} · {target_host} · 延迟 {latency_ms}ms（首连 {cold_ms}ms · HTTP {warm_code}）"
+        ),
+      });
+    }
+  }
+
+  let latency_ms = cold_ms.max(1);
+  Ok(ProxyTestResult {
+    ok: true,
+    latency_ms,
+    status_code: Some(code),
+    target_host: target_host.clone(),
+    used_proxy,
+    message: format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code})"),
+  })
 }
 
 #[cfg(mobile)]
@@ -3079,6 +3185,17 @@ pub use tauri_plugin_account_session as mobile;
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn classify_proxy_probe_status_rejects_blocked_and_gateway_errors() {
+    for code in [200u16, 204, 206, 301, 302, 401, 404] {
+      assert!(classify_proxy_probe_status(code).is_ok(), "HTTP {code} 应算连通");
+    }
+    for code in [403u16, 407, 429, 451, 500, 502, 503, 504] {
+      let err = classify_proxy_probe_status(code).expect_err("应判不可用");
+      assert!(err.contains(&code.to_string()), "文案须保留状态码: {err}");
+    }
+  }
 
   #[test]
   fn parse_and_format_account_proxy_rules() {

@@ -353,6 +353,47 @@ fn build_augmented_path() -> Option<String> {
   }
 }
 
+// 桌面 CLI 流式输出 UTF-8 跨块保护（上游 v0.6.0）：多字节字符被 4K/2K 读块
+// 劈开时先留残字节等下一块，不再 from_utf8_lossy 成乱码；真非法字节才出 �。
+#[cfg(desktop)]
+fn drain_valid_utf8_prefix(buf: &mut Vec<u8>, flush_all: bool) -> String {
+  if buf.is_empty() {
+    return String::new();
+  }
+  let mut out = String::new();
+  loop {
+    match std::str::from_utf8(buf) {
+      Ok(s) => {
+        out.push_str(s);
+        buf.clear();
+        break;
+      }
+      Err(err) => {
+        let valid_up_to = err.valid_up_to();
+        if valid_up_to > 0 {
+          if let Ok(prefix) = std::str::from_utf8(&buf[..valid_up_to]) {
+            out.push_str(prefix);
+          }
+          buf.drain(..valid_up_to);
+        }
+        if let Some(err_len) = err.error_len() {
+          out.push('\u{FFFD}');
+          let drop_n = err_len.min(buf.len());
+          buf.drain(..drop_n);
+        } else {
+          if flush_all && !buf.is_empty() {
+            out.push('\u{FFFD}');
+            buf.clear();
+          }
+          break;
+        }
+      }
+    }
+  }
+  out
+}
+
+
 #[cfg(desktop)]
 enum CliStreamEvent {
   Stdout(String),
@@ -410,12 +451,20 @@ where
     let tx_out = tx.clone();
     std::thread::spawn(move || {
       let mut buf = [0u8; 4096];
+      let mut pending: Vec<u8> = Vec::new();
       while let Ok(n) = stdout.read(&mut buf) {
         if n == 0 {
           break;
         }
-        let s = String::from_utf8_lossy(&buf[..n]).to_string();
-        let _ = tx_out.send(CliStreamEvent::Stdout(s));
+        pending.extend_from_slice(&buf[..n]);
+        let s = drain_valid_utf8_prefix(&mut pending, false);
+        if !s.is_empty() {
+          let _ = tx_out.send(CliStreamEvent::Stdout(s));
+        }
+      }
+      let tail = drain_valid_utf8_prefix(&mut pending, true);
+      if !tail.is_empty() {
+        let _ = tx_out.send(CliStreamEvent::Stdout(tail));
       }
     });
   }
@@ -424,12 +473,20 @@ where
     let tx_err = tx.clone();
     std::thread::spawn(move || {
       let mut buf = [0u8; 2048];
+      let mut pending: Vec<u8> = Vec::new();
       while let Ok(n) = stderr.read(&mut buf) {
         if n == 0 {
           break;
         }
-        let s = String::from_utf8_lossy(&buf[..n]).to_string();
-        let _ = tx_err.send(CliStreamEvent::Stderr(s));
+        pending.extend_from_slice(&buf[..n]);
+        let s = drain_valid_utf8_prefix(&mut pending, false);
+        if !s.is_empty() {
+          let _ = tx_err.send(CliStreamEvent::Stderr(s));
+        }
+      }
+      let tail = drain_valid_utf8_prefix(&mut pending, true);
+      if !tail.is_empty() {
+        let _ = tx_err.send(CliStreamEvent::Stderr(tail));
       }
     });
   }

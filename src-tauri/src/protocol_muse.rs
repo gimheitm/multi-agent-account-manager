@@ -1,6 +1,6 @@
 use crate::protocol_client::{
-  build_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
-  ProtocolReply,
+  build_fresh_protocol_http_client, build_protocol_http_client, evict_protocol_http_client,
+  fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome, ProtocolReply,
 };
 use crate::storage::{
   DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail,
@@ -529,10 +529,14 @@ pub async fn fetch_account_status(
 
 pub async fn fetch_gateway_creds(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
   // 上游 v0.6.2 唤醒重试：VM 冷启动/网络抖动时在 50 秒内反复 wake + lease，
   // 单次 lease 网络错误不再立刻放弃（连续 3 次才停），浏览器伴侣等协议线受益。
+  // 手里的 client 可换：驱逐缓存不影响已 clone 的连接池，必须连手里这份一起换。
+  let mut client = client.clone();
+  let mut evicted_stale_client = false;
   let mut leased: Option<(String, String, String)> = None;
   let mut fatal_status: Option<String> = None;
   let mut last_lease_err: Option<String> = None;
@@ -578,6 +582,17 @@ pub async fn fetch_gateway_creds(
         Err(e) => {
           consecutive_net_errs += 1;
           last_lease_err = Some(e.to_string());
+          // 循环内首次网络错误：怀疑缓存连接池里的连接已死（代理重启/空闲被掐），
+          // 驱逐该代理缓存并换 fresh client（仍走同一代理），后续轮次用新池。
+          // 只做一次、不重置 consecutive_net_errs：50 秒 / 连续 3 次的预算不变，
+          // fresh 至少还剩 2 次 lease 机会。HTTP 状态错误是 Ok(resp)，不触发。
+          if !evicted_stale_client {
+            evicted_stale_client = true;
+            evict_protocol_http_client(proxy_url);
+            if let Ok(fresh) = build_fresh_protocol_http_client(proxy_url, 30) {
+              client = fresh;
+            }
+          }
           if consecutive_net_errs >= 3 {
             break 'wake_loop;
           }
@@ -635,13 +650,29 @@ pub async fn fetch_gateway_creds(
     return ProtocolOutcome::FallbackWebView(msg);
   };
 
-  let tok_resp = match client
+  // token 网络错误驱逐 + fresh 重试一次（lease 阶段换过也照样允许再换一次；
+  // 无代理时 evict 是 no-op，fresh 直连重试同样有价值）。fresh 构建失败则报第一次的错误。
+  let token_body = serde_json::json!({ "vmAddress": gateway_url, "vmName": vm_name });
+  let mut tok_res = client
     .post(format!("{MUSE_ORIGIN}/api/hatch/token"))
     .headers(muse_headers(cookie_header))
-    .json(&serde_json::json!({ "vmAddress": gateway_url, "vmName": vm_name }))
+    .json(&token_body)
     .send()
-    .await
-  {
+    .await;
+  if tok_res.is_err() {
+    evict_protocol_http_client(proxy_url);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    if let Ok(fresh) = build_fresh_protocol_http_client(proxy_url, 30) {
+      client = fresh;
+      tok_res = client
+        .post(format!("{MUSE_ORIGIN}/api/hatch/token"))
+        .headers(muse_headers(cookie_header))
+        .json(&token_body)
+        .send()
+        .await;
+    }
+  }
+  let tok_resp = match tok_res {
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 获取 token 失败: {e}")),
   };
@@ -873,7 +904,7 @@ async fn get_cached_or_fetch_creds(
     }
   }
 
-  match fetch_gateway_creds(client, cookie_header).await {
+  match fetch_gateway_creds(client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(creds) => {
       if let Ok(mut guard) = cache.lock() {
         if guard.len() > 64 {

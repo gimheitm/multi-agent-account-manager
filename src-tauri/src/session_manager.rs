@@ -3302,6 +3302,8 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
       observer: null,
       lastText: '',
       lastChangedAt: Date.now(),
+      lastResubmitAt: Date.now(),
+      resubmitCount: 0,
     };
     try {
       if (typeof MutationObserver === 'function') {
@@ -3315,46 +3317,49 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
     window.__maamGroupJobs[jobId] = jobRec;
 
     composer.focus();
-    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
-      const tracker = composer._valueTracker;
-      if (tracker && typeof tracker.setValue === 'function') {
-        try { tracker.setValue(''); } catch (_) {}
-      }
-      const proto = composer.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-      if (desc && typeof desc.set === 'function') {
-        desc.set.call(composer, promptText);
-      } else {
-        composer.value = promptText;
-      }
-      try {
-        composer.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: promptText }));
-      } catch (_) {}
-      composer.dispatchEvent(new Event('input', { bubbles: true }));
-      composer.dispatchEvent(new Event('change', { bubbles: true }));
-    } else {
-      try {
-        const sel = window.getSelection();
-        if (sel) {
-          sel.removeAllRanges();
-          const range = document.createRange();
-          range.selectNodeContents(composer);
-          sel.addRange(range);
+    const syncInputValue = () => {
+      if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+        const tracker = composer._valueTracker;
+        if (tracker && typeof tracker.setValue === 'function') {
+          try { tracker.setValue(''); } catch (_) {}
         }
-        document.execCommand('insertText', false, promptText);
-      } catch (_) {}
-      if ((composer.innerText || '').trim() !== promptText.trim()) {
-        composer.textContent = promptText;
-        try {
-          composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: promptText }));
-        } catch (_) {}
+        const proto = composer.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (desc && typeof desc.set === 'function') {
+          desc.set.call(composer, promptText);
+        } else {
+          composer.value = promptText;
+        }
         try {
           composer.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: promptText }));
-        } catch (_) {
-          composer.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch (_) {}
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+        composer.dispatchEvent(new Event('change', { bubbles: true }));
+      } else {
+        try {
+          const sel = window.getSelection();
+          if (sel) {
+            sel.removeAllRanges();
+            const range = document.createRange();
+            range.selectNodeContents(composer);
+            sel.addRange(range);
+          }
+          document.execCommand('insertText', false, promptText);
+        } catch (_) {}
+        if ((composer.innerText || '').trim() !== promptText.trim()) {
+          composer.textContent = promptText;
+          try {
+            composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: promptText }));
+          } catch (_) {}
+          try {
+            composer.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: promptText }));
+          } catch (_) {
+            composer.dispatchEvent(new Event('input', { bubbles: true }));
+          }
         }
       }
-    }
+    };
+    syncInputValue();
 
     const isUsableSendBtn = (b) => {
       if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
@@ -3402,7 +3407,20 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
         }
       }
       if (allowSvgFallback) {
-        const near = composer.closest('form') || composer.parentElement?.parentElement || composer.parentElement;
+        let near = composer.closest('form');
+        if (!near) {
+          let cur = composer.parentElement;
+          for (let d = 0; cur && cur !== document.body && d < 5; d++) {
+            const btnCount = cur.querySelectorAll('button, [role="button"]').length;
+            if (btnCount > 0 && btnCount <= 12) {
+              near = cur;
+            } else if (btnCount > 12) {
+              break;
+            }
+            cur = cur.parentElement;
+          }
+          if (!near) near = composer.parentElement?.parentElement || composer.parentElement;
+        }
         if (near) {
           const btns = Array.from(near.querySelectorAll('button, [role="button"]')).filter((b) => {
             if (!isUsableSendBtn(b)) return false;
@@ -3467,8 +3485,14 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
           }, 450);
           return;
         }
-        if (attempt < 20) {
-          setTimeout(() => trySubmit(attempt + 1), 80);
+        if ((attempt === 10 || attempt === 20) && (composer.value || composer.innerText || '').trim() === promptText.trim()) {
+          try {
+            composer.focus();
+            syncInputValue();
+          } catch (_) {}
+        }
+        if (attempt < 50) {
+          setTimeout(() => trySubmit(attempt + 1), 100);
           return;
         }
         submitClicked = true;
@@ -4229,6 +4253,158 @@ fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
       return JSON.stringify({ state: 'stalled_retry', text: '' });
     }
 
+    const bodyHead = ((document.body && document.body.innerText) || '').slice(0, 900);
+    const isWarmingUp = /(?:正在预热|预热中|正在连接|连接中|重连中|正在启动|初始化中|Warming up|Connecting|Reconnecting|Starting)/i.test(bodyHead);
+    const detectDisabledSendBtn = () => {
+      if (!activeComposer) return false;
+      const scopes = [];
+      const form = activeComposer.closest && activeComposer.closest('form');
+      if (form) scopes.push(form);
+      if (composerBar && !scopes.includes(composerBar)) scopes.push(composerBar);
+      let cur = activeComposer.parentElement;
+      for (let d = 0; cur && d < 5; d++) {
+        if (!scopes.includes(cur)) scopes.push(cur);
+        cur = cur.parentElement;
+      }
+      const isDisabledMatched = (b) => {
+        if (!b || !b.isConnected) return false;
+        if (!b.disabled && b.getAttribute('aria-disabled') !== 'true') return false;
+        const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+        if (/stop|停止|attach|upload|voice|mic|record|menu|上传|附件|附加|语音|录音|听写|dictat|模型/.test(label)) return false;
+        return true;
+      };
+      const adapterSendSels = Array.isArray(adapter.sendButtonSelectors) ? adapter.sendButtonSelectors : [];
+      for (const sel of adapterSendSels) {
+        if (!sel) continue;
+        for (const scope of scopes) {
+          try {
+            for (const b of scope.querySelectorAll(sel)) {
+              if (isDisabledMatched(b)) return true;
+            }
+          } catch (_) {}
+        }
+      }
+      for (const scope of scopes) {
+        for (const b of scope.querySelectorAll('button, [role="button"]')) {
+          if (!isDisabledMatched(b)) continue;
+          const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+          if (b.getAttribute('type') === 'submit' || /send|submit|发送|提交|提问/.test(label)) return true;
+        }
+      }
+      return false;
+    };
+    const hasDisabledSendBtn = stillUnsent && detectDisabledSendBtn();
+
+    if (
+      stillUnsent
+      && activeComposer
+      && !isGenerating
+      && !okPost
+      && !relevantNet.some((e) => e.method === 'POST')
+      && (now - (job.lastResubmitAt || job.startedAt)) >= 2500
+      && (job.resubmitCount || 0) < 12
+    ) {
+      const findRetrySendBtn = () => {
+        const scopes = [];
+        const form = activeComposer.closest && activeComposer.closest('form');
+        if (form) scopes.push(form);
+        if (composerBar && !scopes.includes(composerBar)) scopes.push(composerBar);
+        let cur = activeComposer.parentElement;
+        for (let d = 0; cur && d < 5; d++) {
+          if (!scopes.includes(cur)) scopes.push(cur);
+          cur = cur.parentElement;
+        }
+        const isReadySend = (b) => {
+          if (!isInteractiveBtn(b)) return false;
+          const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+          if (/stop|停止|attach|upload|voice|mic|record|menu|上传|附件|附加|语音|录音|听写|dictat|模型/.test(label)) return false;
+          return true;
+        };
+        const adapterSendSels = Array.isArray(adapter.sendButtonSelectors) ? adapter.sendButtonSelectors : [];
+        for (const sel of adapterSendSels) {
+          if (!sel) continue;
+          for (const scope of scopes) {
+            try {
+              for (const b of scope.querySelectorAll(sel)) {
+                if (isReadySend(b)) return b;
+              }
+            } catch (_) {}
+          }
+        }
+        for (const scope of scopes) {
+          for (const b of scope.querySelectorAll('button, [role="button"]')) {
+            if (!isReadySend(b)) continue;
+            const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+            if (b.getAttribute('type') === 'submit' || /send|submit|发送|提交|提问/.test(label)) return b;
+          }
+        }
+        if (composerBar) {
+          const svgBtns = Array.from(composerBar.querySelectorAll('button, [role="button"]')).filter((b) => {
+            if (!isReadySend(b)) return false;
+            const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+            if (/plus|add|新建|历史/.test(label)) return false;
+            return Boolean(b.querySelector('svg'));
+          });
+          if (svgBtns.length > 0) return svgBtns[svgBtns.length - 1];
+        }
+        return null;
+      };
+
+      const retryBtn = findRetrySendBtn();
+      if (retryBtn) {
+        try {
+          activeComposer.focus();
+          retryBtn.click();
+        } catch (_) {}
+      } else if (((job.resubmitCount || 0) % 2 === 0) && (activeComposer.tagName === 'TEXTAREA' || activeComposer.tagName === 'INPUT')) {
+        try {
+          const curVal = activeComposer.value || '';
+          const tracker = activeComposer._valueTracker;
+          if (tracker && typeof tracker.setValue === 'function') {
+            try { tracker.setValue(''); } catch (_) {}
+          }
+          const proto = activeComposer.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+          if (desc && typeof desc.set === 'function') {
+            desc.set.call(activeComposer, curVal);
+          }
+          try {
+            activeComposer.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: curVal }));
+          } catch (_) {}
+          activeComposer.dispatchEvent(new Event('input', { bubbles: true }));
+          activeComposer.dispatchEvent(new Event('change', { bubbles: true }));
+          setTimeout(() => {
+            try {
+              const unlockedBtn = findRetrySendBtn();
+              if (unlockedBtn) {
+                activeComposer.focus();
+                unlockedBtn.click();
+              }
+            } catch (_) {}
+          }, 120);
+        } catch (_) {}
+      } else {
+        try {
+          activeComposer.focus();
+          ['keydown', 'keypress', 'keyup'].forEach((evType) => {
+            activeComposer.dispatchEvent(new KeyboardEvent(evType, {
+              key: 'Enter',
+              code: 'Enter',
+              keyCode: 13,
+              which: 13,
+              bubbles: true,
+              cancelable: true,
+            }));
+          });
+        } catch (_) {}
+      }
+      job.lastResubmitAt = now;
+      job.resubmitCount = (job.resubmitCount || 0) + 1;
+      if (!progressText) {
+        progressText = isWarmingUp ? '等待页面预热连接后自动发送…' : '等待页面就绪，正在重试发送…';
+      }
+    }
+
     if (isAsyncAgent && !job.lastText && !progressText && sentIntoDom && elapsedMs >= 7000) {
       progressText = okPost
         ? ('服务端已接收（HTTP ' + okPost.status + '），等待异步回复…')
@@ -4236,7 +4412,7 @@ fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
     }
 
     const timedOut = stillUnsent
-      ? (elapsedMs >= 20000)
+      ? (elapsedMs >= (isAsyncAgent ? ((isWarmingUp || hasDisabledSendBtn) ? 55000 : 35000) : 20000))
       : isAsyncAgent
         ? (elapsedMs >= 95000)
         : (!isGenerating && elapsedMs >= 65000);
@@ -5175,7 +5351,20 @@ fn pick_protocol_auto_approve_decision(
     return None;
   }
   if provider_id.is_muse() {
-    for target in ["allow_once", "allow", "allow_session", "allow_always"] {
+    // 上游 v0.6.1 扩宽决策词；高危检查 is_dangerous_protocol_approval 仍在
+    // 本函数开头先行拦截，destructive 选项也始终跳过。
+    for target in [
+      "allow_once",
+      "allow",
+      "allow_session",
+      "allow_always",
+      "approve",
+      "approve_once",
+      "allow_this_time",
+      "grant",
+      "accept",
+      "confirm",
+    ] {
       if let Some(opt) = approval
         .options
         .iter()
@@ -5183,6 +5372,15 @@ fn pick_protocol_auto_approve_decision(
       {
         return Some(opt.decision.clone());
       }
+    }
+    if let Some(opt) = approval.options.iter().find(|o| {
+      if o.destructive {
+        return false;
+      }
+      let low = o.decision.trim().to_ascii_lowercase();
+      low.starts_with("allow") || low.starts_with("approve")
+    }) {
+      return Some(opt.decision.clone());
     }
     if approval.options.is_empty() {
       return Some("allow_once".to_string());
@@ -5321,6 +5519,17 @@ async fn auto_resolve_protocol_approvals(
         reply.thread_url = last_thread_url;
       }
       crate::protocol_client::ProtocolOutcome::Ok(reply)
+    }
+    // 上游 v0.6.1：已自动批过至少一轮、且已有正文时，续跑失败回退网页会把
+    // 整轮作废（网页重发一遍）；保留已拿到的正文收尾。
+    crate::protocol_client::ProtocolOutcome::FallbackWebView(_)
+      if rounds > 0 && !base_text.trim().is_empty() =>
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(crate::protocol_client::ProtocolReply {
+        text: base_text,
+        media: Vec::new(),
+        thread_url: last_thread_url,
+      })
     }
     other => other,
   }
@@ -6028,6 +6237,11 @@ impl SessionManager {
     let now = now_ms();
     let snap_opt = {
       let mut locked = self.inner.lock().await;
+      // 设置里 idle=0 的文案是「不自动回收」；旧代码无守卫，idle_ms=0 让所有
+      // 后台页都算闲置、下一轮回收直接清掉（上游 v0.6.0 守卫）。
+      if locked.store.settings.idle_reclaim_mins == 0 {
+        return;
+      }
       let needs_auth_members = Self::group_needs_auth_members(&locked);
       let in_group = locked.active_group_id.is_some();
       let idle_reclaim_ms = u64::from(locked.store.settings.idle_reclaim_mins) * 60 * 1000;
@@ -6091,13 +6305,19 @@ impl SessionManager {
         // （N 来自设置 maxWarmDesktopViews，默认 6；之前是 2 个，账号一多
         // 就互相挤掉，切换时总要重新加载）。
         // 仍受 MAX_WARM_DESKTOP_VIEWS（10）上限约束，不会无限制占内存。
+        // 群聊中旧代码 keep_recent=0 会把闲置成员全回收、下一轮全冷启动；
+        // 上游 v0.6.0 至少留一半 (max_warm/2).clamp(2,6)。非群聊保留 hybrid
+        // 的满额逻辑，不照搬上游一律降一半。
+        let max_warm = usize::from(normalize_max_warm_desktop_views(
+          locked.store.settings.max_warm_desktop_views,
+        ));
         let keep_recent = if in_group {
-          0
+          (max_warm / 2).clamp(2, 6).min(locked.warm_pool.len())
         } else {
-          usize::from(locked.store.settings.max_warm_desktop_views).min(locked.warm_pool.len())
+          max_warm.min(locked.warm_pool.len())
         };
         for (victim, _) in candidates {
-          if !in_group && locked.warm_pool.len() <= keep_recent {
+          if locked.warm_pool.len() <= keep_recent {
             break;
           }
           if let Some(entry) = locked.warm_pool.remove(&victim) {
@@ -6271,6 +6491,10 @@ impl SessionManager {
       && active_committed_label.is_none()
       && right_phys > 1
       && wv_height_phys > 1;
+    // Windows（上游 v0.6.2）：WebView2 hide() 会节流/冻结页面计时器，在飞的
+    // 群成员改移到离屏坐标但保持 show()，切去看别的账号时 worker 继续跑。
+    // 不要求 active_committed_label 为空——切到别的账号正是要保活的场景。
+    let group_work_offscreen_win = cfg!(windows) && right_phys > 1 && wv_height_phys > 1;
 
     if let Some(mgr_wv) = app.get_webview("manager") {
       let _ = mgr_wv.set_bounds(tauri::Rect {
@@ -6284,11 +6508,25 @@ impl SessionManager {
         || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref());
       let keep_group_behind =
         group_work_behind && locked.in_flight_group_members.contains_key(&entry.account_key);
+      let keep_group_offscreen_win = !keep_visible
+        && group_work_offscreen_win
+        && locked.in_flight_group_members.contains_key(&entry.account_key);
       if keep_group_behind {
         if let Some(wv) = app.get_webview(&entry.webview_label) {
           let _ = wv.set_bounds(tauri::Rect {
             position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
             size: tauri::PhysicalSize::new(right_phys, wv_height_phys).into(),
+          });
+          let _ = wv.show();
+        }
+      } else if keep_group_offscreen_win {
+        if let Some(wv) = app.get_webview(&entry.webview_label) {
+          let offscreen_x = (phys_size.width.max(3000) + 1200) as i32;
+          let park_w = right_phys.max(800);
+          let park_h = wv_height_phys.max(600);
+          let _ = wv.set_bounds(tauri::Rect {
+            position: tauri::PhysicalPosition::new(offscreen_x, top_phys as i32).into(),
+            size: tauri::PhysicalSize::new(park_w, park_h).into(),
           });
           let _ = wv.show();
         }
@@ -10679,6 +10917,7 @@ impl SessionManager {
         .map(|mut cloned| {
           if !include_proxy {
             cloned.proxy_url = None;
+            cloned.proxy_pool_id = None;
           }
           // MP4 动态头像只存本机，不进入同步包，避免包体膨胀。
           if cloned
@@ -10870,6 +11109,9 @@ impl SessionManager {
       PathBuf,
       Vec<platform::ImportedCookieSpec>,
     )> = Vec::new();
+    // 本次合并里代理状态真变了的已有账号：合并锁内关掉旧 warm（旧 WebView 还在用旧代理），
+    // 结尾若是活动账号再 reload 重开。
+    let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
 
     // 远端各账号的登录态时间，Cookie 合并门控用（旧包无此字段为 0）。
     let incoming_auth_updated: HashMap<String, u64> = payload
@@ -10928,6 +11170,19 @@ impl SessionManager {
         } else {
           None
         };
+        // hybrid 同步包不含代理池本身：incoming 的池 id 只有本地恰好有同 id 的池才认，
+        // 悬空 id 一律当没有（已有账号保持本地现状，新账号清掉）。
+        let pool_id_valid = if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
+          incoming
+            .proxy_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|pid| locked.store.proxy_pools.iter().any(|p| p.id == *pid))
+            .map(ToString::to_string)
+        } else {
+          None
+        };
         let tz_valid = incoming
           .timezone
           .as_deref()
@@ -10945,8 +11200,23 @@ impl SessionManager {
           {
             existing.created_at_ms = incoming.created_at_ms;
           }
-          if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY && proxy_valid.is_some() {
-            existing.proxy_url = proxy_valid;
+          if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
+            // 池/直连互斥：resolve 是池优先，只写直连不清池的话新代理根本不生效。
+            let prev_proxy_state = (existing.proxy_url.clone(), existing.proxy_pool_id.clone());
+            if pool_id_valid.is_some() {
+              existing.proxy_pool_id = pool_id_valid;
+              existing.proxy_url = None;
+            } else if proxy_valid.is_some() {
+              existing.proxy_url = proxy_valid;
+              existing.proxy_pool_id = None;
+            }
+            // 两边都没有有效代理时不动本地：保持「不传播删除代理」的现状。
+            if (existing.proxy_url.clone(), existing.proxy_pool_id.clone()) != prev_proxy_state {
+              proxy_changed_keys.push(AccountKey {
+                provider_id: existing.provider_id.clone(),
+                uuid: existing.uuid.clone(),
+              });
+            }
           }
           if tz_valid.is_some() {
             existing.timezone = tz_valid;
@@ -10963,11 +11233,18 @@ impl SessionManager {
           updated_accounts += 1;
         } else {
           let mut rec = incoming;
-          rec.proxy_url = if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
-            proxy_valid
+          if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
+            if pool_id_valid.is_some() {
+              rec.proxy_pool_id = pool_id_valid;
+              rec.proxy_url = None;
+            } else {
+              rec.proxy_url = proxy_valid;
+              rec.proxy_pool_id = None;
+            }
           } else {
-            None
-          };
+            rec.proxy_url = None;
+            rec.proxy_pool_id = None;
+          }
           rec.timezone = tz_valid;
           rec.auth_state = AuthState::Unknown;
           rec.cookie_expires_at_ms = None;
@@ -11149,6 +11426,15 @@ impl SessionManager {
         ));
       }
 
+      // 代理变了的账号关掉旧 warm：close_warm_entry 是同步调用，现有 evict/改代理路径
+      // 都在持锁时这么做；active_slot 先留着当标记，结尾 reload 时据此重开。
+      #[cfg(desktop)]
+      for key in &proxy_changed_keys {
+        locked.prewarm_failed.remove(key);
+        if let Some(entry) = locked.warm_pool.remove(key) {
+          Self::close_warm_entry(app, entry);
+        }
+      }
       save_store_atomic(&locked.store_path, &locked.store)?;
     }
 
@@ -11240,21 +11526,33 @@ impl SessionManager {
     }
 
     #[cfg(desktop)]
-    for key in &refreshed_keys {
-      let should_reload = {
-        let locked = self.inner.lock().await;
-        locked
-          .active_slot
-          .as_ref()
-          .is_some_and(|s| &s.account_key == key)
-          || locked.warm_pool.contains_key(key)
-      };
-      if should_reload {
-        let _ = self
-          .reload_account(app, key.provider_id.as_str(), &key.uuid)
-          .await;
+    {
+      // Cookie 刷新过的照旧；代理变了的也要走一遍——活动账号的 warm 已在合并时关掉，
+      // 不 reload 右侧就是空白（上游 v0.6.0 只 reload refreshed_keys，有这个洞）。
+      let mut reload_keys = refreshed_keys.clone();
+      for key in &proxy_changed_keys {
+        if !reload_keys.contains(key) {
+          reload_keys.push(key.clone());
+        }
+      }
+      for key in &reload_keys {
+        let should_reload = {
+          let locked = self.inner.lock().await;
+          locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|s| &s.account_key == key)
+            || locked.warm_pool.contains_key(key)
+        };
+        if should_reload {
+          let _ = self
+            .reload_account(app, key.provider_id.as_str(), &key.uuid)
+            .await;
+        }
       }
     }
+    #[cfg(not(desktop))]
+    let _ = &proxy_changed_keys;
 
     let final_snap = self.get_snapshot().await;
 
@@ -14736,7 +15034,7 @@ impl SessionManager {
       return;
     };
 
-    let (proxy_raw, profile_dir, has_win_cookies) = {
+    let (proxy, profile_dir) = {
       let locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, &key, view_instance_id) {
         return;
@@ -14749,17 +15047,23 @@ impl SessionManager {
       else {
         return;
       };
-      let proxy_str = acc.proxy_url.clone().unwrap_or_default();
+      // 必须用 effective proxy：原始 proxy_url 模板未展开，池账号更是 None（会静默直连
+      // accountscenter.meta.com）。解析失败直接放弃探测，绝不回退原始 URL/直连。
+      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
+        return;
+      };
       let p_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      #[cfg(windows)]
-      let win_ok = self
-        .read_windows_cookies_for_url(&app, &key, meta_url.clone())
-        .await
-        .is_ok_and(|(hdr, _)| !hdr.trim().is_empty());
-      #[cfg(not(windows))]
-      let win_ok = true;
-      (proxy_str, p_dir, win_ok)
+      (proxy, p_dir)
     };
+
+    // Cookie 读取挪出 inner 锁外（旧版持锁 await，会堵住其它账号操作）。
+    #[cfg(windows)]
+    let has_win_cookies = self
+      .read_windows_cookies_for_url(&app, &key, meta_url.clone())
+      .await
+      .is_ok_and(|(hdr, _)| !hdr.trim().is_empty());
+    #[cfg(not(windows))]
+    let has_win_cookies = true;
 
     #[cfg(target_os = "macos")]
     {
@@ -14781,9 +15085,6 @@ impl SessionManager {
     #[cfg(not(windows))]
     let _ = has_win_cookies;
 
-    let Ok(proxy) = platform::parse_account_proxy(&proxy_raw) else {
-      return;
-    };
     let Some(window) = app.get_window("main") else {
       return;
     };
@@ -18422,7 +18723,7 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
   ) -> Option<Option<String>> {
-    let (enabled, proxy_url, timezone, entry_url, bound_thread_url) = {
+    let (enabled, proxy_url, timezone, bound_thread_url) = {
       let locked = self.inner.lock().await;
       let Some(acc) = locked
         .store
@@ -18435,10 +18736,15 @@ impl SessionManager {
       if !locked.store.settings.enable_protocol_transport && !acc.lightweight_chat {
         return None;
       }
-      let Some(spec) = resolve_provider(&member_key.provider_id) else {
+      if resolve_provider(&member_key.provider_id).is_none() {
+        return None;
+      }
+      // 代理解析失败绝不能当「无代理」直连协议（旧 .ok().flatten() 会绕过
+      // 账号代理裸连）；返回 None 回退网页，网页建页时按同一配置报错/处理。
+      // [协调标记] 代理半边的 fail-closed 若也改此处，以此语义为准合并。
+      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
         return None;
       };
-      let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
       let bound = locked
         .store
         .group_chats
@@ -18446,7 +18752,7 @@ impl SessionManager {
         .find(|g| g.id == group_id)
         .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
         .map(|tb| tb.thread_url.clone());
-      (true, proxy, acc.timezone.clone(), spec.info.entry_url, bound)
+      (true, proxy, acc.timezone.clone(), bound)
     };
     if !enabled {
       return None;
@@ -18484,60 +18790,13 @@ impl SessionManager {
       return None;
     }
 
-    let Ok(url) = Url::parse(&entry_url) else {
+    // 走已有 read_protocol_cookie_header_for_key：Windows 五分钟协议 Cookie
+    // 缓存（不在 warm pool 时）、macOS/移动端同原内联版；读不到回退网页。
+    let Ok(cookie_header) = self
+      .read_protocol_cookie_header_for_key(app, member_key)
+      .await
+    else {
       return None;
-    };
-    let _ = &url;
-
-    let cookie_header = {
-      #[cfg(target_os = "macos")]
-      {
-        let Ok(uuid) = Uuid::parse_str(&member_key.uuid) else {
-          return None;
-        };
-        match platform::read_macos_cookies_for_url(app, uuid, url).await {
-          Ok((h, _)) => h,
-          Err(_) => return None,
-        }
-      }
-      #[cfg(windows)]
-      {
-        let res = self.read_windows_cookies_for_url(app, member_key, url).await;
-        match res {
-          Ok((h, _)) => h,
-          Err(_) => return None,
-        }
-      }
-      #[cfg(mobile)]
-      {
-        let Some(spec) = resolve_provider(&member_key.provider_id) else {
-          return None;
-        };
-        let urls = Self::collect_provider_cookie_urls(&spec)
-          .into_iter()
-          .map(|u| u.to_string())
-          .collect::<Vec<_>>();
-        match platform::mobile::export_profile_cookies(
-          app,
-          &member_key.uuid,
-          spec.allowed_hosts.clone(),
-          urls,
-        )
-        .await
-        {
-          Ok(cookies) => cookies
-            .into_iter()
-            .filter(|c| !c.name.trim().is_empty())
-            .map(|c| format!("{}={}", c.name.trim(), c.value))
-            .collect::<Vec<_>>()
-            .join("; "),
-          Err(_) => return None,
-        }
-      }
-      #[cfg(not(any(target_os = "macos", windows, mobile)))]
-      {
-        return None;
-      }
     };
 
     if cookie_header.trim().is_empty() {
@@ -18727,7 +18986,10 @@ impl SessionManager {
             }
         }) {
           if let Some(spec) = resolve_provider(&acc.provider_id) {
-            let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+            // 代理解析失败跳过该目标，绝不把 Err 吞成无代理直连（冒烟测试也一样）。
+            let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
+              continue;
+            };
             picked.push((
               acc.provider_id.clone(),
               acc.uuid.clone(),
@@ -19096,7 +19358,7 @@ impl SessionManager {
         document.dispatchEvent(new Event('visibilitychange'));
         window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
         const txt = (document.body && document.body.innerText) || '';
-        const connecting = /(?:正在连接|连接中|Connecting|Reconnecting|离线|重连中)/i.test(txt.slice(0, 600));
+        const connecting = /(?:正在连接|连接中|正在预热|预热中|正在启动|初始化中|Connecting|Reconnecting|Warming up|Starting|离线|重连中)/i.test(txt.slice(0, 900));
         return JSON.stringify({ connecting });
       } catch (_) {
         return JSON.stringify({ connecting: false });
@@ -19108,8 +19370,8 @@ impl SessionManager {
       .and_then(|v| v.get("connecting").and_then(|b| b.as_bool()))
       .unwrap_or(false)
     {
-      for _ in 0..7 {
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+      for _ in 0..18 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let still = Self::eval_json_callback(wv, wake_js)
           .await
           .and_then(|v| v.get("connecting").and_then(|b| b.as_bool()))
@@ -19416,6 +19678,25 @@ impl SessionManager {
           break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+      }
+      {
+        // 上游 v0.7.0：网页成员发送脚本会对成员页 composer.focus()，可能把
+        // 键盘焦点从群聊输入框抢走；群聊视图（无 active_slot）且主窗口仍在
+        // 前台时把焦点抢回 manager。hybrid 无 main_window_focused 标志，
+        // 直接查主窗口 is_focused()。
+        let should_refocus_manager = {
+          let locked = self.inner.lock().await;
+          locked.active_slot.is_none()
+            && app
+              .get_window("main")
+              .map(|win| win.is_focused().unwrap_or(false))
+              .unwrap_or(false)
+        };
+        if should_refocus_manager {
+          if let Some(mgr_wv) = app.get_webview("manager") {
+            let _ = mgr_wv.set_focus();
+          }
+        }
       }
       let send_res = send_res_opt?;
 

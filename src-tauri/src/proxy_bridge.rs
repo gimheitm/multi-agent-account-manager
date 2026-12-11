@@ -354,8 +354,9 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
 async fn connect_upstream_tcp(upstream: &url::Url) -> Result<TcpStream, String> {
   let host = upstream.host_str().ok_or_else(|| "代理缺少主机".to_string())?;
   let port = upstream.port_or_known_default().ok_or_else(|| "代理缺少端口".to_string())?;
-  let addr = format!("{}:{}", host.trim_matches(['[', ']']), port);
-  let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+  // 元组走 ToSocketAddrs：拼字符串会把 IPv6 上游拼成 `::1:10808` 解析不了。
+  let address = (host.trim_matches(['[', ']']), port);
+  let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
     .await
     .map_err(|_| "连接代理服务器超时".to_string())?
     .map_err(|e| format!("连接代理服务器失败: {e}"))?;
@@ -602,7 +603,11 @@ async fn finish_tunnel(
 
 async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), String> {
   let _ = client.set_nodelay(true);
-  let (buf, head_end) = read_http_head(&mut client).await?;
+  // 读请求头 10s 超时：客户端连上不发头不能永久挂一个 task。
+  // 只包请求头，不动 read_http_head 本体（它还读上游 CONNECT 响应头）。
+  let (buf, head_end) = tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut client))
+    .await
+    .map_err(|_| "读取代理请求超时".to_string())??;
   let head_str = std::str::from_utf8(&buf[..head_end]).map_err(|_| "HTTP 请求头非 UTF-8".to_string())?;
   let request_line = head_str.split("\r\n").next().ok_or_else(|| "缺少 HTTP 请求行".to_string())?;
   let mut parts = request_line.split_whitespace();
@@ -626,7 +631,11 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
 
 async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteState>>) -> Result<(), String> {
   let _ = client.set_nodelay(true);
-  let (buf, head_end) = read_http_head(&mut client).await?;
+  // 读请求头 10s 超时：客户端连上不发头不能永久挂一个 task。
+  // 只包请求头，不动 read_http_head 本体（它还读上游 CONNECT 响应头）。
+  let (buf, head_end) = tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut client))
+    .await
+    .map_err(|_| "读取代理请求超时".to_string())??;
   let head_str = std::str::from_utf8(&buf[..head_end]).map_err(|_| "HTTP 请求头非 UTF-8".to_string())?;
   let request_line = head_str.split("\r\n").next().ok_or_else(|| "缺少 HTTP 请求行".to_string())?;
   let mut parts = request_line.split_whitespace();

@@ -37,25 +37,18 @@ pub struct ProtocolReply {
   pub thread_url: Option<String>,
 }
 
-pub fn build_protocol_http_client(
+/// 不查缓存新建 client（同一代理）。网络错误后换掉可能已死的连接池用。
+pub fn build_fresh_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-  let cache_key = (
-    proxy_url.map(|u| u.as_str().to_string()).unwrap_or_default(),
-    timeout_secs,
-  );
-  let cache = PROTOCOL_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-  if let Ok(guard) = cache.lock() {
-    if let Some(existing) = guard.get(&cache_key) {
-      return Ok(existing.clone());
-    }
-  }
-
   let mut builder = reqwest::Client::builder()
     .user_agent(CHROME_UA)
     .connect_timeout(Duration::from_secs(10))
-    .timeout(Duration::from_secs(timeout_secs));
+    .timeout(Duration::from_secs(timeout_secs))
+    .pool_idle_timeout(Duration::from_secs(30))
+    .pool_max_idle_per_host(4)
+    .tcp_keepalive(Duration::from_secs(30));
 
   if let Some(upstream) = proxy_url {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
@@ -64,9 +57,43 @@ pub fn build_protocol_http_client(
     builder = builder.proxy(proxy);
   }
 
-  let built = builder
+  builder
     .build()
-    .map_err(|e| format!("初始化协议 HTTP 客户端失败: {e}"))?;
+    .map_err(|e| format!("初始化协议 HTTP 客户端失败: {e}"))
+}
+
+/// 驱逐某代理的全部缓存 client（所有 timeout 变体）。已 clone 出去的 client 不受影响，
+/// 调用方要自己换 fresh；之后的新构建不再复用可能已死的连接池。
+/// 缓存键是原始 URL（直连/池本地桥地址都稳定唯一），evict 也只按原始 URL 删，
+/// 不去 resolve_local_http_proxy（可能现起一座桥）。
+pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
+  let Some(upstream) = proxy_url else {
+    return;
+  };
+  if let Some(cache) = PROTOCOL_CLIENT_CACHE.get() {
+    if let Ok(mut guard) = cache.lock() {
+      guard.retain(|(k, _), _| k != upstream.as_str());
+    }
+  }
+}
+
+pub fn build_protocol_http_client(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+  // 无代理不缓存：系统代理/网络切换后不该继续用旧连接池（上游 v0.5.0）。
+  let Some(upstream) = proxy_url else {
+    return build_fresh_protocol_http_client(None, timeout_secs);
+  };
+  let cache_key = (upstream.as_str().to_string(), timeout_secs);
+  let cache = PROTOCOL_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(guard) = cache.lock() {
+    if let Some(existing) = guard.get(&cache_key) {
+      return Ok(existing.clone());
+    }
+  }
+
+  let built = build_fresh_protocol_http_client(Some(upstream), timeout_secs)?;
   if let Ok(mut guard) = cache.lock() {
     if guard.len() > 32 {
       guard.clear();
