@@ -597,9 +597,10 @@ async fn set_desktop_left_pane_width(
   mgr: State<'_, Arc<SessionManager>>,
   width: f64,
   settle: Option<bool>,
+  slide_base_width: Option<f64>,
 ) -> Result<(), String> {
   mgr
-    .set_desktop_left_pane_width(&app, width, settle.unwrap_or(true))
+    .set_desktop_left_pane_width(&app, width, settle.unwrap_or(true), slide_base_width)
     .await
 }
 

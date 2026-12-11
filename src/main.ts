@@ -519,20 +519,23 @@ function loadDesktopLeftPaneLayout(): DesktopLeftPaneLayout {
 let desktopLeftPaneLayout: DesktopLeftPaneLayout = loadDesktopLeftPaneLayout();
 let desktopBackendWidthRaf: number | null = null;
 let lastSyncedLeftPaneWidth = -1;
-// 左栏动画由一条 JS 时间线同时驱动 DOM 宽度和后端原生 WebView bounds。
-// 旧做法是 CSS 用 150ms 滑、后端却在点击瞬间跳到终点：收起时网页立刻
-// 盖住左栏动画，展开时网页先跳开、左栏再慢慢填空隙，看起来就是卡和慢。
-const DESKTOP_LEFT_PANE_ANIM_MS = 140;
+// 左栏动画由一条 JS 时间线驱动。原生账号 WebView 在 manager 上层，DOM
+// 左栏盖不住它，所以覆盖式只能反过来做：动画全程网页宽度固定为「左栏最窄
+// 时的舞台宽」，后端逐帧只改 x 平移（不 resize、不重排），终点才一次到位。
+// 上一版逐帧 resize WebView2，重页面跟不上，真机录屏只有五六个有效画面加重影。
+const DESKTOP_LEFT_PANE_ANIM_MS = 180;
 let lastAppliedLeftPaneWidth: number | null = null;
 let desktopLeftPaneAnim: {
   from: number;
   to: number;
   current: number;
+  // 网页固定宽度对应的左栏宽（本次动画的最小左栏宽；连点反向时沿用，避免中途 resize）。
+  slideBase: number;
   startedAt: number;
   raf: number | null;
 } | null = null;
 let desktopBackendWidthInFlight = false;
-let pendingDesktopBackendWidth: { width: number; settle: boolean } | null = null;
+let pendingDesktopBackendWidth: { width: number; settle: boolean; slideBase: number | null } | null = null;
 
 function saveDesktopLeftPaneLayout(): void {
   try {
@@ -549,10 +552,10 @@ function getDesktopLeftPaneWidth(): number {
 // 后端宽度只允许一个 invoke 在途，期间来的帧只留最新一份。这样逐帧同步
 // 不会排队积压，旧帧也不会在终点帧之后落到后端把宽度改回去。
 // settle=true 的终点帧即使宽度没变也要发，后端靠它做一次完整 layout。
-function pushDesktopLeftPaneWidthToBackend(width: number, settle: boolean): void {
+function pushDesktopLeftPaneWidthToBackend(width: number, settle: boolean, slideBase: number | null = null): void {
   if (!snapshot || isMobilePlatform(snapshot.platform)) return;
   if (!settle && !desktopBackendWidthInFlight && lastSyncedLeftPaneWidth === width) return;
-  pendingDesktopBackendWidth = { width, settle };
+  pendingDesktopBackendWidth = { width, settle, slideBase };
   if (desktopBackendWidthInFlight) return;
   desktopBackendWidthInFlight = true;
   void (async () => {
@@ -564,6 +567,7 @@ function pushDesktopLeftPaneWidthToBackend(width: number, settle: boolean): void
         await invoke<void>("set_desktop_left_pane_width", {
           width: next.width,
           settle: next.settle,
+          slideBaseWidth: next.slideBase,
         }).catch(() => {});
       }
     } finally {
@@ -641,6 +645,7 @@ function applyDesktopSidebarWidthDom(leftW: number): void {
 
 function applyDesktopSidebarDom(animate = false): void {
   const target = getDesktopLeftPaneWidth();
+  let inheritedSlideBase: number | null = null;
   if (desktopLeftPaneAnim) {
     if (!animate && desktopLeftPaneAnim.to === target) {
       // 动画中途的整页重渲染（快照回推/抽屉增删）只重贴当前帧，不打断动画。
@@ -649,6 +654,7 @@ function applyDesktopSidebarDom(animate = false): void {
     }
     // 目标又变了（连点折叠/展开、拖拽接管）：从当前帧重新起算或直接到位。
     const current = desktopLeftPaneAnim.current;
+    inheritedSlideBase = desktopLeftPaneAnim.slideBase;
     cancelDesktopLeftPaneAnimation();
     lastAppliedLeftPaneWidth = current;
     if (!animate) {
@@ -669,6 +675,7 @@ function applyDesktopSidebarDom(animate = false): void {
     from,
     to: target,
     current: from,
+    slideBase: inheritedSlideBase ?? Math.min(from, target),
     startedAt: performance.now(),
     raf: null as number | null,
   };
@@ -686,7 +693,7 @@ function applyDesktopSidebarDom(animate = false): void {
       return;
     }
     applyDesktopSidebarWidthDom(anim.current);
-    pushDesktopLeftPaneWidthToBackend(Math.round(anim.current * 10) / 10, false);
+    pushDesktopLeftPaneWidthToBackend(Math.round(anim.current * 10) / 10, false, anim.slideBase);
     anim.raf = requestAnimationFrame(step);
   };
   anim.raf = requestAnimationFrame(step);

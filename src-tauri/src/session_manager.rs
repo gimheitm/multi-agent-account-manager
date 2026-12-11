@@ -6480,7 +6480,7 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn apply_desktop_layout_locked(app: &AppHandle, locked: &InnerState) {
-    Self::apply_desktop_layout_locked_inner(app, locked, false);
+    Self::apply_desktop_layout_locked_inner(app, locked, false, None);
   }
 
   // bounds_only：左栏折叠动画/拖拽的中间帧专用。只挪当前可见的原生网页，
@@ -6488,7 +6488,12 @@ impl SessionManager {
   // set_right_webview_input_frozen 的 eval——那些在逐帧调用时纯属浪费，
   // 终点帧（settle）会走一次完整 layout 兜底。
   #[cfg(desktop)]
-  fn apply_desktop_layout_locked_inner(app: &AppHandle, locked: &InnerState, bounds_only: bool) {
+  fn apply_desktop_layout_locked_inner(
+    app: &AppHandle,
+    locked: &InnerState,
+    bounds_only: bool,
+    slide_base_width: Option<f64>,
+  ) {
     let Some(main_win) = app.get_window("main") else {
       return;
     };
@@ -6522,6 +6527,27 @@ impl SessionManager {
       .saturating_sub(left_phys)
       .saturating_sub(drawer_phys);
     let wv_height_phys = phys_size.height.saturating_sub(top_phys);
+    // 覆盖式滑动帧：网页宽度固定为 slide_base（动画中左栏最窄）时的舞台宽，
+    // 逐帧只改 x。x+宽可超出窗口右侧，子窗口超出父窗口部分由系统裁剪；
+    // 终点 settle 帧不带 slide_base，走完整 layout 一次 resize 到位。
+    let slide_right_phys = slide_base_width.map(|base| {
+      let base_w = if base.is_finite() {
+        base.clamp(0.0, (win_w - 320.0).max(0.0))
+      } else {
+        0.0
+      };
+      let base_phys = ((base_w * scale).round().max(0.0) as u32).min(phys_size.width);
+      let base_drawer = if locked.desktop_drawer_open && (win_w - base_w) >= 620.0 {
+        ((DESKTOP_RIGHT_DRAWER_WIDTH * scale).round().max(0.0) as u32)
+          .min(phys_size.width.saturating_sub(base_phys))
+      } else {
+        0
+      };
+      phys_size
+        .width
+        .saturating_sub(base_phys)
+        .saturating_sub(base_drawer)
+    });
 
     let active_committed_label = locked.active_slot.as_ref().and_then(|slot| {
       let hiding_native_stage = slot.account_key.provider_id.is_external()
@@ -6575,7 +6601,11 @@ impl SessionManager {
           if let Some(acc_wv) = app.get_webview(active_label) {
             let _ = acc_wv.set_bounds(tauri::Rect {
               position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
-              size: tauri::PhysicalSize::new(right_phys, wv_height_phys).into(),
+              size: tauri::PhysicalSize::new(
+                slide_right_phys.unwrap_or(right_phys),
+                wv_height_phys,
+              )
+              .into(),
             });
           }
         }
@@ -12376,6 +12406,7 @@ impl SessionManager {
     app: &AppHandle,
     width: f64,
     settle: bool,
+    slide_base_width: Option<f64>,
   ) -> Result<(), String> {
     let clamped = if width.is_finite() {
       width.clamp(0.0, 560.0)
@@ -12390,7 +12421,12 @@ impl SessionManager {
     }
     locked.desktop_left_pane_width = clamped;
     #[cfg(desktop)]
-    Self::apply_desktop_layout_locked_inner(app, &locked, !settle);
+    Self::apply_desktop_layout_locked_inner(
+      app,
+      &locked,
+      !settle,
+      if settle { None } else { slide_base_width },
+    );
     #[cfg(not(desktop))]
     let _ = app;
     Ok(())
