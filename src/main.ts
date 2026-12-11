@@ -519,10 +519,29 @@ function loadDesktopLeftPaneLayout(): DesktopLeftPaneLayout {
 let desktopLeftPaneLayout: DesktopLeftPaneLayout = loadDesktopLeftPaneLayout();
 let desktopBackendWidthRaf: number | null = null;
 let lastSyncedLeftPaneWidth = -1;
-// 左栏折叠/展开无动画：点击一帧写 DOM 终态，后端一次完整 layout。
-// 逐帧 resize、平移、截图冻结三版真机都试过（拖影/重影/手感不行），
-// 不要再往这里加动画。拖拽调宽仍跟手，中间帧走后端快速路径。
+// 左栏动画只动 manager DOM：展开时后端先一次 layout 让位，左栏再滑入；
+// 收起时左栏先淡出，后端再一次 layout。原生网页全程不参与动画——
+// 逐帧 resize、平移、截图冻结三版真机都试过，拖影/重影，不要重试。
+// 拖拽调宽仍跟手，中间帧走后端快速路径。
 let desktopBackendWidthInFlight = false;
+let desktopBackendWidthPromise: Promise<void> | null = null;
+
+type DesktopLeftPaneAnimation = {
+  id: number;
+  phase: "expand-pending" | "running";
+  targetVisible: boolean;
+  displayWidth: number;
+  startedAt: number;
+  duration: number;
+  fromOffset: number;
+  toOffset: number;
+  fromOpacity: number;
+  toOpacity: number;
+};
+
+let desktopLeftPaneAnimation: DesktopLeftPaneAnimation | null = null;
+let desktopLeftPaneAnimationSeq = 0;
+let desktopLeftPaneAnimationRaf: number | null = null;
 let pendingDesktopBackendWidth: { width: number; settle: boolean } | null = null;
 
 function saveDesktopLeftPaneLayout(): void {
@@ -540,13 +559,15 @@ function getDesktopLeftPaneWidth(): number {
 // 后端宽度只允许一个 invoke 在途，期间来的帧只留最新一份。拖拽逐帧
 // 同步不会排队积压，旧帧也不会在终点帧之后落到后端把宽度改回去。
 // settle=true 的终点帧即使宽度没变也要发，后端靠它做一次完整 layout。
-function pushDesktopLeftPaneWidthToBackend(width: number, settle: boolean): void {
-  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-  if (!settle && !desktopBackendWidthInFlight && lastSyncedLeftPaneWidth === width) return;
+function pushDesktopLeftPaneWidthToBackend(width: number, settle: boolean): Promise<void> {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return Promise.resolve();
+  if (!settle && !desktopBackendWidthInFlight && lastSyncedLeftPaneWidth === width) {
+    return Promise.resolve();
+  }
   pendingDesktopBackendWidth = { width, settle };
-  if (desktopBackendWidthInFlight) return;
+  if (desktopBackendWidthInFlight) return desktopBackendWidthPromise ?? Promise.resolve();
   desktopBackendWidthInFlight = true;
-  void (async () => {
+  desktopBackendWidthPromise = (async () => {
     try {
       while (pendingDesktopBackendWidth) {
         const next = pendingDesktopBackendWidth;
@@ -559,28 +580,30 @@ function pushDesktopLeftPaneWidthToBackend(width: number, settle: boolean): void
       }
     } finally {
       desktopBackendWidthInFlight = false;
+      desktopBackendWidthPromise = null;
     }
   })();
+  return desktopBackendWidthPromise;
 }
 
 // immediate：折叠/展开/双击/拖拽松手，一次完整 layout；否则 rAF 节流
 // 推拖拽中间帧。不实测顶栏高度，后端 webview 顶偏固定 52。
-function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
-  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+function syncDesktopLeftPaneWidthToBackend(immediate = false): Promise<void> {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return Promise.resolve();
   if (immediate) {
     if (desktopBackendWidthRaf !== null) {
       cancelAnimationFrame(desktopBackendWidthRaf);
       desktopBackendWidthRaf = null;
     }
-    pushDesktopLeftPaneWidthToBackend(getDesktopLeftPaneWidth(), true);
-    return;
+    return pushDesktopLeftPaneWidthToBackend(getDesktopLeftPaneWidth(), true);
   }
   if (desktopBackendWidthRaf === null) {
     desktopBackendWidthRaf = requestAnimationFrame(() => {
       desktopBackendWidthRaf = null;
-      pushDesktopLeftPaneWidthToBackend(getDesktopLeftPaneWidth(), false);
+      void pushDesktopLeftPaneWidthToBackend(getDesktopLeftPaneWidth(), false);
     });
   }
+  return Promise.resolve();
 }
 
 // 把左栏显示宽度写进 DOM（终态或拖拽中间值）。rail 占前 68px，
@@ -614,11 +637,182 @@ function applyDesktopSidebarWidthDom(leftW: number): void {
   shell.querySelectorAll<HTMLElement>("[data-toggle-desktop-pane='left']").forEach((btn) => {
     btn.classList.toggle("active", desktopLeftPaneLayout.leftVisible);
   });
-
+  paintDesktopLeftPaneAnimation(shell);
 }
 
 function applyDesktopSidebarDom(): void {
-  applyDesktopSidebarWidthDom(getDesktopLeftPaneWidth());
+  // 动画中途快照重渲染也走这里：显示宽度以动画状态为准（收起淡出时
+  // 逻辑状态已是隐藏，但左栏还要留在原地淡完），paint 再贴回当前帧。
+  applyDesktopSidebarWidthDom(
+    desktopLeftPaneAnimation?.displayWidth ?? getDesktopLeftPaneWidth()
+  );
+}
+
+function sampleDesktopLeftPaneAnimation(
+  anim: DesktopLeftPaneAnimation,
+  now: number
+): { offset: number; opacity: number; done: boolean } {
+  if (anim.phase === "expand-pending") {
+    return { offset: anim.fromOffset, opacity: anim.fromOpacity, done: false };
+  }
+  const raw = Math.min(1, Math.max(0, (now - anim.startedAt) / anim.duration));
+  const eased = anim.targetVisible ? 1 - Math.pow(1 - raw, 3) : 1 - Math.pow(1 - raw, 2);
+  return {
+    offset: anim.fromOffset + (anim.toOffset - anim.fromOffset) * eased,
+    opacity: anim.fromOpacity + (anim.toOpacity - anim.fromOpacity) * eased,
+    done: raw >= 1,
+  };
+}
+
+function paintDesktopLeftPaneAnimation(shell?: HTMLElement): void {
+  const root = shell ?? document.querySelector<HTMLElement>(".desktop-shell");
+  if (!root) return;
+  const anim = desktopLeftPaneAnimation;
+  root.classList.toggle("is-left-animating", Boolean(anim));
+  const frame = anim ? sampleDesktopLeftPaneAnimation(anim, performance.now()) : null;
+  root
+    .querySelectorAll<HTMLElement>(".service-rail, .middle-column")
+    .forEach((el) => {
+      el.style.transform = frame ? `translate3d(${frame.offset}px, 0, 0)` : "";
+      el.style.opacity = frame ? String(frame.opacity) : "";
+    });
+}
+
+function syncDesktopDrawerIfNeeded(): void {
+  if (!desktopDrawerOpen) return;
+  const hasDrawerEl = Boolean(document.querySelector(".wx-detail-drawer"));
+  if (canShowDesktopDrawer() !== hasDrawerEl) {
+    rerenderPreservingScroll();
+  }
+}
+
+function cancelDesktopLeftPaneAnimation(): void {
+  desktopLeftPaneAnimation = null;
+  if (desktopLeftPaneAnimationRaf !== null) {
+    cancelAnimationFrame(desktopLeftPaneAnimationRaf);
+    desktopLeftPaneAnimationRaf = null;
+  }
+}
+
+function scheduleDesktopLeftPaneAnimation(): void {
+  if (desktopLeftPaneAnimationRaf !== null) return;
+  const tick = () => {
+    desktopLeftPaneAnimationRaf = null;
+    const anim = desktopLeftPaneAnimation;
+    if (!anim || anim.phase !== "running") return;
+    if (!sampleDesktopLeftPaneAnimation(anim, performance.now()).done) {
+      paintDesktopLeftPaneAnimation();
+      scheduleDesktopLeftPaneAnimation();
+      return;
+    }
+    desktopLeftPaneAnimation = null;
+    if (anim.targetVisible) {
+      applyDesktopSidebarDom();
+    } else {
+      // 淡出完才扩网页：后端一次完整 layout，DOM 同帧终态。
+      void syncDesktopLeftPaneWidthToBackend(true);
+      applyDesktopSidebarDom();
+      syncDesktopDrawerIfNeeded();
+    }
+  };
+  desktopLeftPaneAnimationRaf = requestAnimationFrame(tick);
+}
+
+function startDesktopLeftPaneAnimation(
+  anim: Omit<DesktopLeftPaneAnimation, "id" | "phase" | "startedAt">
+): void {
+  desktopLeftPaneAnimation = {
+    ...anim,
+    id: ++desktopLeftPaneAnimationSeq,
+    phase: "running",
+    startedAt: performance.now(),
+  };
+  applyDesktopSidebarDom();
+  scheduleDesktopLeftPaneAnimation();
+}
+
+// 展开滑入、收起淡出。连点反向从当前帧接续：滑入中途收起就停在
+// 当前位置淡出，淡出中途展开就滑/淡回原位（后端还没动，无需再 layout）。
+async function setDesktopLeftPaneVisible(visible: boolean): Promise<void> {
+  if (desktopLeftPaneLayout.leftVisible === visible && !desktopLeftPaneAnimation) return;
+  desktopLeftPaneLayout.leftVisible = visible;
+  saveDesktopLeftPaneLayout();
+  const current = desktopLeftPaneAnimation;
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    cancelDesktopLeftPaneAnimation();
+    void syncDesktopLeftPaneWidthToBackend(true);
+    applyDesktopSidebarDom();
+    syncDesktopDrawerIfNeeded();
+    return;
+  }
+  if (current && current.phase === "running") {
+    const frame = sampleDesktopLeftPaneAnimation(current, performance.now());
+    startDesktopLeftPaneAnimation({
+      targetVisible: visible,
+      displayWidth: current.displayWidth,
+      duration: visible ? 140 : 80,
+      fromOffset: frame.offset,
+      toOffset: visible ? 0 : frame.offset,
+      fromOpacity: frame.opacity,
+      toOpacity: visible ? 1 : 0,
+    });
+    return;
+  }
+  if (!visible) {
+    if (current) {
+      // 还在等后端让位就反悔：左栏没露过脸，直接终态，宽度队列会
+      // 在让位 invoke 之后把 0 补推给后端。
+      cancelDesktopLeftPaneAnimation();
+      void syncDesktopLeftPaneWidthToBackend(true);
+      applyDesktopSidebarDom();
+      syncDesktopDrawerIfNeeded();
+      return;
+    }
+    startDesktopLeftPaneAnimation({
+      targetVisible: false,
+      displayWidth: desktopLeftPaneLayout.leftWidth,
+      duration: 80,
+      fromOffset: 0,
+      toOffset: 0,
+      fromOpacity: 1,
+      toOpacity: 0,
+    });
+    return;
+  }
+  // 展开：后端先一次 layout 让出区域（网页只重排这一次），左栏再在
+  // 自己区域里整栏滑入。等后端期间 DOM 保持收起，超时也照常起步。
+  const width = desktopLeftPaneLayout.leftWidth;
+  const pending: DesktopLeftPaneAnimation = {
+    id: ++desktopLeftPaneAnimationSeq,
+    phase: "expand-pending",
+    targetVisible: true,
+    displayWidth: 0,
+    startedAt: performance.now(),
+    duration: 180,
+    fromOffset: -width,
+    toOffset: 0,
+    fromOpacity: 1,
+    toOpacity: 1,
+  };
+  desktopLeftPaneAnimation = pending;
+  applyDesktopSidebarDom();
+  await Promise.race([
+    syncDesktopLeftPaneWidthToBackend(true),
+    new Promise<void>((resolve) => setTimeout(resolve, 300)),
+  ]);
+  if (desktopLeftPaneAnimation?.id !== pending.id) return;
+  desktopLeftPaneAnimation = {
+    ...pending,
+    phase: "running",
+    displayWidth: width,
+    startedAt: performance.now(),
+  };
+  applyDesktopSidebarDom();
+  syncDesktopDrawerIfNeeded();
+  if (desktopLeftPaneAnimation?.id !== pending.id) return;
+  desktopLeftPaneAnimation.startedAt = performance.now();
+  paintDesktopLeftPaneAnimation();
+  scheduleDesktopLeftPaneAnimation();
 }
 
 const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
@@ -6382,25 +6576,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  const syncDrawerIfNeeded = () => {
-    if (!desktopDrawerOpen) return;
-    const hasDrawerEl = Boolean(document.querySelector(".wx-detail-drawer"));
-    if (canShowDesktopDrawer() !== hasDrawerEl) {
-      rerenderPreservingScroll();
-    }
-  };
-
   document.querySelectorAll<HTMLButtonElement>("[data-toggle-desktop-pane]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       const pane = btn.dataset.toggleDesktopPane;
       if (pane !== "left") return;
-      desktopLeftPaneLayout.leftVisible = !desktopLeftPaneLayout.leftVisible;
-      saveDesktopLeftPaneLayout();
-      // 无动画：先发后端完整 layout，再同帧写 DOM 终态，两边错位最短。
-      syncDesktopLeftPaneWidthToBackend(true);
-      applyDesktopSidebarDom();
-      syncDrawerIfNeeded();
+      void setDesktopLeftPaneVisible(!desktopLeftPaneLayout.leftVisible);
     });
   });
 
@@ -6415,17 +6596,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     el.addEventListener("dblclick", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
+      cancelDesktopLeftPaneAnimation();
       onReset();
       saveDesktopLeftPaneLayout();
-      // 无动画：先发后端完整 layout，再同帧写 DOM 终态，两边错位最短。
-      syncDesktopLeftPaneWidthToBackend(true);
+      // 双击复位瞬间：先发后端完整 layout，再同帧写 DOM 终态。
+      void syncDesktopLeftPaneWidthToBackend(true);
       applyDesktopSidebarDom();
-      syncDrawerIfNeeded();
+      syncDesktopDrawerIfNeeded();
     });
     el.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0 || modal.kind !== "none") return;
       ev.preventDefault();
       ev.stopPropagation();
+      cancelDesktopLeftPaneAnimation();
+      applyDesktopSidebarDom();
       el.setPointerCapture(ev.pointerId);
       el.classList.add("dragging");
       document.body.classList.add("wx-col-resizing");
@@ -6434,7 +6618,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const handleMove = (mv: PointerEvent) => {
         onMove(mv.clientX - startX, startWidth);
         applyDesktopSidebarDom();
-        syncDesktopLeftPaneWidthToBackend(false);
+        void syncDesktopLeftPaneWidthToBackend(false);
       };
       const handleUp = () => {
         el.classList.remove("dragging");
@@ -6444,8 +6628,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         el.removeEventListener("pointercancel", handleUp);
         saveDesktopLeftPaneLayout();
         applyDesktopSidebarDom();
-        syncDesktopLeftPaneWidthToBackend(true);
-        syncDrawerIfNeeded();
+        void syncDesktopLeftPaneWidthToBackend(true);
+        syncDesktopDrawerIfNeeded();
       };
       el.addEventListener("pointermove", handleMove);
       el.addEventListener("pointerup", handleUp);
@@ -10378,7 +10562,7 @@ async function bootstrap(): Promise<void> {
   snapshot = await invoke<ManagerSnapshot>("get_manager_state");
   syncViewModeFromSnapshot(snapshot);
   render();
-  syncDesktopLeftPaneWidthToBackend(true);
+  void syncDesktopLeftPaneWidthToBackend(true);
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
   window.addEventListener("resize", () => {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;

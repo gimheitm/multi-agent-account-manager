@@ -6079,8 +6079,9 @@ body,
   --wx-text-muted: #6b7280;
 }
 
-/* 左栏总宽驱动：rail 占前 68px，middle-column 占剩余总宽。折叠/展开
-   无动画，JS 一次写终态变量；不要给这里加 CSS transition。 */
+/* 左栏总宽驱动：rail 占前 68px，middle-column 占剩余总宽。宽度变量
+   永远一次写终态，不要给这里加 CSS transition；展开滑入/收起淡出由
+   JS 只动 transform/opacity（.is-left-animating），原生网页不参与。 */
 .desktop-shell .service-rail {
   width: var(--left-rail-w, 68px);
   min-width: var(--left-rail-w, 68px);
@@ -6109,6 +6110,18 @@ body,
   flex: 0 0 0px;
   border-right-width: 0;
   overflow: hidden;
+}
+
+/* 展开滑入/收起淡出期间：左栏区域底色与列表一致（滑入未到、淡出后
+   不露异色空隙），左栏不吃点击，transform/opacity 交 GPU 合成。 */
+.desktop-shell.is-left-animating {
+  background: var(--wx-list-bg);
+}
+
+.desktop-shell.is-left-animating .service-rail,
+.desktop-shell.is-left-animating .middle-column {
+  pointer-events: none;
+  will-change: transform, opacity;
 }
 
 /* ---- 舞台与 52px 顶栏（v0.4.0 .wx-stage* 原样，.wx-desktop 选择器改为 .desktop-shell） ---- */
