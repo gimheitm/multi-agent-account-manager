@@ -519,63 +519,11 @@ function loadDesktopLeftPaneLayout(): DesktopLeftPaneLayout {
 let desktopLeftPaneLayout: DesktopLeftPaneLayout = loadDesktopLeftPaneLayout();
 let desktopBackendWidthRaf: number | null = null;
 let lastSyncedLeftPaneWidth = -1;
-// 左栏折叠/展开走「截图冻结」：逐帧 resize 原生 WebView2 会重排拖影，
-// 固定宽度逐帧平移真机也仍有拖影（子窗口移动跟不上合成）。现在动画前
-// 向后端要一张当前舞台截图（capture_active_stage_snapshot），贴成 manager
-// DOM 的 fixed 图片层并让后端隐藏原生页（set_stage_snapshot_frozen），
-// 一条 JS 时间线只动 DOM 左栏宽 + 图片 GPU transform，期间不逐帧 invoke
-// 后端；终点一次 settle（后端清冻结、完整 layout 显示真网页）后再撤图。
-// 捕获不到（无原生页/失败/非 Windows 都是 null，前端分不清）就只做 DOM
-// 动画、终点 settle：无原生页时本来就顺，有原生页但捕获失败时网页在
-// 终点跳一次，也好过全程拖影。
-const DESKTOP_LEFT_PANE_ANIM_MS = 200;
-const DESKTOP_STAGE_SNAPSHOT_CAPTURE_TIMEOUT_MS = 450;
-const DESKTOP_STAGE_SNAPSHOT_DECODE_TIMEOUT_MS = 600;
-// 与后端 DESKTOP_RIGHT_DRAWER_WIDTH / 抽屉资格线（canShowDesktopDrawer）同值，
-// 算截图右界用。
-const DESKTOP_DRAWER_WIDTH = 258;
-const DESKTOP_DRAWER_MIN_STAGE_W = 620;
-
-type StageSnapshotShot = {
-  dataUrl: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-};
-
-type DesktopLeftPaneAnim = {
-  id: number;
-  from: number;
-  to: number;
-  current: number;
-  // capturing：等截图（DOM 先停在起点、按钮状态已变）；running：时间线在跑；
-  // settling：已到终点、等后端 settle 显示真网页后撤图，这段不接受改道，
-  // 期间的连点在撤图后按最新目标重新起一次动画。
-  phase: "capturing" | "running" | "settling";
-  // 折叠/展开时左栏内容固定为展开宽、只裁剪不重排（见 .wx-pane-clip）；
-  // 双击复位那种两头都非零的动画为 null，照常重排（终点才不跳）。
-  contentW: number | null;
-  layer: { el: HTMLElement; shot: StageSnapshotShot; captureLeft: number } | null;
-  startedAt: number;
-  duration: number;
-  raf: number | null;
-};
-
-let lastAppliedLeftPaneWidth: number | null = null;
-let desktopLeftPaneAnim: DesktopLeftPaneAnim | null = null;
-let desktopLeftPaneAnimSeq = 0;
-// 最近一次向后端请求冻结的动画 id：冻结 invoke 在途时动画被取消，取消方的
-// settle 可能先于冻结落到后端，冻结返回后要补一次 settle 兜底——但只在
-// 没有更新的动画接管冻结时补，免得把新动画的冻结解了。
-let latestStageFreezeAnimId = 0;
+// 左栏折叠/展开无动画：点击一帧写 DOM 终态，后端一次完整 layout。
+// 逐帧 resize、平移、截图冻结三版真机都试过（拖影/重影/手感不行），
+// 不要再往这里加动画。拖拽调宽仍跟手，中间帧走后端快速路径。
 let desktopBackendWidthInFlight = false;
-let pendingDesktopBackendWidth: {
-  width: number;
-  settle: boolean;
-  slideBase: number | null;
-  waiters: Array<() => void>;
-} | null = null;
+let pendingDesktopBackendWidth: { width: number; settle: boolean } | null = null;
 
 function saveDesktopLeftPaneLayout(): void {
   try {
@@ -589,32 +537,14 @@ function getDesktopLeftPaneWidth(): number {
   return desktopLeftPaneLayout.leftVisible ? desktopLeftPaneLayout.leftWidth : 0;
 }
 
-// 后端宽度只允许一个 invoke 在途，期间来的帧只留最新一份。这样逐帧同步
-// 不会排队积压，旧帧也不会在终点帧之后落到后端把宽度改回去。
+// 后端宽度只允许一个 invoke 在途，期间来的帧只留最新一份。拖拽逐帧
+// 同步不会排队积压，旧帧也不会在终点帧之后落到后端把宽度改回去。
 // settle=true 的终点帧即使宽度没变也要发，后端靠它做一次完整 layout。
-// 返回的 Promise 在这次（或合并掉它的更新一次）invoke 落到后端后 resolve，
-// 截图冻结的终点靠它等真网页显示了再撤图，避免闪 manager 底色。
-function pushDesktopLeftPaneWidthToBackend(
-  width: number,
-  settle: boolean,
-  slideBase: number | null = null
-): Promise<void> {
-  if (!snapshot || isMobilePlatform(snapshot.platform)) return Promise.resolve();
-  if (!settle && !desktopBackendWidthInFlight && lastSyncedLeftPaneWidth === width) {
-    return Promise.resolve();
-  }
-  let resolveWaiter: () => void = () => {};
-  const done = new Promise<void>((resolve) => {
-    resolveWaiter = resolve;
-  });
-  // 被新帧合并掉的旧帧的等待者一并带上：它们等的都是「后端已到最新状态」。
-  pendingDesktopBackendWidth = {
-    width,
-    settle,
-    slideBase,
-    waiters: [...(pendingDesktopBackendWidth?.waiters ?? []), resolveWaiter],
-  };
-  if (desktopBackendWidthInFlight) return done;
+function pushDesktopLeftPaneWidthToBackend(width: number, settle: boolean): void {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+  if (!settle && !desktopBackendWidthInFlight && lastSyncedLeftPaneWidth === width) return;
+  pendingDesktopBackendWidth = { width, settle };
+  if (desktopBackendWidthInFlight) return;
   desktopBackendWidthInFlight = true;
   void (async () => {
     try {
@@ -625,24 +555,18 @@ function pushDesktopLeftPaneWidthToBackend(
         await invoke<void>("set_desktop_left_pane_width", {
           width: next.width,
           settle: next.settle,
-          slideBaseWidth: next.slideBase,
         }).catch(() => {});
-        next.waiters.forEach((w) => w());
       }
     } finally {
       desktopBackendWidthInFlight = false;
     }
   })();
-  return done;
 }
 
-// rAF 节流后把左栏总宽推给后端（拖拽路径）；截图冻结动画期间不逐帧推
-// 后端、终点由动画自己 settle，这里直接让路，避免调用方紧跟的
-// immediate 同步把网页跳到终点。
-// 不实测顶栏高度，后端 webview 顶偏固定 52。
+// immediate：折叠/展开/双击/拖拽松手，一次完整 layout；否则 rAF 节流
+// 推拖拽中间帧。不实测顶栏高度，后端 webview 顶偏固定 52。
 function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
   if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-  if (desktopLeftPaneAnim) return;
   if (immediate) {
     if (desktopBackendWidthRaf !== null) {
       cancelAnimationFrame(desktopBackendWidthRaf);
@@ -654,86 +578,21 @@ function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
   if (desktopBackendWidthRaf === null) {
     desktopBackendWidthRaf = requestAnimationFrame(() => {
       desktopBackendWidthRaf = null;
-      if (!desktopLeftPaneAnim) {
-        pushDesktopLeftPaneWidthToBackend(getDesktopLeftPaneWidth(), false);
-      }
+      pushDesktopLeftPaneWidthToBackend(getDesktopLeftPaneWidth(), false);
     });
   }
 }
 
-// 拆掉动画本体（停 rAF、撤截图层），不碰 DOM 宽度和后端；调用方决定
-// 落点和要不要 settle。截图/冻结 invoke 还在途时靠对象身份校验丢弃结果。
-function teardownDesktopLeftPaneAnim(): DesktopLeftPaneAnim | null {
-  const anim = desktopLeftPaneAnim;
-  if (!anim) return null;
-  if (anim.raf !== null) cancelAnimationFrame(anim.raf);
-  anim.layer?.el.remove();
-  anim.layer = null;
-  desktopLeftPaneAnim = null;
-  return anim;
-}
-
-// 拖拽接管用：停动画、撤图；若原生页可能还冻着，按当前显示宽 settle 一次
-// 解冻并完整 layout，随后的拖拽帧再从这里接手（拖拽的非 settle 帧不清冻结）。
-function cancelDesktopLeftPaneAnimation(): void {
-  const anim = teardownDesktopLeftPaneAnim();
-  if (anim && latestStageFreezeAnimId === anim.id) {
-    void pushDesktopLeftPaneWidthToBackend(anim.current, true);
-  }
-}
-
-// 舞台要换内容（切号/切视图/弹窗/抽屉开合/窗口缩放）时瞬间收尾：DOM 直接
-// 到目标宽、撤图、settle 解冻，绝不让冻结图或隐藏的原生页留到下一个舞台。
-function finishDesktopLeftPaneAnimationInstantly(): void {
-  if (!teardownDesktopLeftPaneAnim()) return;
-  const target = getDesktopLeftPaneWidth();
-  applyDesktopSidebarWidthDom(target);
-  void pushDesktopLeftPaneWidthToBackend(target, true);
-}
-
-function desktopDrawerWidthFor(leftW: number): number {
-  return desktopDrawerOpen && window.innerWidth - leftW >= DESKTOP_DRAWER_MIN_STAGE_W
-    ? DESKTOP_DRAWER_WIDTH
-    : 0;
-}
-
-// 截图层几何：左缘贴当前左栏宽（保留捕获时 shot.x 与左栏宽的微小偏差，
-// 起点帧与真网页严丝合缝），右界固定在本段动画目标的舞台右界，中间靠
-// transform-origin 左侧的 scaleX 把旧图临时拉伸/压缩填满舞台——收起时
-// 旧图较窄、展开时较宽，不拉伸就必然留空隙或盖住抽屉；200ms 内的横向
-// 拉伸换无空隙无拖影，终点真网页一次到位。抽屉状态本段不变时右界直接
-// 用截图自己的右界（免物理像素取整差）；跨过抽屉资格线时抽屉 DOM 已被
-// 调用方按目标状态增删，右界就一步切到目标舞台右界，图与抽屉始终接缝。
-function positionStageSnapshotLayer(anim: DesktopLeftPaneAnim, leftW: number): void {
-  const layer = anim.layer;
-  if (!layer) return;
-  const { shot } = layer;
-  const left = leftW + (shot.x - layer.captureLeft);
-  const right =
-    desktopDrawerWidthFor(anim.to) === desktopDrawerWidthFor(layer.captureLeft)
-      ? shot.x + shot.width
-      : window.innerWidth - desktopDrawerWidthFor(anim.to);
-  const scaleX = Math.max(0.01, (right - left) / shot.width);
-  layer.el.style.transform = `translate3d(${left}px, 0, 0) scaleX(${scaleX})`;
-}
-
-// 把某个显示宽度（动画中间帧或终点）写进 DOM。rail 占前 68px，
+// 把左栏显示宽度写进 DOM（终态或拖拽中间值）。rail 占前 68px，
 // middle-column 占剩余；总宽小于 68 时 rail 一并收窄，所以整栏是
 // 一个连续宽度，不再靠 is-left-collapsed 类把两列分别压到 0。
 function applyDesktopSidebarWidthDom(leftW: number): void {
   const shell = document.querySelector<HTMLElement>(".desktop-shell");
   if (!shell) return;
-  lastAppliedLeftPaneWidth = leftW;
   const collapsed = leftW <= 0.5;
   const isMac = snapshot?.platform === "macos";
   const stageHeaderPl = isMac ? Math.max(16, 78 - leftW) : 16;
 
-  shell.classList.toggle("wx-layout-animating", desktopLeftPaneAnim !== null);
-  const contentW = desktopLeftPaneAnim?.contentW ?? null;
-  shell.classList.toggle("wx-pane-clip", contentW !== null);
-  if (contentW !== null) {
-    shell.style.setProperty("--left-pane-content-w", `${contentW}px`);
-  }
   shell.style.setProperty("--left-pane-w", `${leftW}px`);
   shell.style.setProperty("--left-rail-w", `${Math.min(68, Math.max(0, leftW))}px`);
   shell.style.setProperty("--wx-stage-header-pl", `${stageHeaderPl}px`);
@@ -749,245 +608,17 @@ function applyDesktopSidebarWidthDom(leftW: number): void {
   }
   const resizer = shell.querySelector<HTMLElement>("#wx-left-resizer");
   if (resizer) {
-    resizer.style.display =
-      desktopLeftPaneLayout.leftVisible && !desktopLeftPaneAnim ? "" : "none";
+    resizer.style.display = desktopLeftPaneLayout.leftVisible ? "" : "none";
   }
 
   shell.querySelectorAll<HTMLElement>("[data-toggle-desktop-pane='left']").forEach((btn) => {
     btn.classList.toggle("active", desktopLeftPaneLayout.leftVisible);
   });
 
-  // 截图层挂在 body 上、整页重渲染不丢；每帧和每次重贴当前帧都把它的
-  // transform 与左栏宽对齐。
-  if (desktopLeftPaneAnim) positionStageSnapshotLayer(desktopLeftPaneAnim, leftW);
 }
 
-function desktopLeftPaneAnimDuration(from: number, to: number): number {
-  // 全程约 200ms；连点反向/短距离复位按距离缩短，免得尾速拖沓。
-  const dist = Math.abs(to - from);
-  return Math.round(
-    Math.min(DESKTOP_LEFT_PANE_ANIM_MS, Math.max(110, (DESKTOP_LEFT_PANE_ANIM_MS * dist) / 320))
-  );
-}
-
-function runDesktopLeftPaneTimeline(anim: DesktopLeftPaneAnim): void {
-  if (Math.abs(anim.to - anim.current) < 0.5) {
-    // 捕获/冻结在途被连点切回原样：不跑空时间线，直接终点收尾解冻。
-    void settleDesktopLeftPaneAnimation(anim);
-    return;
-  }
-  anim.phase = "running";
-  anim.startedAt = performance.now();
-  anim.duration = desktopLeftPaneAnimDuration(anim.from, anim.to);
-  const step = (now: number) => {
-    if (desktopLeftPaneAnim !== anim || anim.phase !== "running") return;
-    const t = Math.min(1, (now - anim.startedAt) / anim.duration);
-    // ease-out-quad：起步快、收尾稳；旧 CSS ease 两头都慢，点击后先等一截。
-    const eased = 1 - (1 - t) * (1 - t);
-    anim.current = t >= 1 ? anim.to : anim.from + (anim.to - anim.from) * eased;
-    if (t >= 1) {
-      void settleDesktopLeftPaneAnimation(anim);
-      return;
-    }
-    // 冻结期间只动 DOM + 图片 transform，不逐帧 invoke 后端宽度；
-    // lastSyncedLeftPaneWidth 停在起点，终点 settle 一次发终点宽。
-    applyDesktopSidebarWidthDom(anim.current);
-    anim.raf = requestAnimationFrame(step);
-  };
-  anim.raf = requestAnimationFrame(step);
-}
-
-// 终点：先 settle 让后端清冻结、完整 layout 显示真网页（原生页盖在
-// manager 上层，正好盖住截图），等 invoke 返回再多给一帧合成，然后撤图，
-// 不闪 manager 底色。焦点也随后端 layout 的现有路径走。
-async function settleDesktopLeftPaneAnimation(anim: DesktopLeftPaneAnim): Promise<void> {
-  anim.phase = "settling";
-  anim.raf = null;
-  anim.current = anim.to;
-  applyDesktopSidebarWidthDom(anim.to);
-  await pushDesktopLeftPaneWidthToBackend(anim.to, true);
-  if (desktopLeftPaneAnim !== anim) return;
-  if (anim.layer) {
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    if (desktopLeftPaneAnim !== anim) return;
-  }
-  teardownDesktopLeftPaneAnim();
-  applyDesktopSidebarWidthDom(anim.to);
-  // settling 期间的连点没被接受改道，目标若已变，按最新目标重新起动画。
-  if (Math.abs(getDesktopLeftPaneWidth() - anim.to) >= 0.5) {
-    applyDesktopSidebarDom(true);
-  }
-}
-
-async function captureStageSnapshotWithTimeout(): Promise<StageSnapshotShot | null> {
-  if (!snapshot || isMobilePlatform(snapshot.platform) || modal.kind !== "none") return null;
-  const shot = await Promise.race([
-    invoke<StageSnapshotShot | null>("capture_active_stage_snapshot").catch(() => null),
-    new Promise<null>((resolve) =>
-      setTimeout(() => resolve(null), DESKTOP_STAGE_SNAPSHOT_CAPTURE_TIMEOUT_MS)
-    ),
-  ]);
-  // 超时后晚到的截图直接丢弃（捕获本身无副作用）；几何不合理也按失败走。
-  if (
-    !shot ||
-    typeof shot.dataUrl !== "string" ||
-    !shot.dataUrl ||
-    ![shot.x, shot.y, shot.width, shot.height].every((n) => Number.isFinite(n)) ||
-    shot.width <= 1 ||
-    shot.height <= 1
-  ) {
-    return null;
-  }
-  return shot;
-}
-
-// 动画前半：捕获 → 贴图并等解码 → 冻结原生页 → 起时间线。任一步失败都
-// 退回纯 DOM 动画（终点 settle 跳一次），不卡在半路。
-async function prepareDesktopLeftPaneAnimation(anim: DesktopLeftPaneAnim): Promise<void> {
-  const captureLeft = anim.current;
-  const shot = await captureStageSnapshotWithTimeout();
-  if (desktopLeftPaneAnim !== anim) return;
-  if (Math.abs(anim.to - anim.current) < 0.5) {
-    // 捕获期间被连点切回原样：没冻过，直接走终点收尾。
-    void settleDesktopLeftPaneAnimation(anim);
-    return;
-  }
-  if (!shot) {
-    runDesktopLeftPaneTimeline(anim);
-    return;
-  }
-  // fixed 层挂 body（#app 整页重渲染不丢），顶栏 52 以下按后端几何；
-  // z-index 压在左栏和抽屉之下（.wx-layout-animating 里抬高两者），
-  // 左栏展开时盖住图片左部，像覆盖式抽屉。原生页此刻还盖在 manager
-  // 上层，贴图和解码都发生在它底下，用户看不到过程。
-  const el = document.createElement("div");
-  el.className = "wx-stage-snapshot-freeze";
-  el.style.top = `${shot.y}px`;
-  el.style.width = `${shot.width}px`;
-  el.style.height = `${shot.height}px`;
-  const img = document.createElement("img");
-  img.alt = "";
-  img.draggable = false;
-  img.src = shot.dataUrl;
-  el.appendChild(img);
-  document.body.appendChild(el);
-  anim.layer = { el, shot, captureLeft };
-  positionStageSnapshotLayer(anim, anim.current);
-  const decoded = await Promise.race([
-    img
-      .decode()
-      .then(() => img.naturalWidth > 0)
-      .catch(() => img.naturalWidth > 0),
-    new Promise<boolean>((resolve) =>
-      setTimeout(() => resolve(false), DESKTOP_STAGE_SNAPSHOT_DECODE_TIMEOUT_MS)
-    ),
-  ]);
-  if (desktopLeftPaneAnim !== anim) {
-    el.remove();
-    return;
-  }
-  if (!decoded || Math.abs(anim.to - anim.current) < 0.5) {
-    el.remove();
-    anim.layer = null;
-    if (Math.abs(anim.to - anim.current) < 0.5) {
-      void settleDesktopLeftPaneAnimation(anim);
-    } else {
-      runDesktopLeftPaneTimeline(anim);
-    }
-    return;
-  }
-  latestStageFreezeAnimId = anim.id;
-  try {
-    await invoke<void>("set_stage_snapshot_frozen", { frozen: true });
-  } catch {
-    if (desktopLeftPaneAnim !== anim) {
-      el.remove();
-      return;
-    }
-    el.remove();
-    anim.layer = null;
-    runDesktopLeftPaneTimeline(anim);
-    return;
-  }
-  if (desktopLeftPaneAnim !== anim) {
-    // 冻结在途时被取消：取消方的 settle 可能跑在冻结前面，这里补一次
-    // settle 保底解冻（仅当没有更新的动画接管冻结时）。
-    el.remove();
-    if (latestStageFreezeAnimId === anim.id) {
-      void pushDesktopLeftPaneWidthToBackend(getDesktopLeftPaneWidth(), true);
-    }
-    return;
-  }
-  runDesktopLeftPaneTimeline(anim);
-}
-
-function applyDesktopSidebarDom(animate = false): void {
-  const target = getDesktopLeftPaneWidth();
-  const anim = desktopLeftPaneAnim;
-  if (anim) {
-    if (anim.phase === "settling") {
-      // 终点 settle 在途：只重贴终点帧，目标变化等撤图后统一处理。
-      applyDesktopSidebarWidthDom(anim.current);
-      return;
-    }
-    if (!animate && anim.to === target) {
-      // 动画中途的整页重渲染（快照回推/抽屉增删）只重贴当前帧，不打断动画。
-      applyDesktopSidebarWidthDom(anim.current);
-      return;
-    }
-    if (!animate) {
-      // 非动画路径改了目标（不该常发生）：瞬间收尾到目标并解冻。
-      finishDesktopLeftPaneAnimationInstantly();
-      return;
-    }
-    if (anim.to === target) {
-      applyDesktopSidebarWidthDom(anim.current);
-      return;
-    }
-    // 连点反向/改道：同一张截图、从当前帧接续，绝不重新捕获；
-    // 还在捕获阶段就只换目标，截图到了直接朝新目标跑。
-    anim.from = anim.current;
-    anim.to = target;
-    if (anim.phase === "running") {
-      if (anim.raf !== null) cancelAnimationFrame(anim.raf);
-      anim.raf = null;
-      if (Math.abs(anim.to - anim.current) < 0.5) {
-        void settleDesktopLeftPaneAnimation(anim);
-        return;
-      }
-      runDesktopLeftPaneTimeline(anim);
-    }
-    applyDesktopSidebarWidthDom(anim.current);
-    return;
-  }
-  const from = lastAppliedLeftPaneWidth ?? target;
-  if (
-    !animate ||
-    Math.abs(target - from) < 0.5 ||
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    applyDesktopSidebarWidthDom(target);
-    return;
-  }
-  const next: DesktopLeftPaneAnim = {
-    id: ++desktopLeftPaneAnimSeq,
-    from,
-    to: target,
-    current: from,
-    phase: "capturing",
-    contentW: from <= 0.5 || target <= 0.5 ? Math.max(from, target) : null,
-    layer: null,
-    startedAt: performance.now(),
-    duration: DESKTOP_LEFT_PANE_ANIM_MS,
-    raf: null,
-  };
-  desktopLeftPaneAnim = next;
-  // 点击立刻有反馈：按钮 active 状态、resizer 隐藏、animating 隔离先上，
-  // DOM 宽度停在起点等截图（最多 450ms 超时兜底）；动画对象已立，
-  // 调用方紧跟的 syncDesktopLeftPaneWidthToBackend(true) 会让路，
-  // 连点只改道不重复捕获。
-  applyDesktopSidebarWidthDom(from);
-  void prepareDesktopLeftPaneAnimation(next);
+function applyDesktopSidebarDom(): void {
+  applyDesktopSidebarWidthDom(getDesktopLeftPaneWidth());
 }
 
 const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
@@ -1028,8 +659,6 @@ function canShowDesktopDrawer(): boolean {
 }
 
 async function setDesktopDrawerOpen(open: boolean): Promise<void> {
-  // 抽屉开合改舞台几何，冻结图作废：先瞬间收尾解冻再切抽屉。
-  finishDesktopLeftPaneAnimationInstantly();
   desktopDrawerOpen = open;
   try {
     await invoke<void>("set_desktop_drawer_open", { open });
@@ -2324,10 +1953,6 @@ async function setModal(next: ModalMode): Promise<void> {
   const prevKind = modal.kind;
   const wasActive = prevKind !== "none";
   const isActive = next.kind !== "none";
-  if (isActive) {
-    // 弹窗打开：取消左栏冻结动画并解冻，防冻结图/隐藏原生页留在弹窗底下。
-    finishDesktopLeftPaneAnimationInstantly();
-  }
   if (next.kind !== prevKind) {
     shouldAnimateModal = isActive;
     modalOverlayScrollTop = 0;
@@ -2373,19 +1998,6 @@ async function callCommand(
   args: Record<string, unknown> = {},
   optimisticTarget: AccountKey | null = null
 ): Promise<boolean> {
-  if (
-    cmd === "switch_account" ||
-    cmd === "select_provider" ||
-    cmd === "select_group_chat" ||
-    cmd === "set_account_lightweight_chat" ||
-    cmd === "reload_account" ||
-    cmd === "remove_account" ||
-    cmd === "add_account"
-  ) {
-    // 舞台要换内容（键盘切号等绕得过左栏 pointer-events 的路径）：
-    // 先瞬间收尾左栏冻结动画并解冻，旧账号截图不许留到新舞台。
-    finishDesktopLeftPaneAnimationInstantly();
-  }
   if (busy) {
     if (cmd === "switch_account") {
       pendingSwitch = { args, optimisticTarget };
@@ -6542,7 +6154,7 @@ function render(): void {
         ${renderDesktopStageArea(snapshot, provider, isGroupsView)}
       </div>
     `;
-    applyDesktopSidebarDom(false);
+    applyDesktopSidebarDom();
   }
 
   restoreAvatarVideos(preservedAvatarVideos);
@@ -6785,8 +6397,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (pane !== "left") return;
       desktopLeftPaneLayout.leftVisible = !desktopLeftPaneLayout.leftVisible;
       saveDesktopLeftPaneLayout();
-      applyDesktopSidebarDom(true);
+      // 无动画：先发后端完整 layout，再同帧写 DOM 终态，两边错位最短。
       syncDesktopLeftPaneWidthToBackend(true);
+      applyDesktopSidebarDom();
       syncDrawerIfNeeded();
     });
   });
@@ -6804,15 +6417,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ev.stopPropagation();
       onReset();
       saveDesktopLeftPaneLayout();
-      applyDesktopSidebarDom(true);
+      // 无动画：先发后端完整 layout，再同帧写 DOM 终态，两边错位最短。
       syncDesktopLeftPaneWidthToBackend(true);
+      applyDesktopSidebarDom();
       syncDrawerIfNeeded();
     });
     el.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0 || modal.kind !== "none") return;
       ev.preventDefault();
       ev.stopPropagation();
-      cancelDesktopLeftPaneAnimation();
       el.setPointerCapture(ev.pointerId);
       el.classList.add("dragging");
       document.body.classList.add("wx-col-resizing");
@@ -6820,7 +6433,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const startWidth = desktopLeftPaneLayout.leftWidth;
       const handleMove = (mv: PointerEvent) => {
         onMove(mv.clientX - startX, startWidth);
-        applyDesktopSidebarDom(false);
+        applyDesktopSidebarDom();
         syncDesktopLeftPaneWidthToBackend(false);
       };
       const handleUp = () => {
@@ -6830,7 +6443,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         el.removeEventListener("pointerup", handleUp);
         el.removeEventListener("pointercancel", handleUp);
         saveDesktopLeftPaneLayout();
-        applyDesktopSidebarDom(false);
+        applyDesktopSidebarDom();
         syncDesktopLeftPaneWidthToBackend(true);
         syncDrawerIfNeeded();
       };
@@ -10769,8 +10382,6 @@ async function bootstrap(): Promise<void> {
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
   window.addEventListener("resize", () => {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-    // 窗口尺寸一变截图几何就作废：瞬间收尾解冻，后端按新尺寸完整 layout。
-    finishDesktopLeftPaneAnimationInstantly();
     const nextEligible = canShowDesktopDrawer();
     if (nextEligible !== lastDesktopDrawerEligible) {
       lastDesktopDrawerEligible = nextEligible;

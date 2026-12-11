@@ -5015,27 +5015,10 @@ pub struct DownloadNoticeEvent {
   pub error: Option<String>,
 }
 
-/// 左栏折叠截图冻结动画用的一帧原生舞台截图。bounds 为截图当下原生
-/// 网页在主窗口内的逻辑（CSS）像素矩形，与 apply_desktop_layout 同源
-/// 计算；图片本身按设备缩放出图，前端按此矩形贴回 DOM 即可对齐。
-/// 只在内存中以 data URL 返回，不落盘。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StageSnapshot {
-  pub data_url: String,
-  pub x: f64,
-  pub y: f64,
-  pub width: f64,
-  pub height: f64,
-}
-
-/// 桌面布局的物理像素几何（左栏 / 顶栏 / 右抽屉 / DPI）。layout 与
-/// 截图 bounds 共用这一份计算，避免两处口径漂移导致截图错位。
+/// 桌面布局的物理像素几何（左栏 / 顶栏 / 右抽屉 / DPI）。
 #[cfg(desktop)]
 struct DesktopLayoutGeometry {
   phys_size: tauri::PhysicalSize<u32>,
-  scale: f64,
-  win_w: f64,
   left_phys: u32,
   top_phys: u32,
   right_phys: u32,
@@ -5253,12 +5236,6 @@ struct InnerState {
   desktop_drawer_open: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_left_pane_width: f64,
-  /// 截图冻结动画期间被隐藏的原生舞台 webview label。带 label 而非
-  /// 纯 bool：layout 只认「冻结的正是当前 active 页」，切号/换实例后
-  /// 残留标志不会误藏新页；hide_foreground_slot / 弹窗 / 抽屉 /
-  /// settle 帧还会主动清理，见 set_stage_snapshot_frozen。
-  #[cfg_attr(not(desktop), allow(dead_code))]
-  stage_snapshot_frozen_label: Option<String>,
   global_shortcut_active: bool,
   global_shortcut_error: Option<String>,
   active_group_id: Option<String>,
@@ -5744,8 +5721,7 @@ impl SessionManager {
         modal_active: false,
         desktop_drawer_open: false,
         desktop_left_pane_width: LEFT_PANE_WIDTH,
-        stage_snapshot_frozen_label: None,
-        global_shortcut_active: false,
+            global_shortcut_active: false,
         global_shortcut_error: None,
         active_group_id: None,
         lan_sync_cancel: None,
@@ -6438,9 +6414,6 @@ impl SessionManager {
   }
 
   async fn hide_foreground_slot(&self, app: &AppHandle, next_seq: u64, locked: &mut InnerState) {
-    // 切号/选群/选服务/删号等前台变更都汇到这里：截图冻结随旧前台
-    // 一起作废，否则切回同一 warm 页时残留标志会把它藏成黑屏。
-    locked.stage_snapshot_frozen_label = None;
     locked.pending_external_auth = None;
     self.active_view_id.store(0, Ordering::SeqCst);
     if let Some(old_slot) = locked.active_slot.take() {
@@ -6516,8 +6489,7 @@ impl SessionManager {
   }
 
   /// 桌面布局几何的唯一计算点：左栏宽（钳制后）、52px 顶栏、右抽屉
-  /// （含 620px 可用宽门槛）、DPI 取整。apply_desktop_layout 与截图
-  /// bounds 都走这里，截图矩形必然等于原生页实际被 set_bounds 的矩形。
+  /// （含 620px 可用宽门槛）、DPI 取整。
   #[cfg(desktop)]
   fn desktop_layout_geometry(
     app: &AppHandle,
@@ -6551,8 +6523,6 @@ impl SessionManager {
     let wv_height_phys = phys_size.height.saturating_sub(top_phys);
     Some(DesktopLayoutGeometry {
       phys_size,
-      scale,
-      win_w,
       left_phys,
       top_phys,
       right_phys,
@@ -6562,7 +6532,7 @@ impl SessionManager {
 
   /// 当前应占原生舞台的已提交账号页 label。外部成员、轻量直聊
   /// （uses_native_direct_stage）、Hark 等浏览器登录、未 committed
-  /// （loading）都不是原生舞台，返回 None。layout 与截图冻结共用。
+  /// （loading）都不是原生舞台，返回 None。
   #[cfg(desktop)]
   fn active_committed_stage_label(locked: &InnerState) -> Option<String> {
     locked.active_slot.as_ref().and_then(|slot| {
@@ -6587,49 +6557,12 @@ impl SessionManager {
     })
   }
 
-  /// 截图冻结是否正作用于给定的 active 页。标志带 label：残留标志
-  /// 指向别的页（已切号/换实例）时不生效，新页照常显示。
-  #[cfg(desktop)]
-  fn stage_snapshot_frozen_for(locked: &InnerState, active_label: Option<&String>) -> bool {
-    active_label.is_some()
-      && locked.stage_snapshot_frozen_label.as_deref() == active_label.map(String::as_str)
-  }
-
-  /// 可截图的可见原生舞台：无弹窗、不在群聊、已提交且已出画
-  /// （paint_ready）、未被冻结、舞台矩形非空。任一不满足返回 None，
-  /// 前端走无截图的旧动画/直切路径。
-  #[cfg(windows)]
-  fn visible_stage_snapshot_target(
-    app: &AppHandle,
-    locked: &InnerState,
-  ) -> Option<(String, DesktopLayoutGeometry)> {
-    if locked.modal_active || locked.active_group_id.is_some() {
-      return None;
-    }
-    let label = Self::active_committed_stage_label(locked)?;
-    if Self::stage_snapshot_frozen_for(locked, Some(&label)) {
-      return None;
-    }
-    if !locked
-      .warm_pool
-      .values()
-      .any(|e| e.webview_label == label && e.paint_ready)
-    {
-      return None;
-    }
-    let geometry = Self::desktop_layout_geometry(app, locked)?;
-    if geometry.right_phys <= 1 || geometry.wv_height_phys <= 1 {
-      return None;
-    }
-    Some((label, geometry))
-  }
-
   #[cfg(desktop)]
   fn apply_desktop_layout_locked(app: &AppHandle, locked: &InnerState) {
-    Self::apply_desktop_layout_locked_inner(app, locked, false, None);
+    Self::apply_desktop_layout_locked_inner(app, locked, false);
   }
 
-  // bounds_only：左栏折叠动画/拖拽的中间帧专用。只挪当前可见的原生网页，
+  // bounds_only：左栏拖拽中间帧专用。只挪当前可见的原生网页，
   // 跳过 manager 全窗 set_bounds、warm 池逐个 hide、show/raise 和每次
   // set_right_webview_input_frozen 的 eval——那些在逐帧调用时纯属浪费，
   // 终点帧（settle）会走一次完整 layout 兜底。
@@ -6638,48 +6571,18 @@ impl SessionManager {
     app: &AppHandle,
     locked: &InnerState,
     bounds_only: bool,
-    slide_base_width: Option<f64>,
   ) {
     let Some(geometry) = Self::desktop_layout_geometry(app, locked) else {
       return;
     };
     let DesktopLayoutGeometry {
       phys_size,
-      scale,
-      win_w,
       left_phys,
       top_phys,
       right_phys,
       wv_height_phys,
     } = geometry;
-    // 覆盖式滑动帧：网页宽度固定为 slide_base（动画中左栏最窄）时的舞台宽，
-    // 逐帧只改 x。x+宽可超出窗口右侧，子窗口超出父窗口部分由系统裁剪；
-    // 终点 settle 帧不带 slide_base，走完整 layout 一次 resize 到位。
-    let slide_right_phys = slide_base_width.map(|base| {
-      let base_w = if base.is_finite() {
-        base.clamp(0.0, (win_w - 320.0).max(0.0))
-      } else {
-        0.0
-      };
-      let base_phys = ((base_w * scale).round().max(0.0) as u32).min(phys_size.width);
-      let base_drawer = if locked.desktop_drawer_open && (win_w - base_w) >= 620.0 {
-        ((DESKTOP_RIGHT_DRAWER_WIDTH * scale).round().max(0.0) as u32)
-          .min(phys_size.width.saturating_sub(base_phys))
-      } else {
-        0
-      };
-      phys_size
-        .width
-        .saturating_sub(base_phys)
-        .saturating_sub(base_drawer)
-    });
-
     let active_committed_label = Self::active_committed_stage_label(locked);
-    // 截图冻结动画中：active 原生页保持隐藏（前端 DOM 截图在动），
-    // 任何 layout 都不得把它 show 回来或挪去离屏保活；其余群
-    // worker 的离屏/垫后保活不受影响。终点 settle / 显式解冻清理。
-    let snapshot_frozen = Self::stage_snapshot_frozen_for(locked, active_committed_label.as_ref());
-
     let active_loading_label = locked.active_slot.as_ref().and_then(|slot| {
       if !slot.committed {
         locked
@@ -6707,12 +6610,12 @@ impl SessionManager {
 
     if bounds_only && !stage_loading_behind && !group_work_behind {
       if let Some(active_label) = &active_committed_label {
-        if !snapshot_frozen && !locked.modal_active && right_phys > 1 && wv_height_phys > 1 {
+        if !locked.modal_active && right_phys > 1 && wv_height_phys > 1 {
           if let Some(acc_wv) = app.get_webview(active_label) {
             let _ = acc_wv.set_bounds(tauri::Rect {
               position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
               size: tauri::PhysicalSize::new(
-                slide_right_phys.unwrap_or(right_phys),
+                right_phys,
                 wv_height_phys,
               )
               .into(),
@@ -6733,19 +6636,12 @@ impl SessionManager {
     }
 
     for entry in locked.warm_pool.values() {
-      // 冻结的 active 页即使同时是在飞的群成员也不许离屏 show：
-      // 动画只有一两百毫秒，隐藏的节流可忽略，show 回来却会穿帮。
-      let is_snapshot_frozen =
-        snapshot_frozen && Some(&entry.webview_label) == active_committed_label.as_ref();
-      let keep_visible = !is_snapshot_frozen
-        && (Some(&entry.webview_label) == active_committed_label.as_ref()
-          || (stage_loading_behind
-            && Some(&entry.webview_label) == active_loading_label.as_ref()));
-      let keep_group_behind = !is_snapshot_frozen
-        && group_work_behind
+      let keep_visible = Some(&entry.webview_label) == active_committed_label.as_ref()
+        || (stage_loading_behind
+          && Some(&entry.webview_label) == active_loading_label.as_ref());
+      let keep_group_behind = group_work_behind
         && locked.in_flight_group_members.contains_key(&entry.account_key);
-      let keep_group_offscreen_win = !is_snapshot_frozen
-        && !keep_visible
+      let keep_group_offscreen_win = !keep_visible
         && group_work_offscreen_win
         && locked.in_flight_group_members.contains_key(&entry.account_key);
       if keep_group_behind {
@@ -6783,14 +6679,7 @@ impl SessionManager {
 
     if let Some(active_label) = active_committed_label {
       if let Some(acc_wv) = app.get_webview(&active_label) {
-        if snapshot_frozen {
-          // 截图在前端 DOM 里动画：原生页只许保持隐藏，不动 bounds、
-          // 不发 input-frozen eval；manager 提到前面承接画面。
-          let _ = acc_wv.hide();
-          if let Some(mgr_wv) = app.get_webview("manager") {
-            platform::raise_desktop_webview_to_front(&mgr_wv);
-          }
-        } else if locked.modal_active || right_phys <= 1 || wv_height_phys <= 1 {
+        if locked.modal_active || right_phys <= 1 || wv_height_phys <= 1 {
           let _ = acc_wv.hide();
           Self::set_right_webview_input_frozen(&acc_wv, locked.modal_active);
           if locked.modal_active {
@@ -12504,9 +12393,6 @@ impl SessionManager {
     active: bool,
   ) -> Result<ManagerSnapshot, String> {
     let mut locked = self.inner.lock().await;
-    // 弹窗开/关都作废截图冻结：开时原生页本就该藏，关时若还留着
-    // 标志，同一页会被继续藏成黑屏。
-    locked.stage_snapshot_frozen_label = None;
     locked.modal_active = active;
     #[cfg(desktop)]
     Self::apply_desktop_layout_locked(app, &locked);
@@ -12521,8 +12407,6 @@ impl SessionManager {
     open: bool,
   ) -> Result<(), String> {
     let mut locked = self.inner.lock().await;
-    // 抽屉开合改变舞台宽，截图矩形随即过期，冻结一并作废。
-    locked.stage_snapshot_frozen_label = None;
     locked.desktop_drawer_open = open;
     #[cfg(desktop)]
     Self::apply_desktop_layout_locked(app, &locked);
@@ -12536,7 +12420,6 @@ impl SessionManager {
     app: &AppHandle,
     width: f64,
     settle: bool,
-    slide_base_width: Option<f64>,
   ) -> Result<(), String> {
     let clamped = if width.is_finite() {
       width.clamp(0.0, 560.0)
@@ -12544,134 +12427,16 @@ impl SessionManager {
       LEFT_PANE_WIDTH
     };
     let mut locked = self.inner.lock().await;
-    if settle {
-      // 终点帧先解冻再完整 layout：原生页一次 resize 到位并 show，
-      // 前端随后撤掉 DOM 截图，不需要再单独调解冻。
-      locked.stage_snapshot_frozen_label = None;
-    }
-    // 中间帧同宽直接跳过；终点帧（settle）即使同宽也要跑一次完整 layout，
-    // 把动画期间跳过的 warm/离屏/焦点状态对齐。
+    // 拖拽中间帧同宽直接跳过；终点帧（settle，含折叠/展开无动画
+    // 切换）即使同宽也要跑一次完整 layout，对齐 warm/离屏/焦点状态。
     if !settle && (locked.desktop_left_pane_width - clamped).abs() < 0.5 {
       return Ok(());
     }
     locked.desktop_left_pane_width = clamped;
     #[cfg(desktop)]
-    Self::apply_desktop_layout_locked_inner(
-      app,
-      &locked,
-      !settle,
-      if settle { None } else { slide_base_width },
-    );
+    Self::apply_desktop_layout_locked_inner(app, &locked, !settle);
     #[cfg(not(desktop))]
     let _ = app;
-    Ok(())
-  }
-
-  /// 截当前可见原生舞台一帧，供左栏折叠截图冻结动画。无可见原生页
-  /// （群聊/轻量/弹窗/未 committed/外部/loading）、非 Windows、
-  /// 捕获失败或超时一律 Ok(None)，前端回退旧路径，绝不 Err 卡动画。
-  pub async fn capture_active_stage_snapshot(
-    &self,
-    app: &AppHandle,
-  ) -> Result<Option<StageSnapshot>, String> {
-    #[cfg(windows)]
-    {
-      // 锁内只定目标与几何，CDP 捕获放锁外等（上限 400ms），期间
-      // 切号/layout 不被截图堵住；回来再核对目标没变，变了就弃帧。
-      let target = {
-        let locked = self.inner.lock().await;
-        Self::visible_stage_snapshot_target(app, &locked)
-      };
-      let Some((label, geometry)) = target else {
-        return Ok(None);
-      };
-      let Some(webview) = app.get_webview(&label) else {
-        return Ok(None);
-      };
-      let Some(data_url) = platform::capture_windows_webview_jpeg_data_url(&webview).await
-      else {
-        return Ok(None);
-      };
-      let current = {
-        let locked = self.inner.lock().await;
-        Self::visible_stage_snapshot_target(app, &locked)
-      };
-      let Some((current_label, current)) = current else {
-        return Ok(None);
-      };
-      // 捕获期间切了号、开了弹窗或窗口/左栏几何变了：这帧贴上去
-      // 必然错位或串页，弃掉让前端回退。
-      if current_label != label
-        || current.phys_size.width != geometry.phys_size.width
-        || current.phys_size.height != geometry.phys_size.height
-        || current.scale != geometry.scale
-        || current.left_phys != geometry.left_phys
-        || current.top_phys != geometry.top_phys
-        || current.right_phys != geometry.right_phys
-        || current.wv_height_phys != geometry.wv_height_phys
-      {
-        return Ok(None);
-      }
-      // 逻辑（CSS）像素从实际 set_bounds 的物理矩形反算，含 DPI 取整，
-      // 不用钳制前的左栏宽另猜。
-      Ok(Some(StageSnapshot {
-        data_url,
-        x: (geometry.left_phys as f64) / geometry.scale,
-        y: (geometry.top_phys as f64) / geometry.scale,
-        width: (geometry.right_phys as f64) / geometry.scale,
-        height: (geometry.wv_height_phys as f64) / geometry.scale,
-      }))
-    }
-    #[cfg(not(windows))]
-    {
-      let _ = app;
-      Ok(None)
-    }
-  }
-
-  /// 截图冻结开关。frozen=true：记住当前 active 原生页 label 并立即
-  /// 隐藏它，动画期间 apply_desktop_layout 不会把该页 show 回来
-  /// （其余群离屏 worker 不受影响）；没有可见原生页时不留标志。
-  /// frozen=false：清标志并完整 layout。正常终点走
-  /// set_desktop_left_pane_width(settle=true) 一气呵成，这里是前端
-  /// 取消动画/异常时的显式解冻。残留清理另见 hide_foreground_slot
-  /// （切号/选群/选服务）、set_modal_active、set_desktop_drawer_open。
-  pub async fn set_stage_snapshot_frozen(
-    &self,
-    app: &AppHandle,
-    frozen: bool,
-  ) -> Result<(), String> {
-    let mut locked = self.inner.lock().await;
-    if frozen {
-      #[cfg(desktop)]
-      {
-        let label = if locked.modal_active || locked.active_group_id.is_some() {
-          None
-        } else {
-          Self::active_committed_stage_label(&locked)
-        };
-        match label {
-          Some(label) => {
-            locked.stage_snapshot_frozen_label = Some(label.clone());
-            if let Some(acc_wv) = app.get_webview(&label) {
-              let _ = acc_wv.hide();
-            }
-            if let Some(mgr_wv) = app.get_webview("manager") {
-              platform::raise_desktop_webview_to_front(&mgr_wv);
-            }
-          }
-          None => locked.stage_snapshot_frozen_label = None,
-        }
-      }
-      #[cfg(not(desktop))]
-      let _ = app;
-    } else {
-      locked.stage_snapshot_frozen_label = None;
-      #[cfg(desktop)]
-      Self::apply_desktop_layout_locked(app, &locked);
-      #[cfg(not(desktop))]
-      let _ = app;
-    }
     Ok(())
   }
 

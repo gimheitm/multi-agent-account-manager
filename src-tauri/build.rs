@@ -25,8 +25,6 @@ const APP_COMMANDS: &[&str] = &[
   "reveal_downloaded_file",
   "switch_account",
   "prewarm_account",
-  "capture_active_stage_snapshot",
-  "set_stage_snapshot_frozen",
   "set_modal_active",
   "open_official_site",
   "resolve_uuid_conflict",
