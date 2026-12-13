@@ -1,6 +1,8 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
-  now_ms, AccountRecord, DirectChatRecord, ExternalAgentRecord, GroupChatRecord,
+  chat_message_activity_ms, group_chat_activity_ms, now_ms, sanitize_group_media,
+  sanitize_group_tombstones, AccountRecord, DirectChatRecord, ExternalAgentRecord,
+  GroupChatMessage, GroupChatRecord, GroupDeletionTombstone, GroupReplyStatus,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -48,10 +50,21 @@ pub struct SyncBundlePayload {
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
   pub direct_chats: Vec<DirectChatRecord>,
+  /// 删群墓碑。旧版包没有此字段（默认空），旧版读新包会忽略它；
+  /// 按账号子集导出的包不带墓碑，子集分享不该删接收方的群。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deleted_group_tombstones: Vec<GroupDeletionTombstone>,
 }
+
+/// 同步包内嵌 data URL 媒体总量上限：加密包 16MiB 上限下明文约 12MB，
+/// 本地群媒体总量上限（16MB）整包塞进去会让同步整体失败，所以打包时
+/// 按消息新旧只带最近的一部分；没带上的图仍在本机，对方已有副本也不会
+/// 被无图版本盖掉（同戳合并按完整度裁决）。远程链接不占体积，始终带。
+pub const SYNC_DATA_MEDIA_BUDGET_BYTES: usize = 7_000_000;
 
 /// 同步包内容指纹：剔除导出时间与易变字段（额度/Cookie 到期/登录态时间戳/Cookie 剩余寿命），
 /// 自动同步靠它判断本地内容是否真的变了，避免探针噪声触发整包上传。
+/// 其余字段整包序列化入指纹，消息更新戳/元数据戳/清空水位/墓碑的变化都能被感知。
 pub fn sync_payload_fingerprint(payload: &SyncBundlePayload) -> String {
   let mut normalized = payload.clone();
   normalized.exported_at_ms = 0;
@@ -76,6 +89,217 @@ pub fn sync_payload_fingerprint(payload: &SyncBundlePayload) -> String {
   let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
   let digest = Sha256::digest(&bytes);
   digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn message_status_rank(status: GroupReplyStatus) -> u8 {
+  match status {
+    GroupReplyStatus::Done => 5,
+    GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth => 4,
+    GroupReplyStatus::WaitingApproval => 3,
+    GroupReplyStatus::Streaming => 2,
+    GroupReplyStatus::Sending => 1,
+    GroupReplyStatus::Queued => 0,
+  }
+}
+
+/// 无时间戳可比时的消息完整度：有产出的终态优先，其次有产出、状态阶段、
+/// 正文与媒体多少。元组字典序即裁决顺序，两台机器算出的结果一致。
+fn message_completeness(
+  msg: &GroupChatMessage,
+) -> (bool, bool, u8, usize, usize, usize, bool, bool) {
+  let has_payload = !msg.content.trim().is_empty() || !msg.media.is_empty();
+  (
+    msg.status == GroupReplyStatus::Done && has_payload,
+    has_payload,
+    message_status_rank(msg.status),
+    msg.content.len(),
+    msg.media.len(),
+    msg.media.iter().map(|att| att.url.len()).sum(),
+    msg.pending_approval.is_some(),
+    msg.error.is_some(),
+  )
+}
+
+/// 同 id 消息二选一：更新戳不同取新（旧版 0 视为最旧，所以升级后重试的
+/// 排队消息不会被旧失败记录盖回）；同戳（含两边都无戳）按完整度；
+/// 再平就按序列化文本定序，保证两台机器收敛到同一份、不来回翻。
+fn incoming_message_wins(local: &GroupChatMessage, incoming: &GroupChatMessage) -> bool {
+  if incoming.updated_at_ms != local.updated_at_ms {
+    return incoming.updated_at_ms > local.updated_at_ms;
+  }
+  let local_score = message_completeness(local);
+  let incoming_score = message_completeness(incoming);
+  if incoming_score != local_score {
+    return incoming_score > local_score;
+  }
+  serde_json::to_string(incoming).unwrap_or_default()
+    > serde_json::to_string(local).unwrap_or_default()
+}
+
+/// 合并一组消息：新 id 加入、已有 id 按 incoming_message_wins 更新，
+/// 套清空水位（活动时间不晚于水位的丢弃，0 = 无水位），按创建时间稳定排序后
+/// 只保留最近 limit 条。群聊与单聊共用。
+pub fn merge_chat_messages(
+  existing: &mut Vec<GroupChatMessage>,
+  incoming: Vec<GroupChatMessage>,
+  messages_cleared_at_ms: u64,
+  limit: usize,
+) {
+  for msg in incoming {
+    if msg.id.trim().is_empty() {
+      continue;
+    }
+    if let Some(local) = existing.iter_mut().find(|m| m.id == msg.id) {
+      if incoming_message_wins(local, &msg) {
+        *local = msg;
+      }
+    } else {
+      existing.push(msg);
+    }
+  }
+  if messages_cleared_at_ms > 0 {
+    existing.retain(|m| chat_message_activity_ms(m) > messages_cleared_at_ms);
+  }
+  existing.sort_by_key(|m| m.created_at_ms);
+  if existing.len() > limit {
+    let excess = existing.len() - limit;
+    existing.drain(..excess);
+  }
+}
+
+/// 合并一个已有群：元数据按用户编辑戳整组取新，消息逐条合并，清空水位取晚者。
+/// 调用方先过滤 incoming 的无效成员/角色。线程绑定各机保留自己的（只按最终
+/// 成员名单修剪）：绑定是自动写入的，跟元数据一起取新会让旧群名借发消息盖掉改名，
+/// 并集又会让已重置的绑定复活，所以已有群不导入对方绑定。
+pub fn merge_group_chat(existing: &mut GroupChatRecord, mut incoming: GroupChatRecord) {
+  if incoming.created_at_ms > 0
+    && (existing.created_at_ms == 0 || incoming.created_at_ms < existing.created_at_ms)
+  {
+    existing.created_at_ms = incoming.created_at_ms;
+  }
+
+  if incoming.metadata_updated_at_ms > existing.metadata_updated_at_ms
+    && !incoming.members.is_empty()
+  {
+    if !incoming.name.trim().is_empty() {
+      existing.name = incoming.name.trim().chars().take(32).collect();
+    }
+    existing.members = incoming.members;
+    existing.shared_context = incoming.shared_context.trim().chars().take(8000).collect();
+    incoming.shared_skills.truncate(30);
+    existing.shared_skills = incoming.shared_skills;
+    let mut roles = Vec::new();
+    for role in incoming.member_roles {
+      if existing.members.contains(&role.member)
+        && !roles
+          .iter()
+          .any(|r: &crate::storage::GroupMemberRole| r.member == role.member)
+      {
+        roles.push(role);
+      }
+    }
+    existing.member_roles = roles;
+    existing.workflow_mode = incoming.workflow_mode;
+    existing.max_relay_hops = incoming.max_relay_hops.clamp(1, 3);
+    existing.metadata_updated_at_ms = incoming.metadata_updated_at_ms;
+  } else if incoming.metadata_updated_at_ms == 0 && existing.metadata_updated_at_ms == 0 {
+    // 两边都是旧版数据、无从判断谁新：保持旧的保守并集（不删成员/技能、
+    // 上下文只补空；群名/角色/模式要等任一台在新版里编辑过才开始传播）。
+    for member in incoming.members {
+      if !existing.members.contains(&member) {
+        existing.members.push(member);
+      }
+    }
+    if existing.shared_context.trim().is_empty() && !incoming.shared_context.trim().is_empty() {
+      existing.shared_context = incoming.shared_context;
+    }
+    for skill in incoming.shared_skills {
+      if existing.shared_skills.len() < 30
+        && !existing.shared_skills.iter().any(|s| s.id == skill.id)
+      {
+        existing.shared_skills.push(skill);
+      }
+    }
+  }
+  // incoming 元数据更旧或同戳：整组不动，避免旧包把已删成员/技能并回来。
+
+  existing
+    .member_roles
+    .retain(|r| existing.members.contains(&r.member));
+  existing
+    .thread_bindings
+    .retain(|tb| existing.members.contains(&tb.member));
+  existing.messages_cleared_at_ms = existing
+    .messages_cleared_at_ms
+    .max(incoming.messages_cleared_at_ms);
+  for msg in &mut incoming.messages {
+    msg.media = sanitize_group_media(std::mem::take(&mut msg.media));
+  }
+  merge_chat_messages(
+    &mut existing.messages,
+    incoming.messages,
+    existing.messages_cleared_at_ms,
+    120,
+  );
+}
+
+/// 墓碑并集：同 id 取最晚删除时间并清洗过期/无效条目。
+pub fn merge_group_tombstones(
+  mut local: Vec<GroupDeletionTombstone>,
+  incoming: Vec<GroupDeletionTombstone>,
+  now: u64,
+) -> Vec<GroupDeletionTombstone> {
+  local.extend(incoming);
+  sanitize_group_tombstones(local, now)
+}
+
+/// 群是否被墓碑覆盖：删除之后又有活动（改名/发消息/清空/绑定更新）的群不删。
+pub fn group_covered_by_tombstone(
+  group: &GroupChatRecord,
+  tombstones: &[GroupDeletionTombstone],
+) -> bool {
+  tombstones
+    .iter()
+    .any(|t| t.id == group.id && group_chat_activity_ms(group) <= t.deleted_at_ms)
+}
+
+/// 打包前套 data URL 总量上限（群聊+单聊一起算，最新消息优先）。
+/// 只改同步包副本，不动本机存储。
+pub fn trim_sync_payload_data_media(payload: &mut SyncBundlePayload) {
+  let mut order: Vec<(u64, String, bool, usize, usize)> = Vec::new();
+  for (ci, group) in payload.group_chats.iter().enumerate() {
+    for (mi, msg) in group.messages.iter().enumerate() {
+      if msg.media.iter().any(|att| att.url.starts_with("data:")) {
+        order.push((msg.created_at_ms, msg.id.clone(), true, ci, mi));
+      }
+    }
+  }
+  for (ci, chat) in payload.direct_chats.iter().enumerate() {
+    for (mi, msg) in chat.messages.iter().enumerate() {
+      if msg.media.iter().any(|att| att.url.starts_with("data:")) {
+        order.push((msg.created_at_ms, msg.id.clone(), false, ci, mi));
+      }
+    }
+  }
+  order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+  let mut remaining = SYNC_DATA_MEDIA_BUDGET_BYTES;
+  for (_, _, is_group, ci, mi) in order {
+    let msg = if is_group {
+      &mut payload.group_chats[ci].messages[mi]
+    } else {
+      &mut payload.direct_chats[ci].messages[mi]
+    };
+    msg.media.retain(|att| {
+      if !att.url.starts_with("data:") {
+        true
+      } else if att.url.len() <= remaining {
+        remaining -= att.url.len();
+        true
+      } else {
+        false
+      }
+    });
+  }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1303,7 +1527,61 @@ pub async fn download_webdav_bundle(
 mod tests {
   use super::*;
   use crate::providers::ProviderId;
-  use crate::storage::{AccountRecord, AuthState};
+  use crate::storage::{
+    AccountKey, AccountRecord, AuthState, GroupMediaAttachment, GroupMemberRole,
+    GroupThreadBinding, GroupWorkflowMode,
+  };
+
+  fn test_key(n: u32) -> AccountKey {
+    AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: format!("00000000-0000-4000-8000-{n:012}"),
+    }
+  }
+
+  fn test_msg(
+    id: &str,
+    created_at_ms: u64,
+    status: GroupReplyStatus,
+    content: &str,
+    updated_at_ms: u64,
+  ) -> GroupChatMessage {
+    GroupChatMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      sender: None,
+      sender_name: "成员".to_string(),
+      content: content.to_string(),
+      created_at_ms,
+      status,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      updated_at_ms,
+    }
+  }
+
+  fn test_group(id: &str, metadata_updated_at_ms: u64) -> GroupChatRecord {
+    GroupChatRecord {
+      id: id.to_string(),
+      name: "群".to_string(),
+      members: vec![test_key(1)],
+      created_at_ms: 100,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      thread_bindings: Vec::new(),
+      metadata_updated_at_ms,
+      messages_cleared_at_ms: 0,
+    }
+  }
 
   #[test]
   fn encrypt_decrypt_roundtrip_and_wrong_passphrase() {
@@ -1349,6 +1627,7 @@ mod tests {
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
@@ -1386,6 +1665,7 @@ mod tests {
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
     };
     let mut later = base.clone();
     later.exported_at_ms = 999;
@@ -1412,5 +1692,273 @@ mod tests {
       sync_payload_fingerprint(&base),
       sync_payload_fingerprint(&changed)
     );
+  }
+
+  #[test]
+  fn merge_messages_updates_existing_by_stamp_then_completeness() {
+    // 排队中同步过去、对方完成后同步回来：新戳的终态更新已有消息。
+    let mut local = vec![test_msg("m1", 100, GroupReplyStatus::Queued, "", 100)];
+    merge_chat_messages(
+      &mut local,
+      vec![test_msg("m1", 100, GroupReplyStatus::Done, "答完了", 200)],
+      0,
+      120,
+    );
+    assert_eq!(local[0].status, GroupReplyStatus::Done);
+    assert_eq!(local[0].content, "答完了");
+
+    // 旧包的排队版不能把已完成打回去。
+    merge_chat_messages(
+      &mut local,
+      vec![test_msg("m1", 100, GroupReplyStatus::Queued, "", 100)],
+      0,
+      120,
+    );
+    assert_eq!(local[0].status, GroupReplyStatus::Done);
+
+    // 两边都无戳（旧版数据）：有产出的终态胜过排队/空失败。
+    let mut legacy = vec![test_msg("m1", 100, GroupReplyStatus::Queued, "", 0)];
+    merge_chat_messages(
+      &mut legacy,
+      vec![test_msg("m1", 100, GroupReplyStatus::Done, "旧版答完", 0)],
+      0,
+      120,
+    );
+    assert_eq!(legacy[0].content, "旧版答完");
+    let mut failed = test_msg("m1", 100, GroupReplyStatus::Error, "", 0);
+    failed.error = Some("上次应用退出时未完成生成".to_string());
+    merge_chat_messages(&mut legacy, vec![failed], 0, 120);
+    assert_eq!(legacy[0].status, GroupReplyStatus::Done);
+
+    // 升级后重试旧失败消息：有戳的排队胜过无戳失败，不被盖回。
+    let mut retried = vec![test_msg("m1", 100, GroupReplyStatus::Queued, "", 500)];
+    let mut old_failed = test_msg("m1", 100, GroupReplyStatus::Error, "", 0);
+    old_failed.error = Some("旧失败".to_string());
+    merge_chat_messages(&mut retried, vec![old_failed], 0, 120);
+    assert_eq!(retried[0].status, GroupReplyStatus::Queued);
+
+    // 同戳时带媒体的完整版胜过同步包裁掉媒体的版本（两个方向都收敛）。
+    let image = GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: "data:image/png;base64,AAAA".to_string(),
+      mime_type: None,
+      name: None,
+    };
+    let mut with_media = test_msg("m1", 100, GroupReplyStatus::Done, "图", 200);
+    with_media.media = vec![image];
+    let mut local = vec![with_media.clone()];
+    merge_chat_messages(
+      &mut local,
+      vec![test_msg("m1", 100, GroupReplyStatus::Done, "图", 200)],
+      0,
+      120,
+    );
+    assert_eq!(local[0].media.len(), 1);
+    let mut local = vec![test_msg("m1", 100, GroupReplyStatus::Done, "图", 200)];
+    merge_chat_messages(&mut local, vec![with_media], 0, 120);
+    assert_eq!(local[0].media.len(), 1);
+  }
+
+  #[test]
+  fn merge_messages_cleared_watermark_keeps_later_activity() {
+    let mut local = vec![
+      test_msg("m-old", 100, GroupReplyStatus::Done, "清空前的", 100),
+      test_msg("m-inflight", 110, GroupReplyStatus::Done, "清空后完成的", 300),
+    ];
+    merge_chat_messages(
+      &mut local,
+      vec![
+        test_msg("m-old", 100, GroupReplyStatus::Done, "清空前的", 100),
+        test_msg("m-new", 400, GroupReplyStatus::Done, "新消息", 400),
+      ],
+      200,
+      120,
+    );
+    let ids: Vec<&str> = local.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["m-inflight", "m-new"]);
+  }
+
+  #[test]
+  fn merge_group_metadata_lww_legacy_union_and_binding_prune() {
+    let mut local = test_group("g1", 100);
+    local.name = "旧名".to_string();
+    local.members = vec![test_key(1), test_key(2)];
+    local.thread_bindings = vec![
+      GroupThreadBinding {
+        member: test_key(1),
+        thread_url: "https://example.com/1".to_string(),
+        updated_at_ms: 100,
+      },
+      GroupThreadBinding {
+        member: test_key(2),
+        thread_url: "https://example.com/2".to_string(),
+        updated_at_ms: 100,
+      },
+    ];
+    local.messages = vec![test_msg("m1", 100, GroupReplyStatus::Queued, "", 100)];
+
+    let mut incoming = test_group("g1", 200);
+    incoming.name = "新名".to_string();
+    incoming.members = vec![test_key(1)];
+    incoming.shared_context = "新上下文".to_string();
+    incoming.member_roles = vec![GroupMemberRole {
+      member: test_key(1),
+      role: "主答".to_string(),
+    }];
+    incoming.workflow_mode = GroupWorkflowMode::Review;
+    incoming.max_relay_hops = 3;
+    incoming.messages = vec![test_msg("m1", 100, GroupReplyStatus::Done, "答完", 300)];
+    merge_group_chat(&mut local, incoming);
+    assert_eq!(local.name, "新名");
+    assert_eq!(local.members, vec![test_key(1)]);
+    assert_eq!(local.shared_context, "新上下文");
+    assert_eq!(local.member_roles.len(), 1);
+    assert_eq!(local.workflow_mode, GroupWorkflowMode::Review);
+    assert_eq!(local.max_relay_hops, 3);
+    assert_eq!(local.metadata_updated_at_ms, 200);
+    // 本机绑定保留，只修剪已移出成员的那条。
+    assert_eq!(local.thread_bindings.len(), 1);
+    assert_eq!(local.thread_bindings[0].member, test_key(1));
+    assert_eq!(local.messages[0].status, GroupReplyStatus::Done);
+
+    // 更旧的元数据整组不动：已删成员不被旧包并回来。
+    let mut stale = test_group("g1", 50);
+    stale.name = "更旧的名".to_string();
+    stale.members = vec![test_key(1), test_key(2)];
+    merge_group_chat(&mut local, stale);
+    assert_eq!(local.name, "新名");
+    assert_eq!(local.members, vec![test_key(1)]);
+
+    // 两边无戳：保守并集，成员合并、群名保留本机。
+    let mut legacy_local = test_group("g1", 0);
+    legacy_local.name = "本机名".to_string();
+    let mut legacy_incoming = test_group("g1", 0);
+    legacy_incoming.name = "对方名".to_string();
+    legacy_incoming.members = vec![test_key(1), test_key(2)];
+    legacy_incoming.shared_context = "对方上下文".to_string();
+    merge_group_chat(&mut legacy_local, legacy_incoming);
+    assert_eq!(legacy_local.name, "本机名");
+    assert_eq!(legacy_local.members.len(), 2);
+    assert_eq!(legacy_local.shared_context, "对方上下文");
+  }
+
+  #[test]
+  fn tombstone_only_covers_groups_without_later_activity() {
+    let tombstones = vec![GroupDeletionTombstone {
+      id: "g1".to_string(),
+      deleted_at_ms: 500,
+    }];
+    let mut group = test_group("g1", 100);
+    group.messages = vec![test_msg("m1", 100, GroupReplyStatus::Done, "旧", 200)];
+    assert!(group_covered_by_tombstone(&group, &tombstones));
+
+    // 删除之后另一台又发过消息：不删。
+    group
+      .messages
+      .push(test_msg("m2", 600, GroupReplyStatus::Done, "删除后发的", 600));
+    assert!(!group_covered_by_tombstone(&group, &tombstones));
+
+    // 删除之后改过名（元数据戳更新）：不删。
+    let renamed = test_group("g1", 600);
+    assert!(!group_covered_by_tombstone(&renamed, &tombstones));
+  }
+
+  #[test]
+  fn fingerprint_senses_message_metadata_clear_and_tombstone_changes() {
+    let mut base = SyncBundlePayload {
+      schema_version: 1,
+      exported_at_ms: 100,
+      source_platform: "windows".to_string(),
+      accounts: Vec::new(),
+      account_cookies: BTreeMap::new(),
+      group_chats: vec![test_group("g1", 100)],
+      external_agents: Vec::new(),
+      direct_chats: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
+    };
+    base.group_chats[0].messages =
+      vec![test_msg("m1", 100, GroupReplyStatus::Queued, "", 100)];
+    let base_fp = sync_payload_fingerprint(&base);
+
+    let mut done = base.clone();
+    done.group_chats[0].messages[0].status = GroupReplyStatus::Done;
+    done.group_chats[0].messages[0].content = "答完".to_string();
+    done.group_chats[0].messages[0].updated_at_ms = 200;
+    assert_ne!(base_fp, sync_payload_fingerprint(&done));
+
+    let mut renamed = base.clone();
+    renamed.group_chats[0].name = "新名".to_string();
+    renamed.group_chats[0].metadata_updated_at_ms = 200;
+    assert_ne!(base_fp, sync_payload_fingerprint(&renamed));
+
+    let mut cleared = base.clone();
+    cleared.group_chats[0].messages.clear();
+    cleared.group_chats[0].messages_cleared_at_ms = 200;
+    assert_ne!(base_fp, sync_payload_fingerprint(&cleared));
+
+    let mut deleted = base.clone();
+    deleted.group_chats.clear();
+    deleted.deleted_group_tombstones = vec![GroupDeletionTombstone {
+      id: "g1".to_string(),
+      deleted_at_ms: 200,
+    }];
+    assert_ne!(base_fp, sync_payload_fingerprint(&deleted));
+  }
+
+  #[test]
+  fn sync_payload_data_media_budget_keeps_newest_and_remote() {
+    let data_att = |bytes: usize| GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: format!("data:image/png;base64,{}", "A".repeat(bytes)),
+      mime_type: None,
+      name: None,
+    };
+    let mut group = test_group("g1", 100);
+    let mut old_msg = test_msg("m-old", 100, GroupReplyStatus::Done, "旧图", 100);
+    old_msg.media = vec![
+      data_att(5_000_000),
+      GroupMediaAttachment {
+        kind: "image".to_string(),
+        url: "https://example.com/keep.png".to_string(),
+        mime_type: None,
+        name: None,
+      },
+    ];
+    let mut new_msg = test_msg("m-new", 200, GroupReplyStatus::Done, "新图", 200);
+    new_msg.media = vec![data_att(5_000_000)];
+    group.messages = vec![old_msg, new_msg];
+    let mut payload = SyncBundlePayload {
+      schema_version: 1,
+      exported_at_ms: 100,
+      source_platform: "windows".to_string(),
+      accounts: Vec::new(),
+      account_cookies: BTreeMap::new(),
+      group_chats: vec![group],
+      external_agents: Vec::new(),
+      direct_chats: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
+    };
+    trim_sync_payload_data_media(&mut payload);
+    assert_eq!(payload.group_chats[0].messages[1].media.len(), 1);
+    assert_eq!(payload.group_chats[0].messages[0].media.len(), 1);
+    assert_eq!(
+      payload.group_chats[0].messages[0].media[0].url,
+      "https://example.com/keep.png"
+    );
+  }
+
+  #[test]
+  fn old_sync_payload_without_new_fields_still_parses() {
+    let payload: SyncBundlePayload = serde_json::from_str(
+      r#"{"schemaVersion":1,"exportedAtMs":1,"sourcePlatform":"windows","accounts":[],
+          "groupChats":[{"id":"g1","name":"旧群","messages":[
+            {"id":"m1","role":"assistant","content":"好","createdAtMs":100,"status":"done"}]}]}"#,
+    )
+    .expect("old payload parses");
+    assert!(payload.deleted_group_tombstones.is_empty());
+    assert_eq!(payload.group_chats[0].metadata_updated_at_ms, 0);
+    assert_eq!(payload.group_chats[0].messages_cleared_at_ms, 0);
+    assert_eq!(payload.group_chats[0].messages[0].updated_at_ms, 0);
+    assert!(payload.group_chats[0].messages[0].media.is_empty());
   }
 }

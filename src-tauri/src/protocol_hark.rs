@@ -1,6 +1,7 @@
 use crate::protocol_client::{
-  build_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
-  ProtocolReply,
+  build_protocol_http_client, classify_http_send_error, classify_http_status_after_send,
+  fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome, ProtocolReply,
+  ProtocolSendError,
 };
 use crate::storage::{DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail};
 use base64::Engine as _;
@@ -1055,6 +1056,9 @@ async fn poll_hark_reply(
   pre_texts: Option<HashMap<String, String>>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  // 不变式：只在提问已被服务端接受（messages/send 2xx）、或审批决定
+  // 已被接受后调用。所以轮询超时/任务报错一律是「已发送待确认」，
+  // 绝不能回退网页把整轮重发一遍。
   let mut last_emitted = String::new();
   let mut saw_change = pre_texts.is_none();
   let started_at = Instant::now();
@@ -1114,7 +1118,13 @@ async fn poll_hark_reply(
             approval,
           };
         }
-        HarkPollDecision::Error(msg) => return ProtocolOutcome::FallbackWebView(msg),
+        HarkPollDecision::Error(msg) => {
+          return ProtocolOutcome::SentUnconfirmed {
+            partial_text: last_emitted.clone(),
+            thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+            reason: msg,
+          }
+        }
         HarkPollDecision::Complete(text, artifacts) => {
           let mut media = Vec::new();
           for art in &artifacts {
@@ -1173,7 +1183,11 @@ async fn poll_hark_reply(
     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
   }
 
-  ProtocolOutcome::FallbackWebView("Hark 协议拉取回复超时，切换 WebView 兜底".to_string())
+  ProtocolOutcome::SentUnconfirmed {
+    partial_text: last_emitted,
+    thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+    reason: "Hark 协议拉取回复超时".to_string(),
+  }
 }
 
 pub async fn send_and_poll_reply(
@@ -1202,6 +1216,10 @@ pub async fn send_and_poll_reply(
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+      // 取主会话在提问发出之前，实际不会待确认；保底回退。
+      ProtocolOutcome::SentUnconfirmed { reason, .. } => {
+        return ProtocolOutcome::FallbackWebView(reason)
+      }
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     }
   };
@@ -1246,7 +1264,7 @@ pub async fn send_and_poll_reply(
   let mut used_bound = bound_cid.is_some();
   let mut response_message_id = Uuid::new_v4().hyphenated().to_string();
   let mut send_ok = false;
-  let mut last_send_err = String::new();
+  let mut last_send_err: Option<ProtocolSendError> = None;
 
   for attempt in 0..2 {
     if attempt > 0 {
@@ -1257,6 +1275,10 @@ pub async fn send_and_poll_reply(
         ProtocolOutcome::Ok(c) => c,
         ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
         ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+        // 同上：绑定会话被 4xx 明确拒绝后才走到这里，提问确认没发。
+        ProtocolOutcome::SentUnconfirmed { reason, .. } => {
+          return ProtocolOutcome::FallbackWebView(reason)
+        }
         ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
       };
       used_bound = false;
@@ -1298,7 +1320,18 @@ pub async fn send_and_poll_reply(
       .await
     {
       Ok(r) => r,
-      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 发送请求失败: {e}")),
+      Err(e) => {
+        // 连接阶段错误确认没发，可回退网页；超时/断连可能服务端已收下，
+        // 标待确认，绝不自动重发（也不走下面绑定会话换主会话的重试）。
+        return ProtocolOutcome::from_send_error(
+          ProtocolSendError {
+            certainty: classify_http_send_error(&e),
+            message: format!("Hark 发送请求失败: {e}"),
+          },
+          String::new(),
+          Some(format!("https://app.hark.com/chat/{cid}")),
+        );
+      }
     };
     let status = send_resp.status().as_u16();
     if status == 401 || status == 403 {
@@ -1315,18 +1348,27 @@ pub async fn send_and_poll_reply(
       .chars()
       .take(180)
       .collect();
-    last_send_err = if body_snip.is_empty() {
-      format!("Hark 发送返回 HTTP {status}")
-    } else {
-      format!("Hark 发送返回 HTTP {status}: {body_snip}")
-    };
+    last_send_err = Some(ProtocolSendError {
+      certainty: classify_http_status_after_send(status),
+      message: if body_snip.is_empty() {
+        format!("Hark 发送返回 HTTP {status}")
+      } else {
+        format!("Hark 发送返回 HTTP {status}: {body_snip}")
+      },
+    });
+    // 只有绑定会话被 4xx 明确拒绝（确认没发）才换主会话重试一遍。
     if !(used_bound && matches!(status, 400 | 404 | 422)) {
       break;
     }
   }
 
   if !send_ok {
-    return ProtocolOutcome::FallbackWebView(last_send_err);
+    return ProtocolOutcome::from_send_error(
+      last_send_err
+        .unwrap_or_else(|| ProtocolSendError::not_sent("Hark 发送失败".to_string())),
+      String::new(),
+      Some(format!("https://app.hark.com/chat/{cid}")),
+    );
   }
 
   poll_hark_reply(
@@ -1490,7 +1532,16 @@ pub async fn resolve_approval_and_resume(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 提交审批失败: {e}")),
+    Err(e) => {
+      return ProtocolOutcome::from_send_error(
+        ProtocolSendError {
+          certainty: classify_http_send_error(&e),
+          message: format!("Hark 提交审批失败: {e}"),
+        },
+        String::new(),
+        Some(format!("https://app.hark.com/chat/{cid}")),
+      );
+    }
   };
   let status = resp.status().as_u16();
   if status == 401 || status == 403 {
@@ -1498,11 +1549,18 @@ pub async fn resolve_approval_and_resume(
   }
   if !resp.status().is_success() {
     let snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
-    return ProtocolOutcome::FallbackWebView(if snip.is_empty() {
-      format!("Hark 审批提交返回 HTTP {status}")
-    } else {
-      format!("Hark 审批提交返回 HTTP {status}: {snip}")
-    });
+    return ProtocolOutcome::from_send_error(
+      ProtocolSendError {
+        certainty: classify_http_status_after_send(status),
+        message: if snip.is_empty() {
+          format!("Hark 审批提交返回 HTTP {status}")
+        } else {
+          format!("Hark 审批提交返回 HTTP {status}: {snip}")
+        },
+      },
+      String::new(),
+      Some(format!("https://app.hark.com/chat/{cid}")),
+    );
   }
 
   for m in messages.values_mut() {

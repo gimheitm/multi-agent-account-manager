@@ -11,6 +11,22 @@ use uuid::Uuid;
 
 pub const STORE_VERSION: u32 = 2;
 
+/// 群媒体 data URL 体积上限。媒体没有独立文件通道（无 asset protocol），图片以
+/// data URL 内嵌 accounts.json、且随整份快照发给前端，所以必须封顶：单条上限
+/// 覆盖协议层 4MiB 图片抓取的 base64 体积（约 5.6MB），单消息/全群总量再兜底，
+/// 超出时从最旧消息开始丢 data URL（远程链接不占体积，始终保留）。
+pub const MAX_GROUP_MEDIA_ITEMS_PER_MESSAGE: usize = 8;
+pub const MAX_GROUP_MEDIA_DATA_URL_BYTES: usize = 5_700_000;
+pub const MAX_GROUP_MEDIA_DATA_BYTES_PER_MESSAGE: usize = 8_000_000;
+pub const MAX_GROUP_MEDIA_DATA_BYTES_TOTAL: usize = 16_000_000;
+/// 删群墓碑保留期与条数上限：超过保留期未同步的机器可能让已删群复活。
+pub const GROUP_TOMBSTONE_RETENTION_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+pub const MAX_GROUP_TOMBSTONES: usize = 1000;
+
+fn is_zero_u64(value: &u64) -> bool {
+  *value == 0
+}
+
 fn default_true() -> bool {
   true
 }
@@ -462,6 +478,10 @@ pub struct GroupChatMessage {
   pub media: Vec<GroupMediaAttachment>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub pending_approval: Option<DirectApprovalRequest>,
+  /// 最后一次状态/正文/媒体变更时间（同步合并按它取新）。0 = 旧版数据无时间戳，
+  /// 合并时视为最旧；两边同为 0 时按终态/完整度确定性裁决。旧版读到此字段会忽略。
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,6 +507,25 @@ pub struct GroupChatRecord {
   pub max_relay_hops: u8,
   #[serde(default)]
   pub thread_bindings: Vec<GroupThreadBinding>,
+  /// 群元数据（名/成员/共享上下文/技能/角色/工作流模式/跳数）最后一次用户编辑时间，
+  /// 同步合并按它整组取新。0 = 旧版数据；线程绑定不算元数据（各机保留自己的），
+  /// 自动绑定更新不打这个戳，免得旧群名借发消息盖掉另一台的改名。
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub metadata_updated_at_ms: u64,
+  /// 最后一次清空消息/开启新话题的时间水位：同步时活动时间不晚于它的消息不再复活；
+  /// 清空之后仍有更新（如在途回复完成）的消息保留。0 = 从未清空（或旧版数据）。
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub messages_cleared_at_ms: u64,
+}
+
+/// 已删除群聊的墓碑：同步时只删活动时间不晚于删除时间的群，
+/// 删除之后另一台又改过/发过消息的群保留，绝不盲删。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupDeletionTombstone {
+  pub id: String,
+  #[serde(default)]
+  pub deleted_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +549,8 @@ pub struct AccountsStoreFile {
   pub pending_cleanup: Vec<AccountKey>,
   #[serde(default)]
   pub group_chats: Vec<GroupChatRecord>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deleted_group_tombstones: Vec<GroupDeletionTombstone>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
@@ -528,6 +569,7 @@ impl Default for AccountsStoreFile {
       last_committed: None,
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
@@ -547,6 +589,146 @@ pub fn now_ms() -> u64 {
     .duration_since(UNIX_EPOCH)
     .map(|d| d.as_millis() as u64)
     .unwrap_or(0)
+}
+
+/// 清洗一条消息的群媒体：只认 image/video/file + http(s) 远程链接或图片 data URL，
+/// 去重并套单条/单消息体积上限。落盘、加载、同步导入共用同一把尺。
+pub fn sanitize_group_media(media: Vec<GroupMediaAttachment>) -> Vec<GroupMediaAttachment> {
+  let mut out: Vec<GroupMediaAttachment> = Vec::new();
+  let mut data_budget = MAX_GROUP_MEDIA_DATA_BYTES_PER_MESSAGE;
+  for att in media {
+    if out.len() >= MAX_GROUP_MEDIA_ITEMS_PER_MESSAGE {
+      break;
+    }
+    let kind = att.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "image" | "video" | "file") {
+      continue;
+    }
+    let url = att.url.trim().to_string();
+    let is_data = url.starts_with("data:");
+    let valid = if is_data {
+      // 协议层抓图偶有 octet-stream 的 Content-Type；svg data URL 可带脚本，不收。
+      kind == "image"
+        && (url.starts_with("data:image/") || url.starts_with("data:application/octet-stream"))
+        && !url.starts_with("data:image/svg")
+        && url.len() <= MAX_GROUP_MEDIA_DATA_URL_BYTES
+    } else {
+      (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= 8192
+    };
+    if !valid || out.iter().any(|existing| existing.url == url) {
+      continue;
+    }
+    if is_data {
+      if url.len() > data_budget {
+        continue;
+      }
+      data_budget -= url.len();
+    }
+    let clean_opt = |value: Option<String>, limit: usize| {
+      value
+        .map(|v| v.trim().chars().take(limit).collect::<String>())
+        .filter(|v| !v.is_empty())
+    };
+    out.push(GroupMediaAttachment {
+      kind,
+      url,
+      mime_type: clean_opt(att.mime_type, 100),
+      name: clean_opt(att.name, 200),
+    });
+  }
+  out
+}
+
+/// 全群 data URL 总量封顶：最新消息优先，超额的最旧 data URL 丢弃（远程链接保留）。
+/// 只动媒体本身、不打消息更新戳——本机淘汰不该在同步里冒充一次消息编辑。
+pub fn enforce_group_media_budget(groups: &mut [GroupChatRecord]) -> bool {
+  let mut order: Vec<(u64, usize, usize)> = Vec::new();
+  for (gi, group) in groups.iter().enumerate() {
+    for (mi, msg) in group.messages.iter().enumerate() {
+      if msg.media.iter().any(|att| att.url.starts_with("data:")) {
+        order.push((msg.created_at_ms, gi, mi));
+      }
+    }
+  }
+  order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+  let mut remaining = MAX_GROUP_MEDIA_DATA_BYTES_TOTAL;
+  let mut changed = false;
+  for (_, gi, mi) in order {
+    let media = &mut groups[gi].messages[mi].media;
+    let before = media.len();
+    media.retain(|att| {
+      if !att.url.starts_with("data:") {
+        true
+      } else if att.url.len() <= remaining {
+        remaining -= att.url.len();
+        true
+      } else {
+        false
+      }
+    });
+    if media.len() != before {
+      changed = true;
+    }
+  }
+  changed
+}
+
+/// 消息活动时间：创建与最后变更取晚者（旧版消息更新戳为 0，退化为创建时间）。
+pub fn chat_message_activity_ms(msg: &GroupChatMessage) -> u64 {
+  msg.created_at_ms.max(msg.updated_at_ms)
+}
+
+/// 群活动时间：删除墓碑只覆盖活动时间不晚于删除时间的群。
+pub fn group_chat_activity_ms(group: &GroupChatRecord) -> u64 {
+  let mut latest = group
+    .created_at_ms
+    .max(group.metadata_updated_at_ms)
+    .max(group.messages_cleared_at_ms);
+  for msg in &group.messages {
+    latest = latest.max(chat_message_activity_ms(msg));
+  }
+  for binding in &group.thread_bindings {
+    latest = latest.max(binding.updated_at_ms);
+  }
+  latest
+}
+
+/// 清洗墓碑：同 id 取最晚删除时间，丢过期/明显未来（时钟坏掉）/无效条目，
+/// 按 id 排序保证指纹稳定，条数封顶时保留最近删除的。
+pub fn sanitize_group_tombstones(
+  tombstones: Vec<GroupDeletionTombstone>,
+  now: u64,
+) -> Vec<GroupDeletionTombstone> {
+  let mut by_id: BTreeMap<String, u64> = BTreeMap::new();
+  for tombstone in tombstones {
+    let id = tombstone.id.trim().to_string();
+    let deleted = tombstone.deleted_at_ms;
+    if id.is_empty() || deleted == 0 {
+      continue;
+    }
+    if deleted > now.saturating_add(7 * 24 * 60 * 60 * 1000) {
+      continue;
+    }
+    if now.saturating_sub(deleted) > GROUP_TOMBSTONE_RETENTION_MS {
+      continue;
+    }
+    let entry = by_id.entry(id).or_insert(0);
+    *entry = (*entry).max(deleted);
+  }
+  let mut out: Vec<GroupDeletionTombstone> = by_id
+    .into_iter()
+    .map(|(id, deleted_at_ms)| GroupDeletionTombstone { id, deleted_at_ms })
+    .collect();
+  if out.len() > MAX_GROUP_TOMBSTONES {
+    out.sort_by(|a, b| {
+      b.deleted_at_ms
+        .cmp(&a.deleted_at_ms)
+        .then_with(|| a.id.cmp(&b.id))
+    });
+    out.truncate(MAX_GROUP_TOMBSTONES);
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+  }
+  out
 }
 
 pub fn normalize_uuid(raw: &str) -> Option<String> {
@@ -1221,6 +1403,49 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .get("pendingApproval")
             .or_else(|| msg_obj.get("pending_approval"))
             .and_then(|v| serde_json::from_value::<DirectApprovalRequest>(v.clone()).ok());
+          // 存盘侧是 serde 整表序列化，媒体一直在文件里；旧加载硬编码空数组，
+          // 重启即丢（且下一次落盘把文件里的也抹掉）。这里正常读回并套体积上限，
+          // 缺字段的旧数据默认为空。
+          let mut raw_media = Vec::new();
+          if let Some(m_arr) = msg_obj.get("media").and_then(|v| v.as_array()) {
+            for m_val in m_arr {
+              let Some(m_obj) = m_val.as_object() else {
+                dirty = true;
+                continue;
+              };
+              raw_media.push(GroupMediaAttachment {
+                kind: m_obj
+                  .get("kind")
+                  .and_then(|v| v.as_str())
+                  .unwrap_or("")
+                  .to_string(),
+                url: m_obj
+                  .get("url")
+                  .and_then(|v| v.as_str())
+                  .unwrap_or("")
+                  .to_string(),
+                mime_type: m_obj
+                  .get("mimeType")
+                  .or_else(|| m_obj.get("mime_type"))
+                  .and_then(|v| v.as_str())
+                  .map(ToString::to_string),
+                name: m_obj
+                  .get("name")
+                  .and_then(|v| v.as_str())
+                  .map(ToString::to_string),
+              });
+            }
+          }
+          let raw_media_len = raw_media.len();
+          let media = sanitize_group_media(raw_media);
+          if media.len() != raw_media_len {
+            dirty = true;
+          }
+          let msg_updated = msg_obj
+            .get("updatedAtMs")
+            .or_else(|| msg_obj.get("updated_at_ms"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
           let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none() {
             dirty = true;
             error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
@@ -1241,8 +1466,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             stage_label,
             hop_depth,
             auto_routed_channel,
-            media: Vec::new(),
+            media,
             pending_approval,
+            updated_at_ms: msg_updated,
           });
         }
       }
@@ -1423,6 +1649,17 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         }
       }
 
+      let metadata_updated_at_ms = item_obj
+        .get("metadataUpdatedAtMs")
+        .or_else(|| item_obj.get("metadata_updated_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+      let messages_cleared_at_ms = item_obj
+        .get("messagesClearedAtMs")
+        .or_else(|| item_obj.get("messages_cleared_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
       group_chats.push(GroupChatRecord {
         id,
         name,
@@ -1435,8 +1672,14 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         workflow_mode,
         max_relay_hops,
         thread_bindings,
+        metadata_updated_at_ms,
+        messages_cleared_at_ms,
       });
     }
+  }
+
+  if enforce_group_media_budget(&mut group_chats) {
+    dirty = true;
   }
 
   // 新文件写 directChats；旧文件沿用 cueDirectChats 键（其中也存 Muse/Hark 会话）。
@@ -1497,6 +1740,16 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     }
   }
 
+  let raw_tombstones = root
+    .get("deletedGroupTombstones")
+    .or_else(|| root.get("deleted_group_tombstones"))
+    .and_then(|v| serde_json::from_value::<Vec<GroupDeletionTombstone>>(v.clone()).ok())
+    .unwrap_or_default();
+  let deleted_group_tombstones = sanitize_group_tombstones(raw_tombstones.clone(), now_ms());
+  if deleted_group_tombstones != raw_tombstones {
+    dirty = true;
+  }
+
   let proxy_pools = root
     .get("proxyPools")
     .or_else(|| root.get("proxy_pools"))
@@ -1510,6 +1763,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       last_committed,
       pending_cleanup,
       group_chats,
+      deleted_group_tombstones,
       external_agents,
       direct_chats,
       proxy_pools,
@@ -1619,7 +1873,10 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 
 #[cfg(test)]
 mod tests {
-  use super::migrate_from_value;
+  use super::{
+    enforce_group_media_budget, migrate_from_value, now_ms, sanitize_group_media,
+    sanitize_group_tombstones, GroupChatRecord, GroupDeletionTombstone, GroupMediaAttachment,
+  };
   use serde_json::json;
 
   #[test]
@@ -2031,5 +2288,138 @@ mod tests {
       store.direct_chats[0].provider_id,
       Some(crate::providers::ProviderId::hark())
     );
+  }
+
+  #[test]
+  fn migrate_group_media_and_sync_stamps_survive_reload() {
+    let deleted_at = now_ms() - 1000;
+    let raw = json!({
+      "version": 2,
+      "accounts": [{
+        "providerId": "muse",
+        "uuid": "00000000-0000-4000-8000-000000000071",
+        "alias": "m1",
+        "authState": "authenticated"
+      }],
+      "groupChats": [{
+        "id": "g-media-1",
+        "name": "媒体群",
+        "members": [{"providerId": "muse", "uuid": "00000000-0000-4000-8000-000000000071"}],
+        "createdAtMs": 100,
+        "metadataUpdatedAtMs": 500,
+        "messagesClearedAtMs": 50,
+        "messages": [
+          {
+            "id": "m-old",
+            "role": "assistant",
+            "content": "旧版消息无媒体字段",
+            "createdAtMs": 100,
+            "status": "done"
+          },
+          {
+            "id": "m-img",
+            "role": "assistant",
+            "content": "图来了",
+            "createdAtMs": 200,
+            "status": "done",
+            "updatedAtMs": 300,
+            "media": [
+              {"kind": "image", "url": "data:image/png;base64,AAAA", "mimeType": "image/png", "name": "a.png"},
+              {"kind": "video", "url": "https://example.com/v.mp4"},
+              {"kind": "image", "url": "javascript:alert(1)"},
+              {"kind": "image", "url": "data:image/svg+xml;base64,PHN2Zz4="}
+            ]
+          }
+        ]
+      }],
+      "deletedGroupTombstones": [{"id": "g-gone", "deletedAtMs": deleted_at}]
+    });
+
+    let (store, _) = migrate_from_value(raw).expect("migrate group media");
+    let group = &store.group_chats[0];
+    assert_eq!(group.metadata_updated_at_ms, 500);
+    assert_eq!(group.messages_cleared_at_ms, 50);
+    assert!(group.messages[0].media.is_empty());
+    assert_eq!(group.messages[0].updated_at_ms, 0);
+    // data 图与远程视频保留，javascript:/svg data URL 被清洗掉。
+    assert_eq!(group.messages[1].media.len(), 2);
+    assert_eq!(group.messages[1].media[0].url, "data:image/png;base64,AAAA");
+    assert_eq!(group.messages[1].media[0].name.as_deref(), Some("a.png"));
+    assert_eq!(group.messages[1].media[1].url, "https://example.com/v.mp4");
+    assert_eq!(group.messages[1].updated_at_ms, 300);
+    assert_eq!(store.deleted_group_tombstones.len(), 1);
+
+    // 存盘再加载一轮（重启等价）：媒体与时间戳都还在。
+    let saved = serde_json::to_value(&store).expect("serialize store");
+    let (reloaded, _) = migrate_from_value(saved).expect("reload store");
+    assert_eq!(reloaded.group_chats[0].messages[1].media.len(), 2);
+    assert_eq!(reloaded.group_chats[0].messages[1].updated_at_ms, 300);
+    assert_eq!(reloaded.group_chats[0].metadata_updated_at_ms, 500);
+    assert_eq!(reloaded.deleted_group_tombstones.len(), 1);
+  }
+
+  #[test]
+  fn group_media_caps_and_total_budget_evict_oldest_data_urls() {
+    let data_url = |bytes: usize| format!("data:image/png;base64,{}", "A".repeat(bytes));
+    let att = |url: String| GroupMediaAttachment {
+      kind: "image".to_string(),
+      url,
+      mime_type: None,
+      name: None,
+    };
+    // 单条超上限丢弃；单消息总量 8MB，第二张 5MB 放不下；重复 URL 去重。
+    let cleaned = sanitize_group_media(vec![
+      att(data_url(5_800_000)),
+      att(data_url(5_000_000)),
+      att(format!("data:image/png;base64,{}", "B".repeat(5_000_000))),
+      att("https://example.com/a.png".to_string()),
+      att("https://example.com/a.png".to_string()),
+    ]);
+    assert_eq!(cleaned.len(), 2);
+    assert!(cleaned[0].url.starts_with("data:image/png"));
+    assert_eq!(cleaned[1].url, "https://example.com/a.png");
+
+    // 全群总量 16MB：三张约 5.6MB 的图只留最新两张，最旧消息的远程链接保留。
+    let mut group: GroupChatRecord = serde_json::from_value(json!({
+      "id": "g-budget",
+      "name": "预算群",
+      "messages": [
+        {"id": "m1", "role": "assistant", "createdAtMs": 100, "status": "done"},
+        {"id": "m2", "role": "assistant", "createdAtMs": 200, "status": "done"},
+        {"id": "m3", "role": "assistant", "createdAtMs": 300, "status": "done"}
+      ]
+    }))
+    .expect("group fixture");
+    group.messages[0].media = vec![
+      att(data_url(5_600_000)),
+      att("https://example.com/keep.png".to_string()),
+    ];
+    group.messages[1].media = vec![att(data_url(5_600_000))];
+    group.messages[2].media = vec![att(data_url(5_600_000))];
+    let mut groups = vec![group];
+    assert!(enforce_group_media_budget(&mut groups));
+    assert_eq!(groups[0].messages[0].media.len(), 1);
+    assert_eq!(groups[0].messages[0].media[0].url, "https://example.com/keep.png");
+    assert_eq!(groups[0].messages[1].media.len(), 1);
+    assert_eq!(groups[0].messages[2].media.len(), 1);
+  }
+
+  #[test]
+  fn tombstone_sanitize_dedupes_and_drops_expired_or_future() {
+    let now = 2_000_000_000_000u64;
+    let day = 24 * 60 * 60 * 1000u64;
+    let cleaned = sanitize_group_tombstones(
+      vec![
+        GroupDeletionTombstone { id: "g1".to_string(), deleted_at_ms: now - day },
+        GroupDeletionTombstone { id: "g1".to_string(), deleted_at_ms: now - 2 * day },
+        GroupDeletionTombstone { id: "g-expired".to_string(), deleted_at_ms: now - 400 * day },
+        GroupDeletionTombstone { id: "g-future".to_string(), deleted_at_ms: now + 30 * day },
+        GroupDeletionTombstone { id: " ".to_string(), deleted_at_ms: now },
+      ],
+      now,
+    );
+    assert_eq!(cleaned.len(), 1);
+    assert_eq!(cleaned[0].id, "g1");
+    assert_eq!(cleaned[0].deleted_at_ms, now - day);
   }
 }

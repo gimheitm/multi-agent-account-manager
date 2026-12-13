@@ -1,6 +1,7 @@
 use crate::protocol_client::{
-  build_fresh_protocol_http_client, build_protocol_http_client, evict_protocol_http_client,
-  fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome, ProtocolReply,
+  build_fresh_protocol_http_client, build_protocol_http_client, classify_http_status_after_send,
+  evict_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
+  ProtocolReply, ProtocolSendError,
 };
 use crate::storage::{
   DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail,
@@ -488,6 +489,10 @@ pub async fn fetch_account_status(
   match auth_check(proxy_url, cookie_header).await {
     ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
     ProtocolOutcome::FallbackWebView(msg) => return ProtocolOutcome::FallbackWebView(msg),
+    // 鉴权检查不发有副作用的请求，实际不会产生待确认；按回退处理保底。
+    ProtocolOutcome::SentUnconfirmed { reason, .. } => {
+      return ProtocolOutcome::FallbackWebView(reason)
+    }
     ProtocolOutcome::Ok(_) | ProtocolOutcome::NeedsApproval { .. } => {}
   }
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
@@ -967,7 +972,9 @@ impl MuseNoiseConn {
     verb: &str,
     path: &str,
     body: &[u8],
-  ) -> Result<(), String> {
+  ) -> Result<(), ProtocolSendError> {
+    // 加密在写出任何字节之前，失败确认没发出去；ws.send 一旦开始，
+    // 帧可能已全部/部分到达服务端，报错也只能按可能已发出算。
     let frames = encrypt_noise_request(
       &mut self.transport,
       &mut self.send_nonce,
@@ -976,13 +983,14 @@ impl MuseNoiseConn {
       verb,
       path,
       body,
-    )?;
+    )
+    .map_err(ProtocolSendError::not_sent)?;
     for f in frames {
       self
         .ws
         .send(Message::Binary(f.into()))
         .await
-        .map_err(|e| format!("Muse Noise 发送帧失败: {e}"))?;
+        .map_err(|e| ProtocolSendError::may_have_sent(format!("Muse Noise 发送帧失败: {e}")))?;
     }
     Ok(())
   }
@@ -1139,7 +1147,7 @@ impl MuseNoiseConn {
     path: &str,
     body: &[u8],
     timeout: Duration,
-  ) -> Result<(u64, Value), String> {
+  ) -> Result<(u64, Value), ProtocolSendError> {
     let target_sid = self.alloc_stream_id();
     self
       .send_request_with_id(target_sid, service, verb, path, body)
@@ -1152,12 +1160,20 @@ impl MuseNoiseConn {
     loop {
       let now = tokio::time::Instant::now();
       if now >= deadline {
-        return Err(format!("Muse Noise 请求 {path} 超时"));
+        // 请求已写出后等不到响应：可能已被服务端执行。
+        return Err(ProtocolSendError::may_have_sent(format!(
+          "Muse Noise 请求 {path} 超时"
+        )));
       }
-      let ev = self.read_next_event(deadline - now).await.map_err(|e| match e {
-        MuseReadErr::Timeout => format!("Muse Noise 请求 {path} 超时"),
-        MuseReadErr::Fatal(msg) => msg,
-      })?;
+      let ev = self
+        .read_next_event(deadline - now)
+        .await
+        .map_err(|e| match e {
+          MuseReadErr::Timeout => {
+            ProtocolSendError::may_have_sent(format!("Muse Noise 请求 {path} 超时"))
+          }
+          MuseReadErr::Fatal(msg) => ProtocolSendError::may_have_sent(msg),
+        })?;
       match ev {
         MuseStreamEvent::Response {
           stream_id,
@@ -1195,7 +1211,10 @@ impl MuseNoiseConn {
           reason,
         } => {
           if stream_id == target_sid {
-            return Err(format!("Muse Noise {path} 重置({code}): {reason}"));
+            // 流被重置不证明请求没被执行过，保守按可能已发出。
+            return Err(ProtocolSendError::may_have_sent(format!(
+              "Muse Noise {path} 重置({code}): {reason}"
+            )));
           }
         }
       }
@@ -1225,7 +1244,7 @@ impl MuseNoiseConn {
         return None;
       }
       Err(err) => {
-        eprintln!("[muse-approval] GET /approvals err: {}", err);
+        eprintln!("[muse-approval] GET /approvals err: {}", err.message);
         return None;
       }
     };
@@ -1462,6 +1481,8 @@ async fn send_muse_fs_write(
     "create_parent": create_parent,
   })
   .to_string();
+  // 附件上传在提问发出之前：文件可能已写入也不影响「提问确认没发」，
+  // 调用方回退网页只会把提问发一遍，这里只需错误文案。
   conn
     .unary_json(
       SERVICE_DAEMON,
@@ -1471,6 +1492,7 @@ async fn send_muse_fs_write(
       timeout,
     )
     .await
+    .map_err(|e| e.message)
 }
 
 async fn upload_muse_attachments(
@@ -1636,6 +1658,10 @@ async fn connect_muse_noise(
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+      // 取凭据不发提问，实际不会待确认；保底回退。
+      ProtocolOutcome::SentUnconfirmed { reason, .. } => {
+        return ProtocolOutcome::FallbackWebView(reason)
+      }
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
 
@@ -2139,6 +2165,8 @@ async fn stream_muse_reply(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   ignored_approval_ids: HashSet<String>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  // 不变式：只在 /chat/stream 已写出、或审批决定已被服务端接受后调用。
+  // 所以这里的超时/断连一律是「已发送待确认」，绝不能回退网页重发。
   let started_at = tokio::time::Instant::now();
   let hard_deadline = started_at + Duration::from_secs(240);
   let mut idle_deadline = started_at + Duration::from_secs(90);
@@ -2292,7 +2320,11 @@ async fn stream_muse_reply(
       thread_url: None,
     })
   } else {
-    ProtocolOutcome::FallbackWebView("Muse Noise 暂未收到完整回复，切换 WebView 兜底".to_string())
+    ProtocolOutcome::SentUnconfirmed {
+      partial_text: state.reply_text,
+      thread_url: None,
+      reason: "Muse Noise 暂未收到完整回复（等待回复超时或连接中断）".to_string(),
+    }
   }
 }
 
@@ -2315,6 +2347,10 @@ pub async fn send_and_stream_reply(
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    // 建连在提问/审批决定发出之前，实际不会待确认；保底回退。
+    ProtocolOutcome::SentUnconfirmed { reason, .. } => {
+      return ProtocolOutcome::FallbackWebView(reason)
+    }
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
@@ -2323,7 +2359,8 @@ pub async fn send_and_stream_reply(
     .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
     .await
   {
-    return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
+    // subscribe 只是订阅事件流，提问/审批决定还没发，回退网页安全。
+    return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {}", e.message));
   }
 
   let mut items = if attachments.is_empty() {
@@ -2350,7 +2387,14 @@ pub async fn send_and_stream_reply(
     .send_request_with_id(stream_sid, SERVICE_DAEMON, "POST", "/chat/stream", chat_body.as_bytes())
     .await
   {
-    return ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}"));
+    return ProtocolOutcome::from_send_error(
+      ProtocolSendError {
+        certainty: e.certainty,
+        message: format!("Muse chat.stream 发送失败: {}", e.message),
+      },
+      String::new(),
+      None,
+    );
   }
 
   stream_muse_reply(&mut conn, &client, cookie_header, progress_tx, HashSet::new()).await
@@ -2389,6 +2433,10 @@ pub async fn resolve_approval_and_resume(
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    // 建连在提问/审批决定发出之前，实际不会待确认；保底回退。
+    ProtocolOutcome::SentUnconfirmed { reason, .. } => {
+      return ProtocolOutcome::FallbackWebView(reason)
+    }
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
@@ -2397,7 +2445,8 @@ pub async fn resolve_approval_and_resume(
     .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
     .await
   {
-    return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
+    // subscribe 只是订阅事件流，提问/审批决定还没发，回退网页安全。
+    return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {}", e.message));
   }
   conn.await_subscribe_ack(Duration::from_secs(2)).await;
 
@@ -2436,13 +2485,29 @@ pub async fn resolve_approval_and_resume(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 提交审批失败: {e}")),
+    Err(e) => {
+      return ProtocolOutcome::from_send_error(
+        ProtocolSendError {
+          certainty: e.certainty,
+          message: format!("Muse 提交审批失败: {}", e.message),
+        },
+        String::new(),
+        None,
+      )
+    }
   };
   if status == 401 || status == 403 {
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
   }
   if !(200..300).contains(&status) {
-    return ProtocolOutcome::FallbackWebView(format!("Muse 审批提交返回 HTTP {status}: {resp_val}"));
+    return ProtocolOutcome::from_send_error(
+      ProtocolSendError {
+        certainty: classify_http_status_after_send(status.min(999) as u16),
+        message: format!("Muse 审批提交返回 HTTP {status}: {resp_val}"),
+      },
+      String::new(),
+      None,
+    );
   }
 
   let mut ignored_ids = HashSet::new();

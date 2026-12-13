@@ -35,6 +35,10 @@ use uuid::Uuid;
 
 pub const APP_TITLE: &str = "叠号";
 const MAX_GROUP_MEMBERS: usize = 30;
+const GROUP_SHARED_CONTEXT_PROMPT_CHAR_LIMIT: usize = 3000;
+/// 本轮 A2A 接力已认领的 (跳数, 成员)：同一跳内每位成员最多被触发一次，
+/// 跨跳可以再次被 @（总跳数仍受 max_relay_hops 上限约束）。
+type GroupA2aRelayClaims = Arc<std::sync::Mutex<HashSet<(u8, AccountKey)>>>;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -5476,6 +5480,75 @@ fn pick_protocol_auto_approve_decision(
   None
 }
 
+/// 群聊成员一轮的结果。Failed 与 SentNoResend 必须分开：前者确认没把
+/// 提问发出去（或网页/API 路径按原语义失败），自动选号可以换号；后者
+/// 提问可能/已经到达服务端（协议已发送待确认、或正等授权确认），
+/// 换号/回退/重试都会让有副作用的任务可能执行两遍，只能停下等用户。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupMemberTurnOutcome {
+  Reply(String),
+  Failed,
+  SentNoResend,
+}
+
+impl GroupMemberTurnOutcome {
+  fn from_reply_option(reply: Option<String>) -> Self {
+    match reply {
+      Some(text) => GroupMemberTurnOutcome::Reply(text),
+      None => GroupMemberTurnOutcome::Failed,
+    }
+  }
+
+  fn allows_auto_failover(&self) -> bool {
+    matches!(self, GroupMemberTurnOutcome::Failed)
+  }
+}
+
+/// 自动审批收尾。rounds > 0 说明原提问早已发出、且至少提交过一轮审批：
+/// 续跑再失败（哪怕是续跑建连失败这种「决定确认没发」、或登录过期），
+/// 也绝不能回退网页把整轮重发，更不能拿审批前的部分正文冒充完成，
+/// 一律标「已发送待确认」并保留已拿到的正文。
+fn finalize_protocol_approval_outcome(
+  outcome: crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
+  rounds: usize,
+  base_text: String,
+  last_thread_url: Option<String>,
+) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+  match outcome {
+    crate::protocol_client::ProtocolOutcome::Ok(mut reply) => {
+      reply.text = merge_protocol_reply_text(&base_text, &reply.text);
+      if reply.thread_url.is_none() {
+        reply.thread_url = last_thread_url;
+      }
+      crate::protocol_client::ProtocolOutcome::Ok(reply)
+    }
+    crate::protocol_client::ProtocolOutcome::SentUnconfirmed {
+      partial_text,
+      thread_url,
+      reason,
+    } => crate::protocol_client::ProtocolOutcome::SentUnconfirmed {
+      partial_text: merge_protocol_reply_text(&base_text, &partial_text),
+      thread_url: thread_url.or(last_thread_url),
+      reason,
+    },
+    crate::protocol_client::ProtocolOutcome::FallbackWebView(reason) if rounds > 0 => {
+      crate::protocol_client::ProtocolOutcome::SentUnconfirmed {
+        partial_text: base_text,
+        thread_url: last_thread_url,
+        reason: format!("审批续跑失败: {reason}"),
+      }
+    }
+    crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) if rounds > 0 => {
+      crate::protocol_client::ProtocolOutcome::SentUnconfirmed {
+        partial_text: base_text,
+        thread_url: last_thread_url,
+        reason: format!("审批续跑时登录失效: {reason}"),
+      }
+    }
+    other => other,
+  }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn auto_resolve_protocol_approvals(
   provider_id: &ProviderId,
@@ -5586,27 +5659,7 @@ async fn auto_resolve_protocol_approvals(
     outcome = next_outcome;
   }
 
-  match outcome {
-    crate::protocol_client::ProtocolOutcome::Ok(mut reply) => {
-      reply.text = merge_protocol_reply_text(&base_text, &reply.text);
-      if reply.thread_url.is_none() {
-        reply.thread_url = last_thread_url;
-      }
-      crate::protocol_client::ProtocolOutcome::Ok(reply)
-    }
-    // 上游 v0.6.1：已自动批过至少一轮、且已有正文时，续跑失败回退网页会把
-    // 整轮作废（网页重发一遍）；保留已拿到的正文收尾。
-    crate::protocol_client::ProtocolOutcome::FallbackWebView(_)
-      if rounds > 0 && !base_text.trim().is_empty() =>
-    {
-      crate::protocol_client::ProtocolOutcome::Ok(crate::protocol_client::ProtocolReply {
-        text: base_text,
-        media: Vec::new(),
-        thread_url: last_thread_url,
-      })
-    }
-    other => other,
-  }
+  finalize_protocol_approval_outcome(outcome, rounds, base_text, last_thread_url)
 }
 
 pub struct SessionManager {
@@ -8793,7 +8846,9 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
           Ok(snap)
         }
-        crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+        // 状态同步只读不发提问，实际不会待确认；与回退一样只报通知。
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(err)
+        | crate::protocol_client::ProtocolOutcome::SentUnconfirmed { reason: err, .. } => {
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice = Some(err);
@@ -8843,7 +8898,9 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
           Ok(snap)
         }
-        crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+        // 状态同步只读不发提问，实际不会待确认；与回退一样只报通知。
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(err)
+        | crate::protocol_client::ProtocolOutcome::SentUnconfirmed { reason: err, .. } => {
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice = Some(err);
@@ -9017,6 +9074,7 @@ impl SessionManager {
       if let Some(ap_opt) = pending_approval {
         msg.pending_approval = ap_opt;
       }
+      msg.updated_at_ms = now_ms();
       if persist {
         let _ = save_store_atomic(&locked.store_path, &locked.store);
       }
@@ -9131,6 +9189,7 @@ impl SessionManager {
         auto_routed_channel: None,
         media: user_media,
         pending_approval: None,
+        updated_at_ms: now,
       };
       let assistant_id = Uuid::new_v4().hyphenated().to_string();
       let assistant_msg = GroupChatMessage {
@@ -9148,6 +9207,7 @@ impl SessionManager {
         auto_routed_channel: None,
         media: Vec::new(),
         pending_approval: None,
+        updated_at_ms: now.saturating_add(1),
       };
 
       let pos = locked
@@ -9565,6 +9625,34 @@ impl SessionManager {
             )
             .await;
         }
+        crate::protocol_client::ProtocolOutcome::SentUnconfirmed {
+          partial_text,
+          thread_url,
+          reason,
+        } => {
+          // 单聊本来就不会自动回退重发；这里把状态说清楚，保留部分正文，
+          // 重试/切回网页端都由用户手动决定。
+          let partial_opt = if partial_text.trim().is_empty() {
+            None
+          } else {
+            Some(partial_text)
+          };
+          mgr
+            .update_direct_reply(
+              &app_handle,
+              &key.provider_id,
+              &key.uuid,
+              &assistant_msg_id,
+              GroupReplyStatus::Error,
+              partial_opt,
+              Some(Some(crate::protocol_client::sent_unconfirmed_message(&reason))),
+              None,
+              thread_url,
+              Some(None),
+              true,
+            )
+            .await;
+        }
       }
     });
   }
@@ -9594,6 +9682,7 @@ impl SessionManager {
               msg.status = GroupReplyStatus::Done;
               msg.error = None;
             }
+            msg.updated_at_ms = now_ms();
             let _ = save_store_atomic(&locked.store_path, &locked.store);
           }
         }
@@ -9723,6 +9812,7 @@ impl SessionManager {
       target_msg.stage_label = Some("思考中…".to_string());
       target_msg.media.clear();
       target_msg.pending_approval = None;
+      target_msg.updated_at_ms = now_ms();
       save_store_atomic(&locked.store_path, &locked.store)?;
       let snap = Self::snapshot_from_locked(&locked);
       (proxy_url, timezone, external_agent, prompt, bound_thread, ctx_prompt, snap)
@@ -9807,6 +9897,7 @@ impl SessionManager {
       } else {
         "已授权，继续执行…".to_string()
       });
+      msg_mut.updated_at_ms = now_ms();
       save_store_atomic(&locked.store_path, &locked.store)?;
       let snap = Self::snapshot_from_locked(&locked);
       (proxy_url, bound_thread, approval, base_text, snap)
@@ -10053,6 +10144,34 @@ impl SessionManager {
               Some(Some(msg)),
               None,
               None,
+              Some(None),
+              true,
+            )
+            .await;
+        }
+        crate::protocol_client::ProtocolOutcome::SentUnconfirmed {
+          partial_text,
+          thread_url,
+          reason,
+        } => {
+          // 审批决定可能已提交：不整轮重发，保留审批前后已拿到的正文。
+          let merged = merge_protocol_reply_text(&base_text, &partial_text);
+          let partial_opt = if merged.trim().is_empty() {
+            None
+          } else {
+            Some(merged)
+          };
+          mgr
+            .update_direct_reply(
+              &app_handle,
+              &key.provider_id,
+              &key.uuid,
+              &mid,
+              GroupReplyStatus::Error,
+              partial_opt,
+              Some(Some(crate::protocol_client::sent_unconfirmed_message(&reason))),
+              None,
+              thread_url,
               Some(None),
               true,
             )
@@ -10887,6 +11006,11 @@ impl SessionManager {
         Err(msg)
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
+      // 伴侣出错即停任务、不会自动重试这一步；文案说明请求可能已执行，
+      // 免得用户以为没发出去又手动再跑一遍。
+      crate::protocol_client::ProtocolOutcome::SentUnconfirmed { reason, .. } => {
+        Err(crate::protocol_client::sent_unconfirmed_message(&reason))
+      }
       crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
         Err(format!("服务端需要高危操作确认：{}", approval.summary))
       }
@@ -11008,7 +11132,7 @@ impl SessionManager {
     include_proxy: bool,
     account_keys: Option<&[String]>,
   ) -> Result<(crate::sync_bundle::SyncBundlePayload, usize), String> {
-    let (accounts, group_chats, external_agents, direct_chats) = {
+    let (accounts, group_chats, external_agents, direct_chats, deleted_group_tombstones) = {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("存在 UUID 归属冲突，请先处理冲突后再导出".to_string());
@@ -11084,6 +11208,9 @@ impl SessionManager {
             grp.members.retain(&member_kept);
             grp.member_roles.retain(|r| member_kept(&r.member));
             grp.thread_bindings.retain(|tb| member_kept(&tb.member));
+            // 子集包的成员名单被裁过，不是用户编辑：清掉元数据戳，
+            // 免得合并时按新戳整组替换、把接收方没选中的成员删掉。
+            grp.metadata_updated_at_ms = 0;
             if grp.members.iter().any(|m| !m.provider_id.is_external()) {
               Some(grp)
             } else {
@@ -11113,11 +11240,18 @@ impl SessionManager {
       } else {
         locked.store.direct_chats.clone()
       };
+      // 子集包不带删群墓碑：选几个账号分享不该删接收方的群。
+      let deleted_group_tombstones = if accounts.len() < total_count {
+        Vec::new()
+      } else {
+        locked.store.deleted_group_tombstones.clone()
+      };
       (
         accounts,
         group_chats,
         locked.store.external_agents.clone(),
         direct_chats,
+        deleted_group_tombstones,
       )
     };
 
@@ -11212,7 +11346,7 @@ impl SessionManager {
       }
     }
 
-    let payload = crate::sync_bundle::SyncBundlePayload {
+    let mut payload = crate::sync_bundle::SyncBundlePayload {
       schema_version: 1,
       exported_at_ms: now_ms(),
       source_platform: platform::current_platform_name().to_string(),
@@ -11221,7 +11355,9 @@ impl SessionManager {
       group_chats,
       external_agents,
       direct_chats,
+      deleted_group_tombstones,
     };
+    crate::sync_bundle::trim_sync_payload_data_media(&mut payload);
     Ok((payload, cookie_account_count))
   }
 
@@ -11263,6 +11399,11 @@ impl SessionManager {
         return Err("存在 UUID 归属冲突，请先处理冲突后再导入".to_string());
       }
 
+      locked.store.deleted_group_tombstones = crate::sync_bundle::merge_group_tombstones(
+        std::mem::take(&mut locked.store.deleted_group_tombstones),
+        payload.deleted_group_tombstones,
+        now_ms(),
+      );
       let local_auth_updated: HashMap<String, u64> = locked
         .store
         .accounts
@@ -11419,30 +11560,55 @@ impl SessionManager {
         grp.members.retain(&member_valid);
         grp.member_roles.retain(|r| member_valid(&r.member));
         grp.thread_bindings.retain(|tb| member_valid(&tb.member));
+        for msg in &mut grp.messages {
+          msg.media = crate::storage::sanitize_group_media(std::mem::take(&mut msg.media));
+        }
         if let Some(existing) = locked.store.group_chats.iter_mut().find(|g| g.id == grp.id) {
-          for m in grp.members {
-            if !existing.members.contains(&m) {
-              existing.members.push(m);
-            }
-          }
-          if existing.shared_context.trim().is_empty() && !grp.shared_context.trim().is_empty() {
-            existing.shared_context = grp.shared_context;
-          }
-          for sk in grp.shared_skills {
-            if !existing.shared_skills.iter().any(|s| s.id == sk.id) {
-              existing.shared_skills.push(sk);
-            }
-          }
-          for msg in grp.messages {
-            if !existing.messages.iter().any(|m| m.id == msg.id) {
-              existing.messages.push(msg);
-            }
-          }
-        } else if !grp.members.is_empty() {
+          // 元数据按编辑戳取新、消息逐条按更新戳/完整度更新，不再只做并集。
+          crate::sync_bundle::merge_group_chat(existing, grp);
+        } else if !grp.members.is_empty()
+          && !crate::sync_bundle::group_covered_by_tombstone(
+            &grp,
+            &locked.store.deleted_group_tombstones,
+          )
+        {
+          let cleared = grp.messages_cleared_at_ms;
+          let mut messages = Vec::new();
+          crate::sync_bundle::merge_chat_messages(
+            &mut messages,
+            std::mem::take(&mut grp.messages),
+            cleared,
+            120,
+          );
+          grp.messages = messages;
           locked.store.group_chats.push(grp);
           merged_groups += 1;
         }
       }
+
+      // 删群传播扫尾：只删被墓碑覆盖（删除后无活动）的群，本机在删除之后
+      // 改过或发过消息的群保留。顺带收拾活动群指针与上下文缓存、套媒体总量。
+      let tombstones = locked.store.deleted_group_tombstones.clone();
+      locked
+        .store
+        .group_chats
+        .retain(|g| !crate::sync_bundle::group_covered_by_tombstone(g, &tombstones));
+      crate::storage::enforce_group_media_budget(&mut locked.store.group_chats);
+      let surviving_group_ids: HashSet<String> =
+        locked.store.group_chats.iter().map(|g| g.id.clone()).collect();
+      if locked
+        .active_group_id
+        .as_ref()
+        .is_some_and(|gid| !surviving_group_ids.contains(gid))
+      {
+        locked.active_group_id = locked.store.group_chats.first().map(|g| g.id.clone());
+      }
+      locked
+        .group_context_synced
+        .retain(|(gid, _), _| surviving_group_ids.contains(gid));
+      locked
+        .group_channel_last_account
+        .retain(|(gid, _), _| surviving_group_ids.contains(gid));
 
       for mut dc in payload.direct_chats {
         let Some(norm_uuid) = normalize_uuid(&dc.account_uuid) else {
@@ -11471,6 +11637,8 @@ impl SessionManager {
         }
         dc.account_uuid = norm_uuid.clone();
         dc.provider_id = Some(target_pid.clone());
+        // 在途状态转终态展示，但不打新戳：这不是一次真实编辑，
+        // 不能盖掉对方随后同步过来的真正完成版本。
         for m in &mut dc.messages {
           if matches!(
             m.status,
@@ -11492,16 +11660,16 @@ impl SessionManager {
           if existing.thread_url.is_none() && dc.thread_url.is_some() {
             existing.thread_url = dc.thread_url;
           }
-          for msg in dc.messages {
-            if !existing.messages.iter().any(|m| m.id == msg.id) {
-              existing.messages.push(msg);
-            }
-          }
-          if existing.messages.len() > 80 {
-            let excess = existing.messages.len() - 80;
-            existing.messages.drain(..excess);
-          }
+          crate::sync_bundle::merge_chat_messages(&mut existing.messages, dc.messages, 0, 80);
         } else {
+          let mut messages = Vec::new();
+          crate::sync_bundle::merge_chat_messages(
+            &mut messages,
+            std::mem::take(&mut dc.messages),
+            0,
+            80,
+          );
+          dc.messages = messages;
           locked.store.direct_chats.push(dc);
         }
       }
@@ -16494,6 +16662,21 @@ impl SessionManager {
     content: &str,
     members: &[(AccountKey, String)],
   ) -> (bool, Vec<AccountKey>) {
+    Self::parse_at_mentions_preferring(content, members, &[])
+  }
+
+  /// 在 `members` 全集上解析正文 @（调用方据此才能发现「@到了不可用成员」，
+  /// 而不是把不可用成员先剔除、解析落空后再误判为没点名）。
+  /// `preferred` 只用于同名消歧：同一个 @ 消耗同样长的一段文本时
+  /// （如两位成员别名相同），优先可用者，避免先出现的不可用同名成员
+  /// 挡住后出现的可用者；更长的明确写法（如 `别名(Muse)`）仍然优先，
+  /// 不会因为对方不可用就改派给别名较短的其他成员。
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  fn parse_at_mentions_preferring(
+    content: &str,
+    members: &[(AccountKey, String)],
+    preferred: &[AccountKey],
+  ) -> (bool, Vec<AccountKey>) {
     let sorted_aliases = Self::build_member_mention_tokens(members);
 
     let mut mentioned = Vec::new();
@@ -16525,6 +16708,10 @@ impl SessionManager {
           return (true, Vec::new());
         }
       }
+      // sorted_aliases 已按 token 长度降序（稳定排序）：第一个命中的就是
+      // 最长明确写法。之后只在「消耗同样长文本」的同名 token 里，
+      // 把不可用者换成 preferred 里的可用者；其余情况保持原有顺序语义。
+      let mut best: Option<(AccountKey, usize)> = None;
       for (key, alias) in &sorted_aliases {
         if let Some(end) = Self::starts_with_ignore_case(after, alias) {
           let needs_ascii_boundary = alias
@@ -16539,10 +16726,22 @@ impl SessionManager {
           {
             continue;
           }
-          if !mentioned.contains(*key) {
-            mentioned.push((*key).clone());
+          match &best {
+            None => best = Some(((*key).clone(), end)),
+            Some((best_key, best_end))
+              if end == *best_end
+                && !preferred.contains(best_key)
+                && preferred.contains(*key) =>
+            {
+              best = Some(((*key).clone(), end));
+            }
+            Some(_) => {}
           }
-          break;
+        }
+      }
+      if let Some((key, _)) = best {
+        if !mentioned.contains(&key) {
+          mentioned.push(key);
         }
       }
     }
@@ -16651,7 +16850,18 @@ impl SessionManager {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    group.shared_context.hash(&mut hasher);
+    // 共享上下文按「实际会注入该成员提示词的那一段」算指纹（Hark 的清洗
+    // 结果与其它成员不同，故按成员取），而不是存盘全量：注入内容一变指纹
+    // 必变（不漏注入）；只改了已被尾部裁剪掉的较早部分时指纹不变，
+    // 不会因为看不见的改动把同一段背景重复注入会话。
+    // 注：沉淀/手动保存知识时调用方仍会主动清掉 group_context_synced
+    // 强制下次重发背景，那是用户明确改动后既有的预期行为。
+    let injected_context = if member.provider_id.is_hark() {
+      Self::sanitize_shared_context_for_hark(&group.shared_context)
+    } else {
+      Self::sanitize_shared_context_for_prompt(&group.shared_context)
+    };
+    injected_context.hash(&mut hasher);
     for skill in &group.shared_skills {
       if skill.enabled {
         skill.id.hash(&mut hasher);
@@ -16720,11 +16930,12 @@ impl SessionManager {
     let (snap, final_name) = {
       let mut locked = self.inner.lock().await;
       let valid_members = Self::normalize_group_members(&locked, members, None)?;
+      let created_at_ms = now_ms();
       let record = GroupChatRecord {
         id: Uuid::new_v4().hyphenated().to_string(),
         name: clean_name.to_string(),
         members: valid_members,
-        created_at_ms: now_ms(),
+        created_at_ms,
         messages: Vec::new(),
         shared_context: String::new(),
         shared_skills: Vec::new(),
@@ -16732,6 +16943,8 @@ impl SessionManager {
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
         thread_bindings: Vec::new(),
+        metadata_updated_at_ms: created_at_ms,
+        messages_cleared_at_ms: 0,
       };
       let new_id = record.id.clone();
       locked.store.group_chats.push(record);
@@ -16782,6 +16995,8 @@ impl SessionManager {
       let prev_name = locked.store.group_chats[idx].name.clone();
       let prev_roles = locked.store.group_chats[idx].member_roles.clone();
       let prev_bindings = locked.store.group_chats[idx].thread_bindings.clone();
+      let prev_metadata_stamp = locked.store.group_chats[idx].metadata_updated_at_ms;
+      locked.store.group_chats[idx].metadata_updated_at_ms = now_ms();
       locked.store.group_chats[idx].name = clean_name.to_string();
       locked.store.group_chats[idx].members = valid_members.clone();
       locked.store.group_chats[idx]
@@ -16795,6 +17010,7 @@ impl SessionManager {
         locked.store.group_chats[idx].members = existing_members;
         locked.store.group_chats[idx].member_roles = prev_roles;
         locked.store.group_chats[idx].thread_bindings = prev_bindings;
+        locked.store.group_chats[idx].metadata_updated_at_ms = prev_metadata_stamp;
         return Err(err);
       }
 
@@ -16889,6 +17105,8 @@ impl SessionManager {
     let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
     let prev_skills = locked.store.group_chats[idx].shared_skills.clone();
     let prev_roles = locked.store.group_chats[idx].member_roles.clone();
+    let prev_metadata_stamp = locked.store.group_chats[idx].metadata_updated_at_ms;
+    locked.store.group_chats[idx].metadata_updated_at_ms = now_ms();
     locked.store.group_chats[idx].shared_context = clean_context;
     locked.store.group_chats[idx].shared_skills = clean_skills;
     locked.store.group_chats[idx].member_roles = clean_roles;
@@ -16896,6 +17114,7 @@ impl SessionManager {
       locked.store.group_chats[idx].shared_context = prev_ctx;
       locked.store.group_chats[idx].shared_skills = prev_skills;
       locked.store.group_chats[idx].member_roles = prev_roles;
+      locked.store.group_chats[idx].metadata_updated_at_ms = prev_metadata_stamp;
       return Err(err);
     }
 
@@ -16938,9 +17157,12 @@ impl SessionManager {
       combined
     };
 
+    let prev_metadata_stamp = locked.store.group_chats[idx].metadata_updated_at_ms;
+    locked.store.group_chats[idx].metadata_updated_at_ms = now_ms();
     locked.store.group_chats[idx].shared_context = final_ctx;
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].shared_context = prev;
+      locked.store.group_chats[idx].metadata_updated_at_ms = prev_metadata_stamp;
       return Err(err);
     }
 
@@ -16966,8 +17188,20 @@ impl SessionManager {
         .position(|g| g.id == group_id)
         .ok_or_else(|| "未找到对应的群聊".to_string())?;
       let removed = locked.store.group_chats.remove(idx);
+      // 留墓碑让删除能同步到另一台；对方在删除之后又活动过的群不会被它删掉。
+      let prev_tombstones = locked.store.deleted_group_tombstones.clone();
+      let deleted_at_ms = now_ms();
+      locked.store.deleted_group_tombstones = crate::sync_bundle::merge_group_tombstones(
+        std::mem::take(&mut locked.store.deleted_group_tombstones),
+        vec![crate::storage::GroupDeletionTombstone {
+          id: removed.id.clone(),
+          deleted_at_ms,
+        }],
+        deleted_at_ms,
+      );
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.group_chats.insert(idx, removed);
+        locked.store.deleted_group_tombstones = prev_tombstones;
         return Err(err);
       }
       #[cfg(desktop)]
@@ -17124,12 +17358,15 @@ impl SessionManager {
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev_mode = locked.store.group_chats[idx].workflow_mode;
     let prev_hops = locked.store.group_chats[idx].max_relay_hops;
+    let prev_metadata_stamp = locked.store.group_chats[idx].metadata_updated_at_ms;
+    locked.store.group_chats[idx].metadata_updated_at_ms = now_ms();
     locked.store.group_chats[idx].workflow_mode = workflow_mode;
     locked.store.group_chats[idx].max_relay_hops = clamped_hops;
 
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].workflow_mode = prev_mode;
       locked.store.group_chats[idx].max_relay_hops = prev_hops;
+      locked.store.group_chats[idx].metadata_updated_at_ms = prev_metadata_stamp;
       return Err(err);
     }
 
@@ -17207,8 +17444,11 @@ impl SessionManager {
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
+    let prev_cleared = locked.store.group_chats[idx].messages_cleared_at_ms;
+    locked.store.group_chats[idx].messages_cleared_at_ms = now_ms();
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].messages = prev;
+      locked.store.group_chats[idx].messages_cleared_at_ms = prev_cleared;
       return Err(err);
     }
     #[cfg(desktop)]
@@ -17241,14 +17481,21 @@ impl SessionManager {
     let prev_msgs = std::mem::take(&mut locked.store.group_chats[idx].messages);
     let prev_bindings = std::mem::take(&mut locked.store.group_chats[idx].thread_bindings);
     let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
+    let prev_cleared = locked.store.group_chats[idx].messages_cleared_at_ms;
+    let prev_metadata_stamp = locked.store.group_chats[idx].metadata_updated_at_ms;
+    locked.store.group_chats[idx].messages_cleared_at_ms = now_ms();
     if !keep_shared_context {
       locked.store.group_chats[idx].shared_context.clear();
+      // 清掉的共享上下文要靠元数据戳传播；保留上下文时元数据没变，不打戳。
+      locked.store.group_chats[idx].metadata_updated_at_ms = now_ms();
     }
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       let g = &mut locked.store.group_chats[idx];
       g.messages = prev_msgs;
       g.thread_bindings = prev_bindings;
       g.shared_context = prev_ctx;
+      g.messages_cleared_at_ms = prev_cleared;
+      g.metadata_updated_at_ms = prev_metadata_stamp;
       return Err(err);
     }
     #[cfg(desktop)]
@@ -17457,8 +17704,34 @@ impl SessionManager {
     auto_channels: Option<Vec<String>>,
     now: u64,
   ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
-    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, eligible_members);
+    // 正文 @ 必须在成员全集上解析，不能只看 eligible_members：否则
+    // 「@未登录/状态异常的成员」会解析落空，被误判成没点名而扩成全体。
+    // 同名成员优先可用者（见 parse_at_mentions_preferring）。
+    let all_members: Vec<(AccountKey, String)> = match locked
+      .store
+      .group_chats
+      .iter()
+      .find(|g| g.id == group_id)
+      .map(|g| g.members.clone())
+    {
+      Some(member_keys) => member_keys
+        .iter()
+        .map(|m| {
+          // 账号记录已缺失的成员用前端同款的 uuid 前 6 位作别名，
+          // 这样正文 @ 到他也能被认出来报错，而不是解析落空。
+          let alias = Self::resolve_member_alias_locked(locked, m)
+            .unwrap_or_else(|| m.uuid.chars().take(6).collect());
+          (m.clone(), alias)
+        })
+        .collect(),
+      None => eligible_members.to_vec(),
+    };
+    let eligible_keys: Vec<AccountKey> =
+      eligible_members.iter().map(|(k, _)| k.clone()).collect();
+    let (mention_all, mentioned_keys) =
+      Self::parse_at_mentions_preferring(trimmed_content, &all_members, &eligible_keys);
     if mention_all {
+      // @全体 的正常语义不变：发给全部可用成员，不逐个提示不可用者。
       return Ok(
         eligible_members
           .iter()
@@ -17467,61 +17740,77 @@ impl SessionManager {
       );
     }
 
-    let requested_keys: Vec<AccountKey> = target_members
-      .unwrap_or_default()
-      .into_iter()
-      .filter_map(|k| {
-        normalize_uuid(&k.uuid).map(|uuid| AccountKey {
-          provider_id: k.provider_id,
-          uuid,
-        })
-      })
-      .collect();
-
-    let has_inline_mentions = !mentioned_keys.is_empty();
-    let explicit_targets: Vec<(AccountKey, String)> = if has_inline_mentions {
-      mentioned_keys
-        .into_iter()
-        .filter_map(|mk| {
-          eligible_members
-            .iter()
-            .find(|(ek, _)| ek == &mk)
-            .cloned()
-        })
-        .collect()
-    } else if !requested_keys.is_empty() {
-      let mut seen = Vec::new();
-      requested_keys
+    let unavailable_label = |key: &AccountKey| -> String {
+      all_members
         .iter()
-        .filter_map(|rk| {
-          if seen.contains(&rk) {
-            return None;
-          }
-          let found = eligible_members.iter().find(|(ek, _)| ek == rk).cloned()?;
-          seen.push(rk);
-          Some(found)
+        .find(|(k, _)| k == key)
+        .map(|(_, a)| a.clone())
+        .or_else(|| Self::resolve_member_alias_locked(locked, key))
+        .unwrap_or_else(|| {
+          format!(
+            "未知成员（{}）",
+            key.uuid.chars().take(6).collect::<String>()
+          )
         })
-        .collect()
-    } else {
-      Vec::new()
     };
 
-    if has_inline_mentions && explicit_targets.is_empty() {
-      return Err("指定的 @成员当前未登录或不可用，请重新选择".to_string());
-    }
-
-    let mut parsed_channels: Vec<ProviderId> = Vec::new();
-    for raw_ch in auto_channels.unwrap_or_default() {
-      if let Some(pid) = ProviderId::parse(&raw_ch) {
-        if !parsed_channels.contains(&pid) {
-          parsed_channels.push(pid);
+    // 明确指定只有两条路径：正文 @，或芯片 target_members（分类芯片在
+    // 前端已展开成成员列表，同样走这里）。正文 @ 优先于芯片，与输入框
+    // 提示「将仅转发给被提及成员」一致；只要明确指定了人，下面就绝不
+    // 再回落到全体。
+    let mut explicit_keys: Vec<AccountKey> = Vec::new();
+    let mut unavailable_labels: Vec<String> = Vec::new();
+    let mut has_explicit_selection = false;
+    if !mentioned_keys.is_empty() {
+      has_explicit_selection = true;
+      explicit_keys = mentioned_keys;
+    } else {
+      for raw in target_members.unwrap_or_default() {
+        has_explicit_selection = true;
+        match normalize_uuid(&raw.uuid) {
+          Some(uuid) => {
+            let key = AccountKey {
+              provider_id: raw.provider_id,
+              uuid,
+            };
+            if !explicit_keys.contains(&key) {
+              explicit_keys.push(key);
+            }
+          }
+          None => {
+            // 格式非法的指定也不能静默丢弃，否则同样会落空扩成全体。
+            let label = "未知成员".to_string();
+            if !unavailable_labels.contains(&label) {
+              unavailable_labels.push(label);
+            }
+          }
         }
       }
     }
 
-    let explicit_providers: std::collections::HashSet<ProviderId> = explicit_targets
+    let mut explicit_targets: Vec<(AccountKey, String)> = Vec::new();
+    for key in &explicit_keys {
+      match eligible_members.iter().find(|(ek, _)| ek == key) {
+        Some(found) => explicit_targets.push(found.clone()),
+        None => unavailable_labels.push(unavailable_label(key)),
+      }
+    }
+
+    let mut parsed_channels: Vec<ProviderId> = Vec::new();
+    for raw_ch in auto_channels.unwrap_or_default() {
+      let Some(pid) = ProviderId::parse(&raw_ch) else {
+        return Err(format!("指定的自动选号渠道不存在：{}", raw_ch.trim()));
+      };
+      if !parsed_channels.contains(&pid) {
+        parsed_channels.push(pid);
+      }
+    }
+
+    // 同渠道互斥按「明确指定的渠道」算，包括不可用的被 @ 者：@了某渠道
+    // 的不可用成员时，不再用同渠道自动选号偷偷换一个人顶上。
+    let explicit_providers: std::collections::HashSet<ProviderId> = explicit_keys
       .iter()
-      .map(|(k, _)| k.provider_id.clone())
+      .map(|k| k.provider_id.clone())
       .collect();
 
     let mut auto_targets: Vec<(AccountKey, String, Option<ProviderId>)> = Vec::new();
@@ -17546,8 +17835,15 @@ impl SessionManager {
     }
 
     if explicit_targets.is_empty() && auto_targets.is_empty() {
-      if !requested_keys.is_empty() {
-        return Err("指定的 @成员当前未登录或不可用，请重新选择".to_string());
+      if has_explicit_selection {
+        return Err(if unavailable_labels.is_empty() {
+          "指定的 @成员当前未登录或不可用，请重新选择".to_string()
+        } else {
+          format!(
+            "指定的 @成员当前未登录或不可用：{}，请重新选择",
+            unavailable_labels.join("、")
+          )
+        });
       }
       return Ok(
         eligible_members
@@ -17555,6 +17851,15 @@ impl SessionManager {
           .map(|(k, a)| (k.clone(), a.clone(), None))
           .collect(),
       );
+    }
+
+    if !unavailable_labels.is_empty() {
+      // 还有可用目标（被 @ 的可用者或跨渠道自动选号）时照常发送，
+      // 但要明确告诉用户跳过了谁，不能静默少发。
+      locked.notice = Some(format!(
+        "已跳过未登录或不可用的成员：{}，其余成员照常发送",
+        unavailable_labels.join("、")
+      ));
     }
 
     let mut combined: Vec<(AccountKey, String, Option<ProviderId>)> = explicit_targets
@@ -17628,6 +17933,7 @@ impl SessionManager {
           auto_routed_channel: None,
           media: Vec::new(),
           pending_approval: None,
+          updated_at_ms: ts,
         });
 
         let total_targets = target_accounts.len();
@@ -17660,6 +17966,7 @@ impl SessionManager {
             auto_routed_channel: auto_ch.as_ref().map(|p| p.as_str().to_string()),
             media: Vec::new(),
             pending_approval: None,
+            updated_at_ms: ts + (offset as u64) + 1,
           });
           jobs.push((offset, member_key, reply_msg_id, stage_label, auto_ch));
         }
@@ -17695,15 +18002,17 @@ impl SessionManager {
           });
         }
         GroupWorkflowMode::A2aRelay => {
-          let initial_visited: Vec<AccountKey> =
-            dispatch_jobs.iter().map(|(_, k, _, _, _)| k.clone()).collect();
+          // 本轮所有链共享一张 (跳数, 成员) 认领表：首轮参与过的人仍可
+          // 被接力 @，但同一跳内不会被两条链重复触发。
+          let relay_claims: GroupA2aRelayClaims =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
           for (order_idx, member_key, msg_id, _, _) in dispatch_jobs {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
             let raw_content = trimmed.clone();
-            let visited = initial_visited.clone();
+            let claims = Arc::clone(&relay_claims);
             tauri::async_runtime::spawn(async move {
               if order_idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 40))
@@ -17718,7 +18027,7 @@ impl SessionManager {
                   uid,
                   raw_content,
                   0,
-                  visited,
+                  claims,
                 )
                 .await;
             });
@@ -17774,7 +18083,7 @@ impl SessionManager {
     hop_depth: u8,
     auto_channel: Option<&ProviderId>,
   ) -> Option<(AccountKey, String)> {
-    if let Some(reply) = self
+    let first_outcome = self
       .run_group_member_turn(
         app,
         group_id,
@@ -17787,8 +18096,8 @@ impl SessionManager {
         attachment,
         hop_depth,
       )
-      .await
-    {
+      .await;
+    if let GroupMemberTurnOutcome::Reply(reply) = first_outcome {
       let mut locked = self.inner.lock().await;
       locked.group_channel_last_account.insert(
         (group_id.to_string(), member_key.provider_id.clone()),
@@ -17804,6 +18113,11 @@ impl SessionManager {
       locked
         .account_cooldown_until_ms
         .insert(member_key.clone(), now + AUTO_ROUTE_COOLDOWN_MS);
+      // 提问可能/已经到达服务端（已发送待确认或等授权）时绝不换号重发，
+      // 哪怕正文还是空的；消息上已有明确状态，等用户同步或手动决定。
+      if !first_outcome.allows_auto_failover() {
+        return None;
+      }
       if let Some(channel_pid) = auto_channel {
         let Some(g_idx) = locked
           .store
@@ -17847,6 +18161,7 @@ impl SessionManager {
           m.status = GroupReplyStatus::Queued;
           m.error = None;
           m.content.clear();
+          m.updated_at_ms = now_ms();
         }
         if let Some(um) = locked.store.group_chats[g_idx]
           .messages
@@ -17855,6 +18170,7 @@ impl SessionManager {
         {
           if let Some(slot) = um.targets.iter_mut().find(|t| *t == member_key) {
             *slot = next_key.clone();
+            um.updated_at_ms = now_ms();
           }
         }
         let _ = save_store_atomic(&locked.store_path, &locked.store);
@@ -17866,7 +18182,7 @@ impl SessionManager {
 
     if let Some((next_key, snap)) = failover_snap {
       self.emit_snapshot(app, &snap);
-      if let Some(reply) = self
+      if let GroupMemberTurnOutcome::Reply(reply) = self
         .run_group_member_turn(
           app,
           group_id,
@@ -17972,12 +18288,15 @@ impl SessionManager {
         let prev_status = msg_mut.status;
         let prev_content = std::mem::take(&mut msg_mut.content);
         let prev_error = msg_mut.error.take();
+        let prev_updated = msg_mut.updated_at_ms;
         msg_mut.status = GroupReplyStatus::Queued;
+        msg_mut.updated_at_ms = now_ms();
         if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
           let msg_revert = &mut locked.store.group_chats[g_idx].messages[msg_idx];
           msg_revert.status = prev_status;
           msg_revert.content = prev_content;
           msg_revert.error = prev_error;
+          msg_revert.updated_at_ms = prev_updated;
           return Err(err);
         }
 
@@ -18140,13 +18459,16 @@ impl SessionManager {
         let prev_status = m.status;
         let prev_content = std::mem::replace(&mut m.content, final_text);
         let prev_error = m.error.take();
+        let prev_updated = m.updated_at_ms;
         m.status = GroupReplyStatus::Done;
+        m.updated_at_ms = now_ms();
         if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
           if let Some(g_rev) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
             if let Some(m_rev) = g_rev.messages.iter_mut().find(|m| m.id == msg_id) {
               m_rev.status = prev_status;
               m_rev.content = prev_content;
               m_rev.error = prev_error;
+              m_rev.updated_at_ms = prev_updated;
             }
           }
           return Err(err);
@@ -18214,6 +18536,9 @@ impl SessionManager {
           m.error = err;
           changed = true;
         }
+      }
+      if changed {
+        m.updated_at_ms = now_ms();
       }
       if !changed && !persist {
         return true;
@@ -18588,8 +18913,52 @@ impl SessionManager {
     Some(s.chars().take(240).collect())
   }
 
+  /// 把共享上下文裁到 `max_chars` 字（按 char 计，不切坏多字节字符），
+  /// 保留尾部：存盘时新结论追加在尾部、超 8000 字也留尾部，提示词再取
+  /// 开头的话，上下文一长最新结论就永远进不了提示词。
+  /// 切点落在条目/行中间时，尽量在尾部前四分之一内找到条目（空行）或
+  /// 行边界再开始，免得注入半句话；找不到（比如一整段超长单行）就保留
+  /// 原始尾部，宁可半句也不要把预算扔掉一大截。省略标记计入上限。
+  fn truncate_shared_context_tail(text: &str, max_chars: usize) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+      return text.to_string();
+    }
+    const MARKER: &str = "…（较早的共享上下文已省略）\n";
+    let budget = max_chars.saturating_sub(MARKER.chars().count());
+    if budget == 0 {
+      return MARKER.chars().take(max_chars).collect();
+    }
+    let tail_start = text
+      .char_indices()
+      .nth(total_chars - budget)
+      .map(|(idx, _)| idx)
+      .unwrap_or(text.len());
+    let tail = &text[tail_start..];
+    // 切点正好在行首时尾部本身就是干净的，不要再丢掉第一条完整条目。
+    let starts_at_line_start = text[..tail_start].chars().next_back() == Some('\n');
+    let start = if starts_at_line_start {
+      0
+    } else {
+      let window_end = tail
+        .char_indices()
+        .nth(budget / 4)
+        .map(|(idx, _)| idx)
+        .unwrap_or(tail.len());
+      let window = &tail[..window_end];
+      if let Some(pos) = window.find("\n\n") {
+        pos + 2
+      } else if let Some(pos) = window.find('\n') {
+        pos + 1
+      } else {
+        0
+      }
+    };
+    format!("{MARKER}{}", tail[start..].trim_start_matches('\n'))
+  }
+
   #[allow(clippy::too_many_arguments)]
-  fn sanitize_shared_context_for_prompt(raw: &str) -> String {
+  fn sanitize_shared_context_lines(raw: &str) -> String {
     let mut out_lines: Vec<String> = Vec::new();
     let mut idx = 0usize;
     for line in raw.trim().lines() {
@@ -18618,7 +18987,14 @@ impl SessionManager {
       }
       out_lines.push(line.to_string());
     }
-    out_lines.join("\n").chars().take(3000).collect()
+    out_lines.join("\n")
+  }
+
+  fn sanitize_shared_context_for_prompt(raw: &str) -> String {
+    Self::truncate_shared_context_tail(
+      &Self::sanitize_shared_context_lines(raw),
+      GROUP_SHARED_CONTEXT_PROMPT_CHAR_LIMIT,
+    )
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -18723,7 +19099,9 @@ impl SessionManager {
   }
 
   fn sanitize_shared_context_for_hark(raw: &str) -> String {
-    let base = Self::sanitize_shared_context_for_prompt(raw);
+    // 先在未裁剪的清洗结果上做 Hark 改写，最后统一取尾部：不能先裁
+    // 3000 字再改写，否则最新结论可能在改写前就被裁掉。
+    let base = Self::sanitize_shared_context_lines(raw);
     let mut out_lines: Vec<String> = Vec::new();
     for line in base.lines() {
       let t = line.trim();
@@ -18748,7 +19126,10 @@ impl SessionManager {
       }
       out_lines.push(line.to_string());
     }
-    out_lines.join("\n").chars().take(3000).collect()
+    Self::truncate_shared_context_tail(
+      &out_lines.join("\n"),
+      GROUP_SHARED_CONTEXT_PROMPT_CHAR_LIMIT,
+    )
   }
 
   async fn build_turn_prompt_for_member(
@@ -18979,6 +19360,7 @@ impl SessionManager {
     msg_id: &str,
     media: Vec<crate::storage::GroupMediaAttachment>,
   ) {
+    let media = crate::storage::sanitize_group_media(media);
     if media.is_empty() {
       return;
     }
@@ -18991,6 +19373,8 @@ impl SessionManager {
         return;
       };
       m.media = media;
+      m.updated_at_ms = now_ms();
+      crate::storage::enforce_group_media_budget(&mut locked.store.group_chats);
       let _ = save_store_atomic(&locked.store_path, &locked.store);
       Self::snapshot_from_locked(&locked)
     };
@@ -19010,7 +19394,8 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
-  ) -> Option<Option<String>> {
+  ) -> Option<GroupMemberTurnOutcome> {
+    // None = 确认提问没发出去，调用方回退网页；Some(..) = 本轮已定局。
     let (enabled, proxy_url, timezone, bound_thread_url) = {
       let locked = self.inner.lock().await;
       let Some(acc) = locked
@@ -19195,7 +19580,7 @@ impl SessionManager {
             true,
           )
           .await;
-        Some(Some(reply.text))
+        Some(GroupMemberTurnOutcome::Reply(reply.text))
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
         self.invalidate_windows_protocol_cookie_cache(&member_key);
@@ -19214,9 +19599,15 @@ impl SessionManager {
             true,
           )
           .await;
-        Some(None)
+        // 鉴权失败都发生在提问被接受之前（或被服务端明确拒绝），
+        // 自动选号仍可换号，语义同旧版。
+        Some(GroupMemberTurnOutcome::Failed)
       }
-      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+      crate::protocol_client::ProtocolOutcome::NeedsApproval {
+        partial_text,
+        approval,
+        ..
+      } => {
         let err_msg = if self.auto_approve.load(Ordering::SeqCst)
           && is_dangerous_protocol_approval(&approval)
         {
@@ -19224,18 +19615,62 @@ impl SessionManager {
         } else {
           format!("当前操作需要授权确认：{}", approval.summary)
         };
+        let partial_opt = if partial_text.trim().is_empty() {
+          None
+        } else {
+          Some(partial_text)
+        };
         self
           .update_group_message_state(
             app,
             group_id,
             msg_id,
             GroupReplyStatus::Error,
-            None,
+            partial_opt,
             Some(Some(err_msg)),
             true,
           )
           .await;
-        Some(None)
+        // 提问已发出、正等授权：不回退网页，也不许自动选号换号重发。
+        Some(GroupMemberTurnOutcome::SentNoResend)
+      }
+      crate::protocol_client::ProtocolOutcome::SentUnconfirmed {
+        partial_text,
+        thread_url,
+        reason,
+      } => {
+        eprintln!(
+          "[protocol] {:?} {} -> SentUnconfirmed: {}",
+          member_key.provider_id, member_key.uuid, reason
+        );
+        if let Some(new_thread_url) = thread_url {
+          self
+            .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
+            .await;
+        }
+        // Error 状态自带现成的「重试 / 同步回复 / 前往查看」入口，且不新增
+        // 持久化状态枚举（WebDAV 对端旧版不会因未知状态读坏存档）；
+        // 文案把「已发送待确认」说清楚，手动重试与否由用户决定。
+        let partial_opt = if partial_text.trim().is_empty() {
+          None
+        } else {
+          Some(partial_text)
+        };
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            partial_opt,
+            Some(Some(format!(
+              "{}可先点「同步回复」或「前往查看」。",
+              crate::protocol_client::sent_unconfirmed_message(&reason)
+            ))),
+            true,
+          )
+          .await;
+        Some(GroupMemberTurnOutcome::SentNoResend)
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(reason) => {
         eprintln!(
@@ -19361,7 +19796,7 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
-  ) -> Option<String> {
+  ) -> GroupMemberTurnOutcome {
     let transport = {
       let locked = self.inner.lock().await;
       Self::resolve_member_transport_locked(&locked, member_key).await
@@ -19381,7 +19816,7 @@ impl SessionManager {
             true,
           )
           .await;
-        return None;
+        return GroupMemberTurnOutcome::Failed;
       }
     };
 
@@ -19455,7 +19890,8 @@ impl SessionManager {
             }
             Self::apply_desktop_layout_locked(app, &locked);
           }
-          reply
+          // 网页路径本次不改语义：成功/失败按原样，失败仍可自动换号。
+          GroupMemberTurnOutcome::from_reply_option(reply)
         }
         #[cfg(not(desktop))]
         {
@@ -19471,24 +19907,27 @@ impl SessionManager {
               true,
             )
             .await;
-          None
+          GroupMemberTurnOutcome::Failed
         }
       }
       ResolvedMemberTransport::OpenAiApi { agent }
       | ResolvedMemberTransport::LocalCli { agent } => {
-        self
-          .execute_external_member_turn(
-            app,
-            group_id,
-            member_key,
-            &agent,
-            msg_id,
-            user_msg_id,
-            raw_user_content,
-            stage_instruction,
-            hop_depth,
-          )
-          .await
+        // API/CLI 路径本次不改语义，同网页路径。
+        GroupMemberTurnOutcome::from_reply_option(
+          self
+            .execute_external_member_turn(
+              app,
+              group_id,
+              member_key,
+              &agent,
+              msg_id,
+              user_msg_id,
+              raw_user_content,
+              stage_instruction,
+              hop_depth,
+            )
+            .await,
+        )
       }
     }
   }
@@ -20310,12 +20749,18 @@ impl SessionManager {
     None
   }
 
+  /// 从一条回复的 @ 里挑下一跳目标。语义：已在首轮或更早跳数参与过
+  /// 不是排除理由（否则默认发全体时首轮全员「已访问」，接力永远触发
+  /// 不了）；只排除发言者自己（自 @ 不接力）、本跳已被其他链认领的
+  /// 成员，以及同一条回复里的重复 @，每条回复最多触发 `max_per_hop`
+  /// 人。死循环由 max_relay_hops 总跳数上限兜底：A→B→A 的往返最多
+  /// 走到跳数上限就停。
   #[cfg_attr(not(desktop), allow(dead_code))]
   fn select_a2a_relay_targets(
     reply_text: &str,
     speaker: &AccountKey,
     eligible_members: &[(AccountKey, String)],
-    visited: &[AccountKey],
+    claimed_this_hop: &[AccountKey],
     max_per_hop: usize,
   ) -> Vec<AccountKey> {
     let (mention_all, mentioned) = Self::parse_at_mentions(reply_text, eligible_members);
@@ -20324,11 +20769,47 @@ impl SessionManager {
     } else {
       mentioned
     };
-    candidates
-      .into_iter()
-      .filter(|k| k != speaker && !visited.contains(k))
-      .take(max_per_hop)
-      .collect()
+    let mut picked: Vec<AccountKey> = Vec::new();
+    for key in candidates {
+      if picked.len() >= max_per_hop {
+        break;
+      }
+      if &key != speaker && !claimed_this_hop.contains(&key) && !picked.contains(&key) {
+        picked.push(key);
+      }
+    }
+    picked
+  }
+
+  /// 在本轮发送共享的认领表上，为 `next_hop` 认领下一跳目标：同一跳内
+  /// 每位成员跨所有并行链最多被触发一次（先认领者得，后来者跳过该成员、
+  /// 名额顺延给回复里 @ 的下一个人）；不同跳数互不影响，所以成员可以
+  /// 在后一跳被再次 @。调用方须在认领表锁内调用，保证并行链不重认。
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  fn claim_a2a_relay_targets(
+    claims: &mut HashSet<(u8, AccountKey)>,
+    next_hop: u8,
+    reply_text: &str,
+    speaker: &AccountKey,
+    eligible_members: &[(AccountKey, String)],
+    max_per_hop: usize,
+  ) -> Vec<AccountKey> {
+    let claimed_this_hop: Vec<AccountKey> = claims
+      .iter()
+      .filter(|(hop, _)| *hop == next_hop)
+      .map(|(_, key)| key.clone())
+      .collect();
+    let targets = Self::select_a2a_relay_targets(
+      reply_text,
+      speaker,
+      eligible_members,
+      &claimed_this_hop,
+      max_per_hop,
+    );
+    for key in &targets {
+      claims.insert((next_hop, key.clone()));
+    }
+    targets
   }
 
   async fn run_group_review_pipeline(
@@ -20482,7 +20963,7 @@ impl SessionManager {
     user_msg_id: String,
     raw_user_content: String,
     hop_depth: u8,
-    visited: Vec<AccountKey>,
+    relay_claims: GroupA2aRelayClaims,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
     let stage_hint = if hop_depth > 0 {
@@ -20526,11 +21007,6 @@ impl SessionManager {
       return;
     }
 
-    let mut active_visited = visited;
-    if !active_visited.contains(&actual_key) {
-      active_visited.push(actual_key.clone());
-    }
-
     let next_hops = {
       let mut locked = self.inner.lock().await;
       let Some(g_idx) = locked
@@ -20571,27 +21047,29 @@ impl SessionManager {
         })
         .collect();
 
-      let next_targets = Self::select_a2a_relay_targets(
-        &reply_text,
-        &actual_key,
-        &eligible_members,
-        &active_visited,
-        2,
-      );
+      let next_hop = hop_depth + 1;
+      // 认领表锁内选人+认领一步完成；这里同时持有 inner 锁，认领表只在
+      // 这一处上锁，不存在反序上锁的死锁路径。
+      let next_targets = {
+        let mut claims = relay_claims
+          .lock()
+          .unwrap_or_else(|err| err.into_inner());
+        Self::claim_a2a_relay_targets(
+          &mut claims,
+          next_hop,
+          &reply_text,
+          &actual_key,
+          &eligible_members,
+          2,
+        )
+      };
       if next_targets.is_empty() {
         return;
       }
 
       let speaker_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
         .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
-      let next_hop = hop_depth + 1;
       let stage_label = format!("A2A 接力 #{next_hop}");
-      let mut next_visited = active_visited.clone();
-      for k in &next_targets {
-        if !next_visited.contains(k) {
-          next_visited.push(k.clone());
-        }
-      }
 
       let ts = now_ms();
       let snippet: String = reply_text.trim().chars().take(600).collect();
@@ -20618,8 +21096,9 @@ impl SessionManager {
           auto_routed_channel: None,
           media: Vec::new(),
           pending_approval: None,
+          updated_at_ms: ts + (offset as u64) + 1,
         });
-        spawned.push((target_key, reply_msg_id, relay_prompt.clone(), next_visited.clone()));
+        spawned.push((target_key, reply_msg_id, relay_prompt.clone()));
       }
       if save_store_atomic(&locked.store_path, &locked.store).is_err() {
         return;
@@ -20630,7 +21109,7 @@ impl SessionManager {
 
     if let Some((snap, spawned, next_hop)) = next_hops {
       self.emit_snapshot(&app, &snap);
-      for (target_key, new_msg_id, relay_prompt, next_visited) in spawned {
+      for (target_key, new_msg_id, relay_prompt) in spawned {
         let mgr = Arc::clone(&self);
         let app_h = app.clone();
         let gid = group_id.clone();
@@ -20643,7 +21122,7 @@ impl SessionManager {
           uid,
           relay_prompt,
           next_hop,
-          next_visited,
+          Arc::clone(&relay_claims),
         ));
       }
     }
@@ -20723,6 +21202,7 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -20815,6 +21295,7 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -20967,6 +21448,8 @@ mod tests {
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
       messages: vec![
         GroupChatMessage {
           id: "msg-old-removed".to_string(),
@@ -20983,6 +21466,7 @@ mod tests {
           auto_routed_channel: None,
           media: Vec::new(),
           pending_approval: None,
+          updated_at_ms: 0,
         },
         GroupChatMessage {
           id: "msg-u-1".to_string(),
@@ -20999,6 +21483,7 @@ mod tests {
           auto_routed_channel: None,
           media: Vec::new(),
           pending_approval: None,
+          updated_at_ms: 0,
         },
         GroupChatMessage {
           id: "msg-a-1".to_string(),
@@ -21015,6 +21500,7 @@ mod tests {
           auto_routed_channel: None,
           media: Vec::new(),
           pending_approval: None,
+          updated_at_ms: 0,
         },
         GroupChatMessage {
           id: "msg-a-2".to_string(),
@@ -21031,6 +21517,7 @@ mod tests {
           auto_routed_channel: None,
           media: Vec::new(),
           pending_approval: None,
+          updated_at_ms: 0,
         },
       ],
     };
@@ -21044,6 +21531,7 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -21234,14 +21722,16 @@ mod tests {
     );
     assert_eq!(picked, vec![cli_key.clone(), k3.clone()]);
 
-    let visited_blocked = SessionManager::select_a2a_relay_targets(
+    // 本跳已被其他链认领的成员不再重复触发；跨跳可再次 @ 见
+    // a2a_relay_claims_allow_revisit_across_hops_but_not_within_hop。
+    let claimed_blocked = SessionManager::select_a2a_relay_targets(
       "再交回 @DeepSeek-API 或 @ClaudeCLI",
       &k3,
       &members,
       &[api_key.clone(), cli_key.clone(), k3.clone()],
       2,
     );
-    assert!(visited_blocked.is_empty());
+    assert!(claimed_blocked.is_empty());
 
     let mut acc = make_test_account(ProviderId::muse(), &k3.uuid, "Muse-C");
     acc.auth_state = AuthState::Authenticated;
@@ -21264,6 +21754,8 @@ mod tests {
           thread_url: "https://muse.ai/c/bound-1".to_string(),
           updated_at_ms: 1,
         }],
+        metadata_updated_at_ms: 0,
+        messages_cleared_at_ms: 0,
       });
     }
 
@@ -21420,6 +21912,8 @@ mod tests {
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -21545,6 +22039,8 @@ mod tests {
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -21585,6 +22081,403 @@ mod tests {
 
     drop(locked);
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn resolve_group_dispatch_targets_never_expands_explicit_unavailable_to_all() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-unavail-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let m1 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000701".to_string(),
+    };
+    let m_out = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000702".to_string(),
+    };
+    let m_err = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000703".to_string(),
+    };
+    let h1 = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-000000000704".to_string(),
+    };
+    // 同名且不可用者在成员顺序里排在前面。
+    let dup_out = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000705".to_string(),
+    };
+    let dup_ok = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-000000000706".to_string(),
+    };
+    // 账号记录已缺失的成员（前端别名显示为 uuid 前 6 位）。
+    let missing = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "abcdef00-0000-4000-8000-000000000707".to_string(),
+    };
+
+    let mut am1 = make_test_account(ProviderId::muse(), &m1.uuid, "Muse1");
+    am1.auth_state = AuthState::Authenticated;
+    am1.quota_percent = Some(50);
+    let mut am_out = make_test_account(ProviderId::muse(), &m_out.uuid, "MuseOut");
+    am_out.auth_state = AuthState::LoggedOut;
+    let mut am_err = make_test_account(ProviderId::muse(), &m_err.uuid, "MuseErr");
+    am_err.auth_state = AuthState::Authenticated;
+    let mut ah1 = make_test_account(ProviderId::hark(), &h1.uuid, "Hark1");
+    ah1.auth_state = AuthState::Authenticated;
+    ah1.quota_percent = Some(80);
+    let mut a_dup_out = make_test_account(ProviderId::muse(), &dup_out.uuid, "同名");
+    a_dup_out.auth_state = AuthState::LoggedOut;
+    let mut a_dup_ok = make_test_account(ProviderId::hark(), &dup_ok.uuid, "同名");
+    a_dup_ok.auth_state = AuthState::Authenticated;
+    a_dup_ok.quota_percent = Some(70);
+
+    let mut locked = mgr.inner.lock().await;
+    locked.store.accounts = vec![am1, am_out, am_err, ah1, a_dup_out, a_dup_ok];
+    locked
+      .account_page_errors
+      .insert(m_err.clone(), "页面异常".to_string());
+    locked.store.group_chats.push(GroupChatRecord {
+      id: "g-unavail-1".to_string(),
+      name: "不可用成员测试群".to_string(),
+      members: vec![
+        m1.clone(),
+        m_out.clone(),
+        m_err.clone(),
+        h1.clone(),
+        dup_out.clone(),
+        dup_ok.clone(),
+        missing,
+      ],
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      thread_bindings: Vec::new(),
+      metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
+    });
+    let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
+    let eligible_keys: Vec<AccountKey> = eligible.iter().map(|(k, _)| k.clone()).collect();
+    assert_eq!(eligible_keys, vec![m1.clone(), h1.clone(), dup_ok.clone()]);
+
+    fn resolve(
+      locked: &mut InnerState,
+      eligible: &[(AccountKey, String)],
+      content: &str,
+      targets: Option<Vec<AccountKey>>,
+      auto: Option<Vec<String>>,
+    ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
+      SessionManager::resolve_group_dispatch_targets_locked(
+        locked,
+        "g-unavail-1",
+        content,
+        eligible,
+        targets,
+        auto,
+        20_000,
+      )
+    }
+    fn keys(routed: &[(AccountKey, String, Option<ProviderId>)]) -> Vec<AccountKey> {
+      routed.iter().map(|(k, _, _)| k.clone()).collect()
+    }
+
+    // 正文只 @ 未登录 / 状态异常成员：报错点名，绝不扩成全体。
+    let err = resolve(&mut locked, &eligible, "@MuseOut 请看下", None, None).unwrap_err();
+    assert!(err.contains("MuseOut"), "{err}");
+    let err = resolve(&mut locked, &eligible, "@MuseErr 请看下", None, None).unwrap_err();
+    assert!(err.contains("MuseErr"), "{err}");
+    let err = resolve(&mut locked, &eligible, "@abcdef 请看下", None, None).unwrap_err();
+    assert!(err.contains("abcdef"), "{err}");
+    // 正文 @ 优先于芯片：@ 的人不可用时也不能偷偷改发芯片里的人。
+    assert!(resolve(
+      &mut locked,
+      &eligible,
+      "@MuseOut 请看下",
+      Some(vec![m1.clone()]),
+      None,
+    )
+    .is_err());
+
+    // 正文 @ 混合：可用者照常，跳过谁要提示。
+    locked.notice = None;
+    let routed = resolve(&mut locked, &eligible, "@MuseOut @Hark1 请看下", None, None).unwrap();
+    assert_eq!(keys(&routed), vec![h1.clone()]);
+    assert!(locked
+      .notice
+      .as_deref()
+      .is_some_and(|n| n.contains("MuseOut")));
+
+    // 芯片（含前端展开的分类芯片）：全不可用报错，混合则跳过并提示。
+    assert!(resolve(
+      &mut locked,
+      &eligible,
+      "请看下",
+      Some(vec![m_out.clone()]),
+      None,
+    )
+    .is_err());
+    locked.notice = None;
+    let routed = resolve(
+      &mut locked,
+      &eligible,
+      "请看下",
+      Some(vec![m_out.clone(), m_err.clone(), m1.clone()]),
+      None,
+    )
+    .unwrap();
+    assert_eq!(keys(&routed), vec![m1.clone()]);
+    assert!(locked
+      .notice
+      .as_deref()
+      .is_some_and(|n| n.contains("MuseOut") && n.contains("MuseErr")));
+    // 格式非法 / 不在本群的指定也不能静默落空。
+    assert!(resolve(
+      &mut locked,
+      &eligible,
+      "请看下",
+      Some(vec![AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: "not-a-uuid".to_string(),
+      }]),
+      None,
+    )
+    .is_err());
+    assert!(resolve(
+      &mut locked,
+      &eligible,
+      "请看下",
+      Some(vec![AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: "00000000-0000-4000-8000-000000000799".to_string(),
+      }]),
+      None,
+    )
+    .is_err());
+
+    // @不可用者 + 跨渠道自动选号：自动那位照常并提示跳过；
+    // 同渠道自动选号与明确 @ 互斥，不能换一个人顶上。
+    locked.notice = None;
+    let routed = resolve(
+      &mut locked,
+      &eligible,
+      "@MuseOut 请看下",
+      None,
+      Some(vec!["hark".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(keys(&routed), vec![h1.clone()]);
+    assert_eq!(routed[0].2, Some(ProviderId::hark()));
+    assert!(locked
+      .notice
+      .as_deref()
+      .is_some_and(|n| n.contains("MuseOut")));
+    assert!(resolve(
+      &mut locked,
+      &eligible,
+      "@MuseOut 请看下",
+      None,
+      Some(vec!["muse".to_string()]),
+    )
+    .is_err());
+    let err = resolve(
+      &mut locked,
+      &eligible,
+      "请看下",
+      None,
+      Some(vec!["nope".to_string()]),
+    )
+    .unwrap_err();
+    assert!(err.contains("渠道不存在"), "{err}");
+
+    // 重复别名：裸 @ 优先可用者（不被排在前面的不可用同名挡住）；
+    // 带渠道的明确写法点到不可用者时仍报错，不改派同名可用者。
+    let routed = resolve(&mut locked, &eligible, "@同名 请看下", None, None).unwrap();
+    assert_eq!(keys(&routed), vec![dup_ok.clone()]);
+    assert!(resolve(&mut locked, &eligible, "@同名(Muse) 请看下", None, None).is_err());
+
+    // 正常语义不破坏：@全体 / 不点名发全部可用成员，纯自动选号只选一位，
+    // @ 的不是群成员时仍按没点名处理。
+    locked.notice = None;
+    let routed = resolve(&mut locked, &eligible, "@全体成员 请看下", None, None).unwrap();
+    assert_eq!(keys(&routed), eligible_keys.clone());
+    assert!(locked.notice.is_none());
+    let routed = resolve(&mut locked, &eligible, "请看下这个方案", None, None).unwrap();
+    assert_eq!(keys(&routed), eligible_keys.clone());
+    let routed = resolve(&mut locked, &eligible, "@路人 你好", None, None).unwrap();
+    assert_eq!(keys(&routed), eligible_keys);
+    let routed = resolve(
+      &mut locked,
+      &eligible,
+      "请看下",
+      None,
+      Some(vec!["hark".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(keys(&routed), vec![h1]);
+
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn shared_context_prompt_keeps_latest_conclusion_and_fingerprint_tracks_injected() {
+    // 短上下文原样保留。
+    assert_eq!(
+      SessionManager::sanitize_shared_context_for_prompt("核心约束：低内存"),
+      "核心约束：低内存"
+    );
+
+    // 旧条目把上下文撑长后，尾部最新结论必须进提示词（普通与 Hark 两路）。
+    let old_entries = (0..80)
+      .map(|i| format!("旧条目{i}：{}", "旧".repeat(90)))
+      .collect::<Vec<_>>()
+      .join("\n\n");
+    let long_ctx = format!(
+      "{old_entries}\n\n[本轮结论汇总 · 新议题]\n- a@gmail.com: 最新结论XYZ"
+    );
+    let prompt_ctx = SessionManager::sanitize_shared_context_for_prompt(&long_ctx);
+    assert!(prompt_ctx.chars().count() <= GROUP_SHARED_CONTEXT_PROMPT_CHAR_LIMIT);
+    assert!(prompt_ctx.starts_with("…（较早的共享上下文已省略）\n"));
+    assert!(prompt_ctx.contains("已有结论（议题：新议题）"));
+    assert!(prompt_ctx.ends_with("最新结论XYZ"));
+    assert!(!prompt_ctx.contains("旧条目0："));
+    let hark_ctx = SessionManager::sanitize_shared_context_for_hark(&long_ctx);
+    assert!(hark_ctx.chars().count() <= GROUP_SHARED_CONTEXT_PROMPT_CHAR_LIMIT);
+    assert!(hark_ctx.contains("背景要点（新议题）："));
+    assert!(hark_ctx.ends_with("最新结论XYZ"));
+
+    // 切点落在条目中间且附近有条目边界时，从下一条完整条目开始。
+    let entries = format!(
+      "{}\n\n{}\n\n{}",
+      "甲".repeat(40),
+      "乙".repeat(40),
+      "丙".repeat(40)
+    );
+    let cut = SessionManager::truncate_shared_context_tail(&entries, 115);
+    assert!(cut.chars().count() <= 115);
+    assert!(!cut.contains('甲'));
+    assert!(cut.contains(&"乙".repeat(40)));
+    assert!(cut.ends_with(&"丙".repeat(40)));
+
+    // 一整段超长单行（多字节）没有边界可用：保留原始尾部且不切坏字符。
+    let one_line = format!("{}最新", "😀".repeat(4000));
+    let cut = SessionManager::sanitize_shared_context_for_prompt(&one_line);
+    assert_eq!(cut.chars().count(), GROUP_SHARED_CONTEXT_PROMPT_CHAR_LIMIT);
+    assert!(cut.ends_with("最新"));
+
+    // 指纹基于实际注入内容：只改被裁掉的头部不变，改尾部结论必变。
+    let member = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000801".to_string(),
+    };
+    let mut group = GroupChatRecord {
+      id: "g-ctx-1".to_string(),
+      name: "上下文测试群".to_string(),
+      members: vec![member.clone()],
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: format!("{}{}\n\n最新结论", "甲".repeat(100), "旧".repeat(5000)),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      thread_bindings: Vec::new(),
+      metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
+    };
+    let fp_a = SessionManager::compute_group_knowledge_fingerprint(&group, &member);
+    group.shared_context = format!("{}{}\n\n最新结论", "乙".repeat(100), "旧".repeat(5000));
+    assert_eq!(
+      fp_a,
+      SessionManager::compute_group_knowledge_fingerprint(&group, &member)
+    );
+    group.shared_context = format!("{}{}\n\n另一结论", "乙".repeat(100), "旧".repeat(5000));
+    assert_ne!(
+      fp_a,
+      SessionManager::compute_group_knowledge_fingerprint(&group, &member)
+    );
+  }
+
+  #[test]
+  fn a2a_relay_claims_allow_revisit_across_hops_but_not_within_hop() {
+    let key = |n: u32| AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: format!("00000000-0000-4000-8000-{n:012}"),
+    };
+    let (a, b, c, d, e) = (key(901), key(902), key(903), key(904), key(905));
+    let members = vec![
+      (a.clone(), "Aone".to_string()),
+      (b.clone(), "Bone".to_string()),
+      (c.clone(), "Cone".to_string()),
+      (d.clone(), "Done".to_string()),
+      (e.clone(), "Eone".to_string()),
+    ];
+    let mut claims: HashSet<(u8, AccountKey)> = HashSet::new();
+
+    // 首轮全体参与过的人仍可被接力：认领表里没有「已参与」排除。
+    assert_eq!(
+      SessionManager::claim_a2a_relay_targets(
+        &mut claims,
+        1,
+        "初稿好了 @Bone @Cone 复核",
+        &a,
+        &members,
+        2,
+      ),
+      vec![b.clone(), c.clone()]
+    );
+    // 同一跳另一条链再 @ Bone：不重复触发，名额顺延给后面 @ 的人。
+    assert_eq!(
+      SessionManager::claim_a2a_relay_targets(
+        &mut claims,
+        1,
+        "也请 @Bone @Eone @Aone 看看",
+        &d,
+        &members,
+        2,
+      ),
+      vec![e.clone(), a.clone()]
+    );
+    // 跨跳可以往返：B 在第 2 跳把 A 再叫回来；自 @ 自己不触发。
+    assert_eq!(
+      SessionManager::claim_a2a_relay_targets(
+        &mut claims,
+        2,
+        "交回 @Aone 定稿，@Bone 自查无意义",
+        &b,
+        &members,
+        2,
+      ),
+      vec![a.clone()]
+    );
+    // @全体 同样排除发言者与本跳已认领者，并受每跳人数上限约束。
+    assert_eq!(
+      SessionManager::claim_a2a_relay_targets(
+        &mut claims,
+        2,
+        "@全体成员 都看看",
+        &a,
+        &members,
+        2,
+      ),
+      vec![b.clone(), c.clone()]
+    );
+    // 同一条回复重复 @ 只算一次；只 @ 自己则不接力。
+    assert_eq!(
+      SessionManager::select_a2a_relay_targets("@Bone @Bone @Cone", &a, &members, &[], 2),
+      vec![b, c]
+    );
+    assert!(
+      SessionManager::select_a2a_relay_targets("@Aone 我再想想", &a, &members, &[], 2).is_empty()
+    );
   }
 
   #[test]
@@ -21672,10 +22565,13 @@ mod tests {
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
         thread_bindings: vec![],
+        metadata_updated_at_ms: 0,
+        messages_cleared_at_ms: 0,
       }],
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -21813,6 +22709,7 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -21911,5 +22808,106 @@ mod tests {
 
     drop(locked);
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn approval_resume_failure_never_falls_back_to_web_resend() {
+    use crate::protocol_client::{ProtocolOutcome, ProtocolReply};
+
+    // 没批过审批时，确认没发出去仍可回退网页（原行为）。
+    let pre_send = finalize_protocol_approval_outcome(
+      ProtocolOutcome::FallbackWebView("连接失败".to_string()),
+      0,
+      String::new(),
+      None,
+    );
+    assert!(matches!(pre_send, ProtocolOutcome::FallbackWebView(_)));
+
+    // 批过一轮后原提问早已发出：续跑建连失败、且审批前正文为空时，
+    // 旧版会漏过「正文非空」守卫回退网页整轮重发，现在必须待确认。
+    let resume_failed = finalize_protocol_approval_outcome(
+      ProtocolOutcome::FallbackWebView("Noise 连接失败".to_string()),
+      1,
+      String::new(),
+      Some("https://app.hark.com/chat/1".to_string()),
+    );
+    match resume_failed {
+      ProtocolOutcome::SentUnconfirmed {
+        partial_text,
+        thread_url,
+        reason,
+      } => {
+        assert!(partial_text.is_empty());
+        assert_eq!(thread_url.as_deref(), Some("https://app.hark.com/chat/1"));
+        assert!(reason.contains("审批续跑失败"));
+      }
+      other => panic!("审批后失败绝不能回退网页: {other:?}"),
+    }
+
+    // 审批前已有正文也不许冒充完成：保留正文并标待确认。
+    let auth_lost = finalize_protocol_approval_outcome(
+      ProtocolOutcome::NeedsAuth("登录已过期".to_string()),
+      2,
+      "审批前正文".to_string(),
+      None,
+    );
+    assert!(matches!(
+      auth_lost,
+      ProtocolOutcome::SentUnconfirmed { ref partial_text, .. } if partial_text == "审批前正文"
+    ));
+
+    // 续跑已发送待确认：审批前后的部分正文合并，会话地址不丢。
+    let unconfirmed = finalize_protocol_approval_outcome(
+      ProtocolOutcome::SentUnconfirmed {
+        partial_text: "续跑正文".to_string(),
+        thread_url: None,
+        reason: "等待回复超时".to_string(),
+      },
+      1,
+      "审批前正文".to_string(),
+      Some("https://app.hark.com/chat/2".to_string()),
+    );
+    match unconfirmed {
+      ProtocolOutcome::SentUnconfirmed {
+        partial_text,
+        thread_url,
+        ..
+      } => {
+        assert_eq!(partial_text, "审批前正文\n\n续跑正文");
+        assert_eq!(thread_url.as_deref(), Some("https://app.hark.com/chat/2"));
+      }
+      other => panic!("待确认不能被改写成别的结局: {other:?}"),
+    }
+
+    // 正常完成不受影响。
+    let done = finalize_protocol_approval_outcome(
+      ProtocolOutcome::Ok(ProtocolReply {
+        text: "续跑正文".to_string(),
+        media: Vec::new(),
+        thread_url: None,
+      }),
+      1,
+      "审批前正文".to_string(),
+      None,
+    );
+    assert!(matches!(
+      done,
+      ProtocolOutcome::Ok(ref reply) if reply.text == "审批前正文\n\n续跑正文"
+    ));
+  }
+
+  #[test]
+  fn group_sent_no_resend_blocks_auto_failover() {
+    assert!(GroupMemberTurnOutcome::Failed.allows_auto_failover());
+    assert!(!GroupMemberTurnOutcome::SentNoResend.allows_auto_failover());
+    assert!(!GroupMemberTurnOutcome::Reply("好".to_string()).allows_auto_failover());
+    assert_eq!(
+      GroupMemberTurnOutcome::from_reply_option(None),
+      GroupMemberTurnOutcome::Failed
+    );
+    assert_eq!(
+      GroupMemberTurnOutcome::from_reply_option(Some("好".to_string())),
+      GroupMemberTurnOutcome::Reply("好".to_string())
+    );
   }
 }

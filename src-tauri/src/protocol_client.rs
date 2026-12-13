@@ -27,7 +27,102 @@ pub enum ProtocolOutcome<T> {
     thread_url: Option<String>,
     approval: crate::storage::DirectApprovalRequest,
   },
+  /// 确认请求没被服务端接受（发送前失败、连接未建立、服务端明确拒绝等），
+  /// 调用方才可以自动回退网页发送。
   FallbackWebView(String),
+  /// 请求可能或已经到达服务端，但没拿到完整结果（请求写出后超时/断连、
+  /// 等回复超时、服务端已建任务后报错等）。绝不自动重发——不回退网页、
+  /// 不重试协议发送、不自动换号——否则有副作用的任务可能执行两遍；
+  /// 只能标「已发送待确认」让用户同步回复或手动决定。
+  SentUnconfirmed {
+    partial_text: String,
+    thread_url: Option<String>,
+    reason: String,
+  },
+}
+
+/// 一次有副作用请求（提问、审批决定）失败时，到底发出去没有。
+/// 边界在「请求字节开始写出」：写出前的错误是 NotSent，写出后拿不到
+/// 确切结果的一律 MayHaveSent（宁可让用户确认，不赌服务端没收到）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendCertainty {
+  NotSent,
+  MayHaveSent,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProtocolSendError {
+  pub certainty: SendCertainty,
+  pub message: String,
+}
+
+impl ProtocolSendError {
+  pub fn not_sent(message: String) -> Self {
+    Self {
+      certainty: SendCertainty::NotSent,
+      message,
+    }
+  }
+
+  pub fn may_have_sent(message: String) -> Self {
+    Self {
+      certainty: SendCertainty::MayHaveSent,
+      message,
+    }
+  }
+}
+
+impl<T> ProtocolOutcome<T> {
+  /// 按发送确定性分流：NotSent 才允许自动回退网页，MayHaveSent 标待确认。
+  pub fn from_send_error(
+    err: ProtocolSendError,
+    partial_text: String,
+    thread_url: Option<String>,
+  ) -> Self {
+    match err.certainty {
+      SendCertainty::NotSent => ProtocolOutcome::FallbackWebView(err.message),
+      SendCertainty::MayHaveSent => ProtocolOutcome::SentUnconfirmed {
+        partial_text,
+        thread_url,
+        reason: err.message,
+      },
+    }
+  }
+}
+
+fn classify_http_send_error_flags(is_connect: bool) -> SendCertainty {
+  if is_connect {
+    SendCertainty::NotSent
+  } else {
+    SendCertainty::MayHaveSent
+  }
+}
+
+/// reqwest 发送错误分类：只有连接阶段错误（DNS/TCP/代理隧道/TLS 握手，
+/// 请求字节还没写出）算确认没发出去；超时、断连、请求/响应体等其余
+/// 错误都可能发生在请求已写出之后，一律按可能已发出处理。连接超时若被
+/// reqwest 归成 timeout 而非 connect，也会落到 MayHaveSent——偏保守，
+/// 代价只是少一次自动回退，不会重复执行。
+pub fn classify_http_send_error(err: &reqwest::Error) -> SendCertainty {
+  classify_http_send_error_flags(err.is_connect())
+}
+
+/// 已发出请求拿到非成功状态码时：4xx 是服务端明确拒绝（鉴权、参数、
+/// 限流等，任务没被接受），算确认没发出去；5xx/3xx 等不保证服务端
+/// 没先落库/建任务再出错，按可能已发出处理。
+pub fn classify_http_status_after_send(status: u16) -> SendCertainty {
+  if (400..500).contains(&status) {
+    SendCertainty::NotSent
+  } else {
+    SendCertainty::MayHaveSent
+  }
+}
+
+/// 「已发送待确认」的统一用户文案（群聊可在此后补同步入口说明）。
+pub fn sent_unconfirmed_message(reason: &str) -> String {
+  format!(
+    "已发送待确认：请求可能已到达服务端，但未拿到完整回复（{reason}）。为避免重复执行，未自动重发；请先确认服务端是否已执行，确定没执行后再手动重试。"
+  )
 }
 
 #[derive(Debug, Clone)]
@@ -247,5 +342,59 @@ mod tests {
     assert_eq!(list[0].kind, "image");
     assert_eq!(list[0].url, "https://cdn.example.com/a.png");
     assert_eq!(list[1].kind, "video");
+  }
+
+  #[test]
+  fn send_certainty_classification_boundaries() {
+    // 连接阶段错误：请求字节没写出；其余（超时/断连等）可能已写出。
+    assert_eq!(classify_http_send_error_flags(true), SendCertainty::NotSent);
+    assert_eq!(
+      classify_http_send_error_flags(false),
+      SendCertainty::MayHaveSent
+    );
+    // 4xx 明确拒绝；5xx/3xx 不保证没先建任务。
+    for status in [400, 401, 403, 404, 422, 429, 499] {
+      assert_eq!(
+        classify_http_status_after_send(status),
+        SendCertainty::NotSent,
+        "status {status}"
+      );
+    }
+    for status in [301, 500, 502, 503, 504] {
+      assert_eq!(
+        classify_http_status_after_send(status),
+        SendCertainty::MayHaveSent,
+        "status {status}"
+      );
+    }
+  }
+
+  #[test]
+  fn from_send_error_only_falls_back_when_not_sent() {
+    let not_sent = ProtocolOutcome::<ProtocolReply>::from_send_error(
+      ProtocolSendError::not_sent("连接失败".to_string()),
+      String::new(),
+      None,
+    );
+    assert!(matches!(not_sent, ProtocolOutcome::FallbackWebView(m) if m == "连接失败"));
+
+    let maybe = ProtocolOutcome::<ProtocolReply>::from_send_error(
+      ProtocolSendError::may_have_sent("等待回复超时".to_string()),
+      "部分正文".to_string(),
+      Some("https://example.com/chat/1".to_string()),
+    );
+    match maybe {
+      ProtocolOutcome::SentUnconfirmed {
+        partial_text,
+        thread_url,
+        reason,
+      } => {
+        assert_eq!(partial_text, "部分正文");
+        assert_eq!(thread_url.as_deref(), Some("https://example.com/chat/1"));
+        assert_eq!(reason, "等待回复超时");
+      }
+      other => panic!("可能已发出绝不能回退网页: {other:?}"),
+    }
+    assert!(sent_unconfirmed_message("等待回复超时").starts_with("已发送待确认："));
   }
 }
