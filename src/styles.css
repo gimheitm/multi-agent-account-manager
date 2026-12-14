@@ -5347,10 +5347,27 @@ body,
   border-color: var(--primary);
 }
 
-.proxy-pool-grid {
+.proxy-pool-workspace,
+.proxy-pool-config,
+.proxy-pool-results {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+}
+
+.pool-help {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.pool-help summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.pool-help .modal-hint {
+  margin-top: 5px;
 }
 
 .proxy-pool-col {
@@ -7089,4 +7106,138 @@ body.wx-col-resizing * {
 
 .desktop-shell .settings-modal-body > * {
   flex-shrink: 0;
+}
+
+/* 代理池编辑器单独加宽：左配置、右实际分配；其它桌面弹窗尺寸不变。 */
+.desktop-shell .inline-modal .proxy-pool-modal {
+  width: min(1180px, calc(100vw - 48px));
+  height: min(820px, calc(100vh - 48px));
+  overflow: hidden;
+}
+
+.desktop-shell .proxy-pool-modal > .proxy-pool-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding-right: 2px;
+}
+
+.desktop-shell .proxy-pool-modal .pool-assignment-panel {
+  margin-top: 0;
+}
+
+.desktop-shell .proxy-pool-modal .pool-account-item {
+  padding: 5px 7px;
+}
+
+.desktop-shell .proxy-pool-modal .pool-assignment-row {
+  display: grid;
+  grid-template-columns: 40px 72px minmax(80px, 1fr) 184px 44px 44px;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 5px 7px;
+}
+
+.desktop-shell .proxy-pool-modal .pool-migration-row {
+  grid-template-columns: 40px 72px minmax(0, 1fr);
+}
+
+.desktop-shell .proxy-pool-modal .pool-assignment-name,
+.desktop-shell .proxy-pool-modal .pool-assignment-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.desktop-shell .proxy-pool-modal .pool-assignment-status {
+  flex: none;
+}
+
+.desktop-shell .proxy-pool-modal .pool-assignment-select {
+  width: 184px;
+  max-width: 184px;
+  height: 30px;
+  padding: 3px 6px;
+}
+
+.desktop-shell .proxy-pool-modal .pool-assignment-row .mini-btn {
+  min-width: 0;
+  padding: 4px 5px;
+  white-space: nowrap;
+}
+
+@media (min-width: 1000px) {
+  .desktop-shell .proxy-pool-modal > .proxy-pool-workspace {
+    display: grid;
+    grid-template-columns: minmax(350px, 5fr) minmax(540px, 6fr);
+    gap: 14px;
+    overflow: hidden;
+    padding-right: 0;
+  }
+
+  .desktop-shell .proxy-pool-config,
+  .desktop-shell .proxy-pool-results {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .desktop-shell .proxy-pool-nodes {
+    flex-shrink: 0;
+  }
+
+  .desktop-shell .proxy-pool-nodes .pool-textarea {
+    height: 132px;
+    min-height: 96px;
+  }
+
+  .desktop-shell .proxy-pool-bindings {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .desktop-shell .proxy-pool-bindings .pool-account-list {
+    flex: 1 1 auto;
+    min-height: 110px;
+    max-height: none;
+    scrollbar-gutter: stable;
+  }
+
+  .desktop-shell .proxy-pool-results .pool-migration-panel {
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+
+  .desktop-shell .proxy-pool-results .pool-migration-panel .pool-assignment-list {
+    max-height: 168px;
+  }
+
+  .desktop-shell .proxy-pool-results .pool-assignment-main {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .desktop-shell .proxy-pool-results .pool-assignment-main .pool-assignment-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+    scrollbar-gutter: stable;
+  }
+}
+
+@media (max-width: 999px) {
+  .desktop-shell .proxy-pool-modal .pool-assignment-row {
+    grid-template-columns: 42px 76px minmax(90px, 1fr) 168px 44px 44px;
+  }
+
+  .desktop-shell .proxy-pool-modal .pool-migration-row {
+    grid-template-columns: 42px 76px minmax(0, 1fr);
+  }
+
+  .desktop-shell .proxy-pool-modal .pool-assignment-select {
+    width: 168px;
+    max-width: 168px;
+  }
 }

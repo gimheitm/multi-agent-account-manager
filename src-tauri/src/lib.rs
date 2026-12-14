@@ -1035,6 +1035,7 @@ async fn update_app_settings(
   enable_protocol_transport: Option<bool>,
   max_warm_desktop_views: Option<u8>,
   idle_reclaim_mins: Option<u16>,
+  account_hotkeys_enabled: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改应用设置".to_string());
@@ -1050,6 +1051,7 @@ async fn update_app_settings(
       enable_protocol_transport,
       max_warm_desktop_views,
       idle_reclaim_mins,
+      account_hotkeys_enabled,
     )
     .await
 }

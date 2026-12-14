@@ -202,6 +202,9 @@ pub struct AppSettings {
   pub max_warm_desktop_views: u8,
   #[serde(default = "default_idle_reclaim_mins")]
   pub idle_reclaim_mins: u16,
+  /// Ctrl/Cmd+1~9 与 Ctrl/Cmd+↑↓/[ ] 快捷切号；旧数据无此字段时默认开。
+  #[serde(default = "default_true")]
+  pub account_hotkeys_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -217,6 +220,7 @@ impl Default for AppSettings {
       browser_bridge: BrowserBridgeConfig::default(),
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
+      account_hotkeys_enabled: true,
     }
   }
 }
@@ -1157,6 +1161,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       settings.max_warm_desktop_views = normalize_max_warm_desktop_views(v as u8);
     }
     if let Some(v) = settings_obj
+      .get("accountHotkeysEnabled")
+      .or_else(|| settings_obj.get("account_hotkeys_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.account_hotkeys_enabled = v;
+    }
+    if let Some(v) = settings_obj
       .get("idleReclaimMins")
       .or_else(|| settings_obj.get("idle_reclaim_mins"))
       .and_then(|v| v.as_u64())
@@ -2033,6 +2044,7 @@ mod tests {
     assert_eq!(store.accounts[2].proxy_url, None);
     assert_eq!(store.accounts[3].proxy_url, None);
     assert!(store.settings.minimize_to_tray);
+    assert!(store.settings.account_hotkeys_enabled); // 旧数据无字段默认开
     assert!(!store.settings.global_shortcut.is_empty());
   }
 
@@ -2079,7 +2091,8 @@ mod tests {
       },
       "settings": {
         "minimizeToTray": false,
-        "globalShortcut": "Alt+Space"
+        "globalShortcut": "Alt+Space",
+        "accountHotkeysEnabled": false
       },
       "accounts": [
         {
@@ -2107,6 +2120,7 @@ mod tests {
     assert_eq!(store.accounts[0].alias, "m1");
     assert!(!store.settings.minimize_to_tray);
     assert_eq!(store.settings.global_shortcut, "Alt+Space");
+    assert!(!store.settings.account_hotkeys_enabled);
   }
 
   #[test]

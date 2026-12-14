@@ -1,7 +1,9 @@
-//! 代理池纯逻辑：全局节点指纹、排他一号一节点分配、临时共用、同步合并。
+//! 代理池纯逻辑：全局节点指纹、同平台排他一号一节点分配、临时共用、同步合并。
 //!
 //! 语义（Boss 批准）：
-//! - 排他优先：一个物理节点（按全局稳定指纹，跨池）先只给一个主号；
+//! - 冲突只在同平台内计算（平台 + 全局稳定指纹，跨池）：Muse 与
+//!   Hark 可同时排他使用同一节点，互不占用、挤占或计入对方负载。
+//! - 同平台排他优先：一个物理节点先只给该平台一个主号；
 //!   节点不足时超额账号自动共用负载最少的健康节点（尽量均衡、最多差
 //!   1 个、粘性），不长期不可用、不直连。3 号只有节点 4 健康时三号
 //!   共用 4；恢复后共用号自动拆回排他，主号不乱迁。无任何可用节点
@@ -153,11 +155,22 @@ pub fn health_state(health: &[ProxyNodeHealth], fingerprint: &str, now_ms: u64) 
   }
 }
 
-fn node_loads(accounts: &[AccountRecord]) -> HashMap<String, usize> {
+/// 占用/负载键：节点指纹仍跨池全局识别，但冲突只在同一平台内成立。
+type NodeKey = (String, String);
+
+fn node_key(provider_id: &str, fingerprint: &str) -> NodeKey {
+  (provider_id.to_string(), fingerprint.to_string())
+}
+
+fn account_node_key(a: &AccountRecord, fingerprint: &str) -> NodeKey {
+  node_key(a.provider_id.as_str(), fingerprint)
+}
+
+fn node_loads(accounts: &[AccountRecord]) -> HashMap<NodeKey, usize> {
   let mut loads = HashMap::new();
   for a in accounts {
     if let Some(fp) = &a.proxy_node_fingerprint {
-      *loads.entry(fp.clone()).or_insert(0) += 1;
+      *loads.entry(account_node_key(a, fp)).or_insert(0) += 1;
     }
   }
   loads
@@ -182,11 +195,11 @@ fn set_assignment(a: &mut AccountRecord, node: &PoolNode, shared: bool, now_ms: 
   a.proxy_assigned_at_ms = now_ms;
 }
 
-/// 排他占用的指纹 -> 账号下标（模板/临时共用不占）。
+/// 同平台排他占用的 (平台, 指纹) -> 账号下标（模板/临时共用不占）。
 pub fn exclusive_occupancy(
   accounts: &[AccountRecord],
   pools: &[ProxyPool],
-) -> HashMap<String, usize> {
+) -> HashMap<NodeKey, usize> {
   let mut map = HashMap::new();
   for (idx, a) in accounts.iter().enumerate() {
     if a.proxy_assignment_shared {
@@ -204,7 +217,7 @@ pub fn exclusive_occupancy(
     {
       continue;
     }
-    map.entry(fp.clone()).or_insert(idx);
+    map.entry(account_node_key(a, fp)).or_insert(idx);
   }
   map
 }
@@ -216,7 +229,7 @@ pub struct RebalanceReport {
   pub waiting: usize,
 }
 
-/// 全局排他再平衡。`release_bad=false` 用于手工改派后（不立刻推翻
+/// 跨池、同平台排他再平衡。`release_bad=false` 用于手工改派后（不立刻推翻
 /// 用户刚选的节点），周期/保存路径用 true。
 pub fn rebalance(
   accounts: &mut [AccountRecord],
@@ -300,7 +313,7 @@ pub fn rebalance_deferring(
 
   // 3) 排他冲突确定性裁决：assigned_at 新者胜，平局 (provider,uuid)
   //    小者胜——双机同输入得同结果。败者待分配（同轮可补其它空闲）。
-  let mut by_fp: HashMap<String, Vec<usize>> = HashMap::new();
+  let mut by_key: HashMap<NodeKey, Vec<usize>> = HashMap::new();
   for (idx, a) in accounts.iter().enumerate() {
     if a.proxy_assignment_shared {
       continue;
@@ -314,9 +327,9 @@ pub fn rebalance_deferring(
     {
       continue;
     }
-    by_fp.entry(fp.clone()).or_default().push(idx);
+    by_key.entry(account_node_key(a, fp)).or_default().push(idx);
   }
-  for (_, mut idxs) in by_fp {
+  for (_, mut idxs) in by_key {
     if idxs.len() < 2 {
       continue;
     }
@@ -339,17 +352,18 @@ pub fn rebalance_deferring(
   // 3.5) 共用节点的主号离开后，确定性晋升一个共用号为排他主号。
   {
     let occupied = exclusive_occupancy(accounts, pools);
-    let mut shared_by_fp: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut shared_by_key: HashMap<NodeKey, Vec<usize>> = HashMap::new();
     for (idx, a) in accounts.iter().enumerate() {
       if a.proxy_assignment_shared {
         if let Some(fp) = &a.proxy_node_fingerprint {
-          if !occupied.contains_key(fp) {
-            shared_by_fp.entry(fp.clone()).or_default().push(idx);
+          let key = account_node_key(a, fp);
+          if !occupied.contains_key(&key) {
+            shared_by_key.entry(key).or_default().push(idx);
           }
         }
       }
     }
-    for (_, mut idxs) in shared_by_fp {
+    for (_, mut idxs) in shared_by_key {
       idxs.sort_by(|&x, &y| account_sort_key(&accounts[x]).cmp(&account_sort_key(&accounts[y])));
       accounts[idxs[0]].proxy_assignment_shared = false;
     }
@@ -357,7 +371,7 @@ pub fn rebalance_deferring(
 
   // 4) 给待分配 + 共用找空闲节点（共用有空闲自动回排他）。
   //    顺序确定性：待分配在前、共用在后，各按 (provider,uuid)。
-  let mut occupied: HashSet<String> = exclusive_occupancy(accounts, pools).into_keys().collect();
+  let mut occupied: HashSet<NodeKey> = exclusive_occupancy(accounts, pools).into_keys().collect();
   let mut order: Vec<usize> = (0..accounts.len())
     .filter(|&i| {
       let a = &accounts[i];
@@ -384,6 +398,7 @@ pub fn rebalance_deferring(
     };
     // 物理健康 > 物理未知 > 模板（健康/未知）；已知坏永不分。
     // 已共用的号只拆到真正空闲的物理节点，不被模板会话勾走。
+    let provider_id = accounts[idx].provider_id.as_str().to_string();
     let templated_options: &[bool] = if accounts[idx].proxy_assignment_shared {
       &[false]
     } else {
@@ -395,14 +410,14 @@ pub fn rebalance_deferring(
         .find_map(|&want| {
           nodes.iter().find(|n| {
             n.templated == templated
-              && (templated || !occupied.contains(&n.fingerprint))
+              && (templated || !occupied.contains(&node_key(&provider_id, &n.fingerprint)))
               && health_state(health, &n.fingerprint, now_ms) == want
           })
         })
     });
     if let Some(node) = pick.cloned() {
       if !node.templated {
-        occupied.insert(node.fingerprint.clone());
+        occupied.insert(node_key(&provider_id, &node.fingerprint));
       }
       set_assignment(&mut accounts[idx], &node, false, now_ms);
     }
@@ -437,10 +452,19 @@ pub fn rebalance_deferring(
       .collect();
     let candidates = if healthy.is_empty() { &usable } else { &healthy };
     let loads = node_loads(accounts);
+    let provider_id = accounts[idx].provider_id.as_str();
     if let Some(node) = candidates
       .iter()
       .enumerate()
-      .min_by_key(|(i, n)| (loads.get(&n.fingerprint).copied().unwrap_or(0), *i))
+      .min_by_key(|(i, n)| {
+        (
+          loads
+            .get(&node_key(provider_id, &n.fingerprint))
+            .copied()
+            .unwrap_or(0),
+          *i,
+        )
+      })
       .map(|(_, n)| (*n).clone())
     {
       set_assignment(&mut accounts[idx], &node, true, now_ms);
@@ -463,10 +487,16 @@ pub fn rebalance_deferring(
     for idx in shared {
       let Some(pool_id) = accounts[idx].proxy_pool_id.clone() else { continue };
       let Some(nodes) = nodes_by_pool.get(&pool_id) else { continue };
+      let provider_id = accounts[idx].provider_id.as_str().to_string();
       let current = accounts[idx]
         .proxy_node_fingerprint
         .as_ref()
-        .map(|fp| loads.get(fp).copied().unwrap_or(0))
+        .map(|fp| {
+          loads
+            .get(&node_key(&provider_id, fp))
+            .copied()
+            .unwrap_or(0)
+        })
         .unwrap_or(0);
       let best = nodes
         .iter()
@@ -474,10 +504,21 @@ pub fn rebalance_deferring(
           !n.templated && health_state(health, &n.fingerprint, now_ms) != HealthState::Cooldown
         })
         .enumerate()
-        .min_by_key(|(i, n)| (loads.get(&n.fingerprint).copied().unwrap_or(0), *i))
+        .min_by_key(|(i, n)| {
+          (
+            loads
+              .get(&node_key(&provider_id, &n.fingerprint))
+              .copied()
+              .unwrap_or(0),
+            *i,
+          )
+        })
         .map(|(_, n)| n.clone());
       if let Some(node) = best {
-        let min_load = loads.get(&node.fingerprint).copied().unwrap_or(0);
+        let min_load = loads
+          .get(&node_key(&provider_id, &node.fingerprint))
+          .copied()
+          .unwrap_or(0);
         if current > min_load + 1
           && accounts[idx].proxy_node_fingerprint.as_deref() != Some(node.fingerprint.as_str())
         {
@@ -544,7 +585,8 @@ pub fn assign_specific(
     .ok_or_else(|| "节点不存在或已停用".to_string())?;
   let mut evicted = None;
   if !node.templated {
-    if let Some(&occupant) = exclusive_occupancy(accounts, pools).get(&node.fingerprint) {
+    let key = account_node_key(&accounts[account_idx], &node.fingerprint);
+    if let Some(&occupant) = exclusive_occupancy(accounts, pools).get(&key) {
       if occupant != account_idx {
         if !force {
           return Err(format!(
@@ -625,9 +667,10 @@ pub fn pin_original_proxy(
   else {
     return false;
   };
+  let key = account_node_key(&accounts[account_idx], &node.fingerprint);
   let shared = !node.templated
     && exclusive_occupancy(accounts, pools)
-      .get(&node.fingerprint)
+      .get(&key)
       .is_some_and(|&occupant| occupant != account_idx);
   set_assignment(&mut accounts[account_idx], &node, shared, now_ms);
   accounts[account_idx].proxy_assignment_pinned = true;
@@ -642,9 +685,9 @@ pub struct ExistingProxyMigrationEntry {
   pub node_label: String,
   pub fingerprint: String,
   pub templated: bool,
-  /// 分配层面的共用标记（同节点第一个是主号，其余为 true）。
+  /// 分配层面的同平台共用标记（同平台同节点第一个是主号，其余为 true）。
   pub assignment_shared: bool,
-  /// 同一物理节点上的其它账号下标（模板会话隔离，恒为空）。
+  /// 同平台同一物理节点上的其它账号下标（模板会话隔离，恒为空）。
   pub peer_indices: Vec<usize>,
 }
 
@@ -658,8 +701,9 @@ pub struct ExistingProxyMigrationPlan {
 }
 
 /// 「把现有独立代理收进池」计划：只收未绑池且配了独立代理的账号，
-/// 空代理与已绑池账号原样跳过；同 URL/同指纹去重，共用现状如实保留
-/// （跨池已被排他占用的节点也记共用）；模板代理保留模板本身，
+/// 空代理与已绑池账号原样跳过；同 URL/同指纹去重，同平台共用现状
+/// 如实保留（跨池同平台已被排他占用的节点也记共用；跨平台不记）；
+/// 模板代理保留模板本身，
 /// 按账号展开会话。纯函数不改账号，预览与执行共用同一份计划。
 pub fn plan_existing_proxy_migration(
   accounts: &[AccountRecord],
@@ -693,7 +737,7 @@ pub fn plan_existing_proxy_migration(
   }
 
   // 已有池的排他占用先占名额；迁移账号按原有顺序，第一个是主号。
-  let mut claimed: HashSet<String> =
+  let mut claimed: HashSet<NodeKey> =
     exclusive_occupancy(accounts, existing_pools).into_keys().collect();
   let fingerprints: Vec<String> = eligible
     .iter()
@@ -703,12 +747,13 @@ pub fn plan_existing_proxy_migration(
   for (pos, (idx, raw)) in eligible.iter().enumerate() {
     let fingerprint = fingerprints[pos].clone();
     let templated = is_templated_proxy(raw);
+    let key = account_node_key(&accounts[*idx], &fingerprint);
     let assignment_shared = if templated {
       false
-    } else if claimed.contains(&fingerprint) {
+    } else if claimed.contains(&key) {
       true
     } else {
-      claimed.insert(fingerprint.clone());
+      claimed.insert(key);
       false
     };
     let peer_indices = if templated {
@@ -718,13 +763,16 @@ pub fn plan_existing_proxy_migration(
         .iter()
         .enumerate()
         .filter(|(other_pos, (other_idx, _))| {
-          *other_idx != *idx && fingerprints[*other_pos] == fingerprint
+          *other_idx != *idx
+            && accounts[*other_idx].provider_id == accounts[*idx].provider_id
+            && fingerprints[*other_pos] == fingerprint
         })
         .map(|(_, (other_idx, _))| *other_idx)
         .collect();
-      // 已绑池且正用同一物理节点的账号也算共用对象，预览不藏。
+      // 已绑池且同平台正用同一物理节点的账号也算共用对象，预览不藏。
       for (other_idx, other) in accounts.iter().enumerate() {
         if other_idx != *idx
+          && other.provider_id == accounts[*idx].provider_id
           && other.proxy_pool_id.is_some()
           && other.proxy_node_fingerprint.as_deref() == Some(fingerprint.as_str())
           && !peers.contains(&other_idx)
@@ -887,6 +935,12 @@ mod tests {
       lightweight_chat: false,
       auth_updated_at_ms: 0,
     }
+  }
+
+  fn account_as(provider_id: ProviderId, uuid: &str, pool_id: &str) -> AccountRecord {
+    let mut a = account(uuid, pool_id);
+    a.provider_id = provider_id;
+    a
   }
 
   fn health(url: &str, ok: bool, cooldown_until_ms: u64) -> ProxyNodeHealth {
@@ -1217,5 +1271,90 @@ mod tests {
       accounts[1].proxy_node_fingerprint.as_deref(),
       Some(manual_fingerprint(N1).as_str())
     );
+  }
+  #[test]
+  fn cross_platform_same_nodes_are_exclusive_and_loads_are_separate() {
+    let pools = vec![pool("p", &[N1, N2])];
+    let mut accounts = vec![
+      account("m1", "p"),
+      account("m2", "p"),
+      account("m3", "p"),
+      account_as(ProviderId::hark(), "h1", "p"),
+      account_as(ProviderId::hark(), "h2", "p"),
+    ];
+    let good = vec![health(N1, true, 0), health(N2, true, 0)];
+    rebalance(&mut accounts, &pools, &good, 5_000, true);
+
+    // Muse 三号对两节点必有一号同平台共用；Hark 两号仍各自排他，
+    // Muse 的占用和负载不能把 Hark 挤成共用。
+    assert_eq!(
+      accounts[..3]
+        .iter()
+        .filter(|a| a.proxy_assignment_shared)
+        .count(),
+      1
+    );
+    assert!(accounts[3..].iter().all(|a| !a.proxy_assignment_shared));
+    assert_ne!(
+      accounts[3].proxy_node_fingerprint,
+      accounts[4].proxy_node_fingerprint
+    );
+    let loads = node_loads(&accounts);
+    assert_eq!(loads.values().sum::<usize>(), 5);
+    assert!(loads
+      .iter()
+      .filter(|((provider, _), _)| provider == "hark")
+      .all(|(_, &load)| load == 1));
+
+    // 手工改派到另一平台已排他的节点也不冲突、不挤人。
+    let muse_node = accounts[0].proxy_pool_node_id.clone().unwrap();
+    assert_eq!(
+      assign_specific(&mut accounts, &pools, 3, &muse_node, false, 6_000).unwrap(),
+      None
+    );
+    assert_eq!(
+      accounts[0].proxy_node_fingerprint,
+      accounts[3].proxy_node_fingerprint
+    );
+  }
+
+  #[test]
+  fn legacy_cross_platform_shared_label_converges_without_moving() {
+    let pools = vec![pool("p", &[N1, N2])];
+    let mut accounts = vec![
+      account("m1", "p"),
+      account_as(ProviderId::hark(), "h1", "p"),
+    ];
+    for a in &mut accounts {
+      a.proxy_pool_node_id = Some(manual_node_id(N1));
+      a.proxy_node_fingerprint = Some(manual_fingerprint(N1));
+      a.proxy_assignment_pinned = true;
+    }
+    // 旧全局语义下 Hark 被标成共用；即使 N2 空闲，升级也只改标签，
+    // 原出口和钉住状态都不动。
+    accounts[1].proxy_assignment_shared = true;
+    let good = vec![health(N1, true, 0), health(N2, true, 0)];
+    rebalance(&mut accounts, &pools, &good, 5_000, true);
+    assert!(accounts.iter().all(|a| {
+      a.proxy_node_fingerprint.as_deref() == Some(manual_fingerprint(N1).as_str())
+        && !a.proxy_assignment_shared
+        && a.proxy_assignment_pinned
+    }));
+  }
+
+  #[test]
+  fn migration_does_not_record_cross_platform_sharing() {
+    let mut muse = account("m1", "unused");
+    muse.proxy_pool_id = None;
+    muse.proxy_url = Some(N1.to_string());
+    let mut hark = account_as(ProviderId::hark(), "h1", "unused");
+    hark.proxy_pool_id = None;
+    hark.proxy_url = Some(N1.to_string());
+    let plan = plan_existing_proxy_migration(&[muse, hark], &[]);
+    assert_eq!(plan.proxies.len(), 1);
+    assert!(plan
+      .entries
+      .iter()
+      .all(|e| !e.assignment_shared && e.peer_indices.is_empty()));
   }
 }

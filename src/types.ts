@@ -66,6 +66,7 @@ export interface AppSettings {
   browserBridge?: BrowserBridgeConfig;
   maxWarmDesktopViews?: number;
   idleReclaimMins?: number;
+  accountHotkeysEnabled?: boolean;
   webdav?: WebDavConfig;
 }
 

@@ -1793,6 +1793,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       document.querySelectorAll('input').forEach(capture);
     }, true);
     window.addEventListener('keydown', (e) => {
+      if (window.__maamAccountHotkeys === false) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
         const m = e.key && e.key.match(/^[1-9]$/);
         if (m) {
@@ -5761,6 +5762,7 @@ pub struct SessionManager {
   last_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
   auto_approve: AtomicBool,
+  account_hotkeys_enabled: AtomicBool,
   protocol_capture: AtomicBool,
   #[cfg(desktop)]
   download_counter: AtomicU64,
@@ -5804,6 +5806,7 @@ impl SessionManager {
     }
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
+    let initial_account_hotkeys = loaded.store.settings.account_hotkeys_enabled;
     let initial_provider = loaded
       .store
       .last_committed
@@ -5822,6 +5825,7 @@ impl SessionManager {
       last_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
+      account_hotkeys_enabled: AtomicBool::new(initial_account_hotkeys),
       protocol_capture: AtomicBool::new(false),
       #[cfg(desktop)]
       download_counter: AtomicU64::new(1),
@@ -6160,11 +6164,13 @@ impl SessionManager {
     release_bad: bool,
     always_save: bool,
   ) -> Result<bool, String> {
-    let before: Vec<(Option<String>, bool)> = locked
+    // 只看实际出口：共用/排他标签变化（例如跨平台语义升级后原地
+    // 晋升）不换路由，也不应顺手关掉 warm 页。
+    let before: Vec<Option<String>> = locked
       .store
       .accounts
       .iter()
-      .map(|a| (a.proxy_node_fingerprint.clone(), a.proxy_assignment_shared))
+      .map(|a| a.proxy_node_fingerprint.clone())
       .collect();
     let pools = locked.store.proxy_pools.clone();
     let health = locked.store.proxy_node_health.clone();
@@ -6207,12 +6213,7 @@ impl SessionManager {
     }
     save_store_atomic(&locked.store_path, &locked.store)?;
     for (i, account) in locked.store.accounts.clone().iter().enumerate() {
-      if before[i]
-        == (
-          account.proxy_node_fingerprint.clone(),
-          account.proxy_assignment_shared,
-        )
-      {
+      if before[i] == account.proxy_node_fingerprint {
         continue;
       }
       match Self::resolve_account_effective_proxy(&locked.store, account) {
@@ -8125,7 +8126,8 @@ impl SessionManager {
                       .accounts
                       .iter()
                       .filter(|a| {
-                        !(a.provider_id == acc.provider_id && a.uuid == acc.uuid)
+                        a.provider_id == acc.provider_id
+                          && a.uuid != acc.uuid
                           && a.proxy_node_fingerprint.as_deref()
                             == Some(node.fingerprint.as_str())
                       })
@@ -11419,6 +11421,7 @@ impl SessionManager {
     enable_protocol_transport: Option<bool>,
     max_warm_desktop_views: Option<u8>,
     idle_reclaim_mins: Option<u16>,
+    account_hotkeys_enabled: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
@@ -11453,7 +11456,7 @@ impl SessionManager {
 
     let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
 
-    let (snap, warm_labels, became_unisolated) = {
+    let (snap, warm_labels, became_unisolated, next_account_hotkeys) = {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
@@ -11467,6 +11470,8 @@ impl SessionManager {
       let next_idle = idle_reclaim_mins
         .map(normalize_idle_reclaim_mins)
         .unwrap_or(previous.idle_reclaim_mins);
+      let next_account_hotkeys =
+        account_hotkeys_enabled.unwrap_or(previous.account_hotkeys_enabled);
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
@@ -11475,6 +11480,7 @@ impl SessionManager {
       locked.store.settings.enable_protocol_transport = next_protocol;
       locked.store.settings.max_warm_desktop_views = next_warm;
       locked.store.settings.idle_reclaim_mins = next_idle;
+      locked.store.settings.account_hotkeys_enabled = next_account_hotkeys;
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.settings = previous;
         return Err(err);
@@ -11507,6 +11513,9 @@ impl SessionManager {
       }
       self.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
+      self
+        .account_hotkeys_enabled
+        .store(next_account_hotkeys, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;
       locked.global_shortcut_error = global_shortcut_error;
       #[cfg(desktop)]
@@ -11521,14 +11530,16 @@ impl SessionManager {
         Self::snapshot_from_locked(&locked),
         labels,
         previous.isolate_same_proxy_keep_alive && !next_isolate,
+        next_account_hotkeys,
       )
     };
 
     #[cfg(desktop)]
     {
       let sync_js = format!(
-        "(() => {{ try {{ window.__maamAutoApprove = {}; if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
-        if next_auto_approve { "true" } else { "false" }
+        "(() => {{ try {{ window.__maamAutoApprove = {}; window.__maamAccountHotkeys = {}; if (!window.__maamAccountHotkeys) window.__maamPendingHotkey = null; if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+        if next_auto_approve { "true" } else { "false" },
+        if next_account_hotkeys { "true" } else { "false" }
       );
       for label in warm_labels {
         if let Some(wv) = app.get_webview(&label) {
@@ -11544,7 +11555,7 @@ impl SessionManager {
       }
     }
     #[cfg(not(desktop))]
-    let _ = (warm_labels, became_unisolated);
+    let _ = (warm_labels, became_unisolated, next_account_hotkeys);
 
     Ok(snap)
   }
@@ -13498,7 +13509,8 @@ impl SessionManager {
     app: &AppHandle,
     index_1_based: u8,
   ) -> Result<ManagerSnapshot, String> {
-    if index_1_based == 0 {
+    // 后端硬拦：已打开 webview 的注入状态即使没及时同步，关掉后也不切。
+    if index_1_based == 0 || !self.account_hotkeys_enabled.load(Ordering::SeqCst) {
       return Ok(self.get_snapshot().await);
     }
     let (provider_id, target_uuid) = {
@@ -14551,8 +14563,13 @@ impl SessionManager {
     .focused(false)
     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
     .initialization_script(&format!(
-      "window.__maamAutoApprove = {}; window.__maamProtoCapture = {};",
+      "window.__maamAutoApprove = {}; window.__maamAccountHotkeys = {}; window.__maamProtoCapture = {};",
       if self.auto_approve.load(Ordering::SeqCst) {
+        "true"
+      } else {
+        "false"
+      },
+      if self.account_hotkeys_enabled.load(Ordering::SeqCst) {
         "true"
       } else {
         "false"

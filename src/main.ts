@@ -142,10 +142,23 @@ function accountProxySummary(state: ManagerSnapshot, acc: AccountRecord): string
   );
   if (!node) return `池「${pool.name}」· 无可用节点（待分配，不直连）`;
   const health = proxyNodeHealthText(state, node.fingerprint);
-  if (node.templated) return `池「${pool.name}」· 模板会话 ${node.label} · ${health}`;
+  return `池「${pool.name}」· ${node.label} · ${accountProxyAssignmentStatus(state, acc)} · ${health}`;
+}
+
+/// 分配列表用的紧凑状态。共用只认同平台：Muse 与 Hark 用同一节点
+/// 互不影响，不标共用。
+function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord): string {
+  const pool = (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId);
+  if (!pool) return "池不存在";
+  const node = (state.proxyPoolNodes ?? []).find(
+    (n) => n.poolId === pool.id && n.nodeId === acc.proxyPoolNodeId
+  );
+  if (!node) return "无可用节点";
+  if (node.templated) return "模板会话";
   const peers = state.accounts.filter(
     (a) =>
-      !(a.providerId === acc.providerId && a.uuid === acc.uuid) &&
+      a.providerId === acc.providerId &&
+      a.uuid !== acc.uuid &&
       a.proxyNodeFingerprint === node.fingerprint
   );
   const kind = peers.length === 0
@@ -157,8 +170,7 @@ function accountProxySummary(state: ManagerSnapshot, acc: AccountRecord): string
         ? "原出口共用（钉住）"
         : "临时共用"
       : "排他主号";
-  const peerText = peers.length > 0 ? ` · 与 ${peers.map((a) => a.alias).join("、")} 共用` : "";
-  return `池「${pool.name}」· ${kind} ${node.label}${peerText} · ${health}`;
+  return peers.length > 0 ? `${kind} · 与 ${peers.map((a) => a.alias).join("、")} 共用` : kind;
 }
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
@@ -233,6 +245,7 @@ type ModalMode =
       enableProtocolTransport: boolean;
       maxWarmDesktopViews: number;
       idleReclaimMins: number;
+      accountHotkeysEnabled: boolean;
       bridgeEnabled: boolean;
       bridgePort: number;
       bridgeMaxSteps: number;
@@ -2776,6 +2789,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="modal-isolate-proxy-checkbox" class="setting-checkbox" type="checkbox" ${modal.isolateSameProxyKeepAlive ? "checked" : ""} ${saving ? "disabled" : ""} />
           </label>
           <div class="modal-hint">开启后，未配独立代理或共用同一代理的同平台账号仅保持当前活跃窗口，切号自动释放旧窗口；关闭则恢复全部后台预热保活。</div>
+          <label class="setting-row" for="modal-account-hotkeys-checkbox">
+            <span class="setting-label">启用快捷切号（Ctrl/Cmd+1~9、Ctrl/Cmd+↑/↓ 或 [ ]）</span>
+            <input id="modal-account-hotkeys-checkbox" class="setting-checkbox" type="checkbox" ${modal.accountHotkeysEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+          </label>
+          <div class="modal-hint">关闭后主界面和账号网页里这些按键都不切号，账号卡上的快捷药丸也隐藏。</div>
           ` : ""}
           <label class="setting-row">
             <span class="setting-label">启用协议直连加速（Hark / Muse，失败自动回退 WebView）</span>
@@ -3410,7 +3428,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const hasIndependent = state.accounts.some((a) => !a.proxyPoolId && a.proxyUrl);
     const migrationHtml =
       hasIndependent || migration
-        ? `<div class="pool-assignment-panel">
+        ? `<div class="pool-assignment-panel pool-migration-panel">
             <div class="pool-label-row">
               <span class="modal-desc">把现有独立代理收进池（每号钉回原节点，不打乱出口）</span>
               <button id="pool-migration-preview-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${migration ? "重新预览" : "预览收池"}</button>
@@ -3426,7 +3444,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <div class="pool-assignment-list">
                     ${migration.rows
                       .map(
-                        (row) => `<div class="pool-assignment-row">
+                        (row) => `<div class="pool-assignment-row pool-migration-row">
                           <span class="pool-acc-tag">${escapeHtml(providerMap.get(row.providerId) ?? row.providerId)}</span>
                           <span class="pool-assignment-name">${escapeHtml(row.alias)}</span>
                           <span class="pool-assignment-status">${escapeHtml(row.nodeLabel)}${row.templated ? " · 模板会话" : row.sharedWith.length > 0 ? ` · 原出口共用（钉住）· 与 ${escapeHtml(row.sharedWith.join("、"))} 共用` : " · 原出口排他（钉住）"}${row.timezone ? ` · 时区 ${escapeHtml(row.timezone)}` : ""}</span>
@@ -3450,9 +3468,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ? state.accounts.filter((a) => a.proxyPoolId === savedPool.id)
       : [];
     const assignmentHtml = savedPool
-      ? `<div class="pool-assignment-panel">
+      ? `<div class="pool-assignment-panel pool-assignment-main">
           <div class="pool-label-row">
-            <span class="modal-desc">实际分配（排他优先；无空闲时临时共用负载最少的健康节点）</span>
+            <span class="modal-desc">实际分配（同平台排他；Muse / Hark 互不影响）</span>
             <button id="pool-recheck-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>重新探测并分配</button>
           </div>
           ${
@@ -3468,8 +3486,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     .map(
                       (acc) => `<div class="pool-assignment-row" data-assignment-provider="${escapeHtml(acc.providerId)}" data-assignment-uuid="${escapeHtml(acc.uuid)}">
                         <span class="pool-acc-tag">${escapeHtml(providerMap.get(acc.providerId) ?? acc.providerId)}</span>
-                        <span class="pool-assignment-name">${escapeHtml(acc.alias)}</span>
-                        <span class="pool-assignment-status">${escapeHtml(accountProxySummary(state, acc))}</span>
+                        <span class="pool-assignment-name" title="${escapeHtml(acc.alias)}">${escapeHtml(acc.alias)}</span>
+                        <span class="pool-assignment-status" title="${escapeHtml(accountProxySummary(state, acc))}">${escapeHtml(accountProxyAssignmentStatus(state, acc))}</span>
                         <select class="modal-input pool-assignment-select" data-assignment-node ${saving || savedNodes.length === 0 ? "disabled" : ""}>
                           ${savedNodes
                             .map(
@@ -3479,15 +3497,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                             .join("")}
                         </select>
                         <button class="mini-btn" data-assignment-action="assign_node" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""}>改派</button>
-                        <button class="mini-btn" data-assignment-action="share_temp" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""}>临时共用所选</button>
+                        <button class="mini-btn" data-assignment-action="share_temp" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""} title="临时共用所选节点">共用</button>
                       </div>`
                     )
                     .join("")
             }
           </div>
-          <div class="modal-hint">同节点同平台只保活当前账号；活动页不中途迁走，空闲或下次打开时再拆回排他。全池都坏才报错，永不直连。指纹按协议+服务器+端口+凭据识别，同服务器不同账密、不同域名同 IP 或多节点同出口 IP 无法保证出口唯一。</div>
+          <div class="modal-hint">同平台无空闲时才临时共用负载最少的健康节点；活动页不中途迁走，全池都坏才报错，永不直连。</div>
         </div>`
-      : "";
+      : `<div class="pool-assignment-panel pool-assignment-main pool-assignment-empty">
+          <div class="modal-desc">实际分配</div>
+          <div class="modal-hint">保存池并绑定账号后，这里会显示每号的节点、健康与同平台共用状态。</div>
+        </div>`;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card proxy-pool-modal">
@@ -3501,8 +3522,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               .join("")}
             <button id="pool-new-tab-btn" class="pool-tab-btn ${!ppModal.poolId ? "active" : ""}" type="button" ${saving ? "disabled" : ""}>+ 新建池</button>
           </div>
-          <div class="proxy-pool-grid">
-            <div class="proxy-pool-col">
+          <div class="proxy-pool-workspace">
+            <div class="proxy-pool-config">
+              <div class="proxy-pool-col proxy-pool-nodes">
               <label class="modal-desc" for="pool-name-input">代理池名称</label>
               <input id="pool-name-input" class="modal-input" maxlength="40" placeholder="例如：美西住宅池" value="${escapeHtml(ppModal.nameDraft)}" ${saving ? "disabled" : ""} />
               <div class="pool-label-row">
@@ -3530,8 +3552,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     `<button class="preset-chip" data-pool-timezone-preset="${escapeHtml(p.value)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.label)}</button>`
                 ).join("")}
               </div>
-            </div>
-            <div class="proxy-pool-col">
+              </div>
+              <div class="proxy-pool-col proxy-pool-bindings">
               <div class="pool-label-row">
                 <span class="modal-desc">批量绑定账号（已选 ${ppModal.selectedAccounts.length} / ${poolAccounts.length}）</span>
                 <div class="pool-quick-actions">
@@ -3569,11 +3591,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         .join("")
                 }
               </div>
-              <div class="modal-hint">支持端口区间与 Resin 粘性会话模板：用户名可用 <code>{account}</code>（自动派生为 <code>平台.账号ID</code>）、<code>{provider}</code>、<code>{short_uuid}</code>、<code>{alias}</code>。账号改绑时池里有它原代理会优先钉回原节点；故障先找空闲健康节点，无空闲自动临时共用负载最少的健康节点，全部不可用才拦截报错不走直连。</div>
+              <details class="pool-help"><summary>节点模板与故障切换说明</summary><div class="modal-hint">支持端口区间与 Resin 粘性会话模板：用户名可用 <code>{account}</code>（自动派生为 <code>平台.账号ID</code>）、<code>{provider}</code>、<code>{short_uuid}</code>、<code>{alias}</code>。账号改绑时池里有它原代理会优先钉回原节点；故障先找空闲健康节点，无空闲自动临时共用负载最少的健康节点，全部不可用才拦截报错不走直连。排他与共用只在同平台内计算，Muse 与 Hark 可同时使用同一节点。</div></details>
+              </div>
+            </div>
+            <div class="proxy-pool-results">
+              ${migrationHtml}
+              ${assignmentHtml}
             </div>
           </div>
-          ${migrationHtml}
-          ${assignmentHtml}
           ${ppModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(ppModal.error)}</div>` : ""}
           <div class="modal-footer">
             ${editing ? `<button id="pool-delete-btn" class="btn danger-outline left-action" type="button" ${saving ? "disabled" : ""}>删除此池</button>` : ""}
@@ -3657,7 +3682,7 @@ function renderAccountRowHtml(
 
   const isMac = navigator.userAgent.includes("Mac");
   const shortcutHint =
-    !isMobile && idx < 9
+    !isMobile && state.settings.accountHotkeysEnabled !== false && idx < 9
       ? `<span class="shortcut-pill" title="快捷切号">${isMac ? "⌘" : "^"}${idx + 1}</span>`
       : "";
   const hasConfiguredProxy = Boolean(acc.proxyPoolId || acc.proxyUrl);
@@ -7672,6 +7697,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
       maxWarmDesktopViews: state.settings.maxWarmDesktopViews ?? 6,
       idleReclaimMins: state.settings.idleReclaimMins ?? 10,
+      accountHotkeysEnabled: state.settings.accountHotkeysEnabled ?? true,
       bridgeEnabled: bridge?.enabled ?? false,
       bridgePort: bridge?.port ?? 17865,
       bridgeMaxSteps: bridge?.maxAgentSteps ?? 12,
@@ -9594,6 +9620,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.isolateSameProxyKeepAlive = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-account-hotkeys-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.accountHotkeysEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
   document.querySelector<HTMLInputElement>("#modal-protocol-transport-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.enableProtocolTransport = (ev.currentTarget as HTMLInputElement).checked;
@@ -10428,6 +10459,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           enableProtocolTransport: currentModal.enableProtocolTransport,
           maxWarmDesktopViews: currentModal.maxWarmDesktopViews,
           idleReclaimMins: currentModal.idleReclaimMins,
+          accountHotkeysEnabled: currentModal.accountHotkeysEnabled,
         });
         if (saved) {
           const savedBridge = state.settings.browserBridge;
@@ -10814,6 +10846,7 @@ async function bootstrap(): Promise<void> {
     ) {
       return;
     }
+    if (snapshot?.settings.accountHotkeysEnabled === false) return;
     if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey) {
       const digit = parseInt(ev.key, 10);
       if (!isNaN(digit) && digit >= 1 && digit <= 9) {
