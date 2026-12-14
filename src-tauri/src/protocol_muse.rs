@@ -1,7 +1,7 @@
 use crate::protocol_client::{
   build_fresh_protocol_http_client, build_protocol_http_client, classify_http_status_after_send,
   evict_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
-  ProtocolReply, ProtocolSendError,
+  ProtocolReply, ProtocolSendError, SendCertainty,
 };
 use crate::storage::{
   DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail,
@@ -24,6 +24,14 @@ const DEFAULT_MUSE_SUB_ACTION_ID: &str = "40e0249eeae158685b6a8d0c3b203f53dd4f2c
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 const MAX_NOISE_CHUNK: usize = 60_000;
 const MUSE_FS_CHUNK_BYTES: usize = 262_144;
+// 上游收紧（376382cc）：大图不塞进 /chat/stream 的 JSON 内联，改走已有的
+// /fs/write 分片 file_ref；分片追加失败的整文件回退也只对小文件做，
+// 大文件整写只会再撞一次体积/超时上限，不如直接报追加错误。
+const MUSE_INLINE_SINGLE_IMAGE_MAX: usize = 2 * 1024 * 1024;
+const MUSE_INLINE_TOTAL_IMAGE_MAX: usize = 3 * 1024 * 1024;
+const MUSE_SINGLE_WRITE_FALLBACK_MAX: usize = 8 * 1024 * 1024;
+/// chat.stream 错误体只为提取 detail 累计，封顶防异常服务端无限灌。
+const MUSE_CHAT_STREAM_ERR_BODY_MAX: usize = 64 * 1024;
 const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
@@ -947,6 +955,251 @@ enum MuseStreamEvent {
   },
 }
 
+impl MuseStreamEvent {
+  fn stream_id(&self) -> u64 {
+    match self {
+      MuseStreamEvent::Response { stream_id, .. }
+      | MuseStreamEvent::BodyChunk { stream_id, .. }
+      | MuseStreamEvent::Reset { stream_id, .. } => *stream_id,
+    }
+  }
+}
+
+/// /chat/stream 本身的终局：非 2xx（body 已累计完或被 Reset/断连截断）
+/// 或无错误状态的 Reset。注意这条流的请求在监视开始前就已写出，
+/// 所以终局只能按 hybrid 的 sent-unconfirmed 语义分流（见
+/// `muse_chat_stream_terminal_outcome`），不能照抄上游一律回退网页。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MuseChatStreamTerminal {
+  HttpError { status: u64, body: Vec<u8> },
+  Reset { code: u64, reason: String },
+}
+
+/// 监视已发出的 /chat/stream 流。放在连接上而不是流读取循环里：
+/// 审批探针（unary_json）会读走非目标流事件，若不在那一层拦截，
+/// chat.stream 的非 2xx/Reset 会被当订阅字节吞掉、只能等满超时。
+struct MuseChatStreamWatch {
+  stream_id: u64,
+  err_status: Option<u64>,
+  err_body: Vec<u8>,
+  terminal: Option<MuseChatStreamTerminal>,
+}
+
+impl MuseChatStreamWatch {
+  fn new(stream_id: u64) -> Self {
+    Self {
+      stream_id,
+      err_status: None,
+      err_body: Vec::new(),
+      terminal: None,
+    }
+  }
+
+  fn extend_err_body(&mut self, bytes: &[u8]) {
+    let room = MUSE_CHAT_STREAM_ERR_BODY_MAX.saturating_sub(self.err_body.len());
+    self.err_body.extend_from_slice(&bytes[..bytes.len().min(room)]);
+  }
+
+  fn finish_http_error(&mut self) {
+    if let Some(status) = self.err_status.take() {
+      self.terminal = Some(MuseChatStreamTerminal::HttpError {
+        status,
+        body: std::mem::take(&mut self.err_body),
+      });
+    }
+  }
+
+  /// 返回 true 表示事件已被监视消费（错误体/Reset），调用方不要再把
+  /// 它当订阅字节处理。2xx 响应与无错误状态的 body 块不消费，
+  /// 保持原有 push_sub_bytes 行为。
+  fn observe(&mut self, ev: &MuseStreamEvent) -> bool {
+    if ev.stream_id() != self.stream_id || self.terminal.is_some() {
+      return ev.stream_id() == self.stream_id && self.terminal.is_some();
+    }
+    match ev {
+      MuseStreamEvent::Response {
+        status,
+        body,
+        end_body,
+        ..
+      } => {
+        if self.err_status.is_none() && (200..300).contains(status) {
+          return false;
+        }
+        // 首个非 2xx 定状态码；异常的后续 Response 只并入错误体。
+        if self.err_status.is_none() {
+          self.err_status = Some(*status);
+        }
+        self.extend_err_body(body);
+        if *end_body {
+          self.finish_http_error();
+        }
+        true
+      }
+      MuseStreamEvent::BodyChunk { data, end_body, .. } => {
+        if self.err_status.is_none() {
+          return false;
+        }
+        self.extend_err_body(data);
+        if *end_body {
+          self.finish_http_error();
+        }
+        true
+      }
+      MuseStreamEvent::Reset { code, reason, .. } => {
+        if self.err_status.is_some() {
+          // 错误体没等到 end_body 就被重置：用已累计的部分报 HTTP 错误。
+          self.finish_http_error();
+        } else {
+          self.terminal = Some(MuseChatStreamTerminal::Reset {
+            code: *code,
+            reason: reason.clone(),
+          });
+        }
+        true
+      }
+    }
+  }
+
+  /// 取走终局。`flush_pending` 时（断连/等满期限）未收尾的非 2xx
+  /// 也按已累计 body 结案，不把状态码/detail 丢成泛化超时。
+  fn take_terminal(&mut self, flush_pending: bool) -> Option<MuseChatStreamTerminal> {
+    if flush_pending && self.terminal.is_none() {
+      self.finish_http_error();
+    }
+    self.terminal.take()
+  }
+}
+
+/// detail 里疑似凭据的值打码：服务端错误体正常不该回显请求头，
+/// 但文案会进 UI/日志，宁可多打一层。只打「敏感键=值 / 敏感键: 值 /
+/// Bearer 值」，不误伤 "session expired" 这类普通措辞。
+fn scrub_muse_error_detail(raw: &str) -> String {
+  const SENSITIVE_KEYS: [&str; 8] = [
+    "cookie",
+    "authorization",
+    "auth_token",
+    "access_token",
+    "notary_token",
+    "password",
+    "secret",
+    "api_key",
+  ];
+  let mut out: Vec<String> = Vec::new();
+  let mut redact_next = false;
+  for token in raw.split_whitespace() {
+    if redact_next {
+      out.push("[已隐藏]".to_string());
+      redact_next = false;
+      continue;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower == "bearer" {
+      out.push(token.to_string());
+      redact_next = true;
+      continue;
+    }
+    let mut scrubbed = None;
+    for key in SENSITIVE_KEYS {
+      for sep in ['=', ':'] {
+        if let Some(pos) = lower.find(&format!("{key}{sep}")) {
+          let value_start = pos + key.len() + 1;
+          if value_start < token.len() {
+            scrubbed = Some(format!("{}[已隐藏]", &token[..value_start]));
+          } else {
+            redact_next = true;
+          }
+          break;
+        }
+      }
+      if scrubbed.is_some() || redact_next {
+        break;
+      }
+    }
+    out.push(scrubbed.unwrap_or_else(|| token.to_string()));
+  }
+  out.join(" ").chars().take(180).collect()
+}
+
+/// chat.stream 错误 detail：JSON 只取 error/message/detail/msg 的字符串
+/// （error 为对象时取其 message/detail），不像 fs 错误那样兜底转储整个
+/// JSON——整包可能带回显字段。非 JSON 按纯文本。统一打码+截断 180 字。
+fn format_muse_chat_stream_error_detail(body: &[u8]) -> String {
+  if body.is_empty() {
+    return String::new();
+  }
+  let raw = match serde_json::from_slice::<Value>(body) {
+    Ok(v) => {
+      let pick = |o: &Value| {
+        ["message", "detail", "msg", "error"].iter().find_map(|k| {
+          o.get(*k)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        })
+      };
+      pick(&v)
+        .or_else(|| v.get("error").and_then(pick))
+        .or_else(|| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+        .unwrap_or_default()
+    }
+    Err(_) => String::from_utf8_lossy(body).to_string(),
+  };
+  scrub_muse_error_detail(&raw)
+}
+
+/// chat.stream 终局 -> 结果，hybrid sent-unconfirmed 语义（476d764c）：
+/// 请求已写出，明确 4xx 且没收到任何内容才算确认被拒绝、可回退网页；
+/// 5xx/3xx/其余状态、已有正文/媒体（证明服务端动过）、Reset 一律
+/// SentUnconfirmed 带码/detail，绝不自动重发。Reset 不证明请求未送达
+/// ——帧已全部写出后才开始读流，代码无从证明未执行，故不降级可重发。
+/// Reset 且已有内容返回 None：订阅流可能还会送完，交给原有收尾
+/// （settle/超时保留部分正文），不在这里抢先结案。
+fn muse_chat_stream_terminal_outcome(
+  terminal: MuseChatStreamTerminal,
+  partial_text: String,
+  has_media: bool,
+  saw_message_done: bool,
+) -> Option<ProtocolOutcome<ProtocolReply>> {
+  let has_content = !partial_text.trim().is_empty() || has_media;
+  match terminal {
+    MuseChatStreamTerminal::HttpError { status, body } => {
+      let detail = format_muse_chat_stream_error_detail(&body);
+      let message = if detail.is_empty() {
+        format!("Muse chat.stream 返回 HTTP {status}")
+      } else {
+        format!("Muse chat.stream 返回 HTTP {status}: {detail}")
+      };
+      let certainty = if has_content {
+        SendCertainty::MayHaveSent
+      } else {
+        classify_http_status_after_send(status.min(999) as u16)
+      };
+      Some(ProtocolOutcome::from_send_error(
+        ProtocolSendError { certainty, message },
+        partial_text,
+        None,
+      ))
+    }
+    MuseChatStreamTerminal::Reset { code, reason } => {
+      if has_content || saw_message_done {
+        return None;
+      }
+      let detail = scrub_muse_error_detail(&reason);
+      Some(ProtocolOutcome::SentUnconfirmed {
+        partial_text,
+        thread_url: None,
+        reason: if detail.is_empty() {
+          format!("Muse chat.stream 重置({code})")
+        } else {
+          format!("Muse chat.stream 重置({code}): {detail}")
+        },
+      })
+    }
+  }
+}
+
 struct MuseNoiseConn {
   ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
   transport: snow::StatelessTransportState,
@@ -956,6 +1209,7 @@ struct MuseNoiseConn {
   next_stream_id: u64,
   sub_line_buf: String,
   queued_sub_lines: VecDeque<String>,
+  chat_stream_watch: Option<MuseChatStreamWatch>,
 }
 
 impl MuseNoiseConn {
@@ -1097,6 +1351,14 @@ impl MuseNoiseConn {
     }
   }
 
+  /// 事件先过 chat.stream 监视；true = 已消费，不要再当订阅字节。
+  fn observe_chat_stream(&mut self, ev: &MuseStreamEvent) -> bool {
+    self
+      .chat_stream_watch
+      .as_mut()
+      .is_some_and(|w| w.observe(ev))
+  }
+
   fn push_sub_bytes(&mut self, bytes: &[u8]) {
     if bytes.is_empty() {
       return;
@@ -1174,6 +1436,11 @@ impl MuseNoiseConn {
           }
           MuseReadErr::Fatal(msg) => ProtocolSendError::may_have_sent(msg),
         })?;
+      // 非目标流先过 chat.stream 监视：审批探针期间到达的非 2xx/Reset
+      // 不能被当订阅字节吞掉（见 MuseChatStreamWatch）。
+      if ev.stream_id() != target_sid && self.observe_chat_stream(&ev) {
+        continue;
+      }
       match ev {
         MuseStreamEvent::Response {
           stream_id,
@@ -1495,11 +1762,32 @@ async fn send_muse_fs_write(
     .map_err(|e| e.message)
 }
 
+/// 图片能否内联进 /chat/stream：单图 <=2MB 且本轮内联总 <=3MB，
+/// 超了改走分片 file_ref（不是拒绝附件）。空图片也不内联，
+/// 按空文件写入，避免服务端对空 image item 报错。
+fn muse_inline_image_fits(mime: &str, byte_len: usize, inline_so_far: usize) -> bool {
+  mime.starts_with("image/")
+    && byte_len > 0
+    && byte_len <= MUSE_INLINE_SINGLE_IMAGE_MAX
+    && inline_so_far.saturating_add(byte_len) <= MUSE_INLINE_TOTAL_IMAGE_MAX
+}
+
+/// 纯附件（无正文）补一句提示：只有附件 item、没有 text item 时
+/// 服务端可能直接拒绝或无从下手。有正文、或什么都没有时原样。
+fn effective_muse_prompt<'a>(prompt: &'a str, has_attachment_items: bool) -> &'a str {
+  if prompt.trim().is_empty() && has_attachment_items {
+    "请查看并处理我上传的附件。"
+  } else {
+    prompt
+  }
+}
+
 async fn upload_muse_attachments(
   conn: &mut MuseNoiseConn,
   attachments: &[DirectUploadAttachment],
 ) -> Result<Vec<Value>, String> {
   let mut items = Vec::with_capacity(attachments.len());
+  let mut inline_image_bytes: usize = 0;
   for (idx, att) in attachments.iter().enumerate() {
     let raw_bytes = base64::engine::general_purpose::STANDARD
       .decode(att.data_base64.trim())
@@ -1509,7 +1797,8 @@ async fn upload_muse_attachments(
     } else {
       att.mime_type.trim()
     };
-    if mime.starts_with("image/") && raw_bytes.len() <= 4 * 1024 * 1024 {
+    if muse_inline_image_fits(mime, raw_bytes.len(), inline_image_bytes) {
+      inline_image_bytes = inline_image_bytes.saturating_add(raw_bytes.len());
       items.push(serde_json::json!({
         "type": "image",
         "mime_type": mime,
@@ -1556,6 +1845,7 @@ async fn upload_muse_attachments(
       }
     } else {
       let mut need_single_write_fallback = false;
+      let mut last_append_err: Option<(u64, Value)> = None;
       for (c_idx, chunk) in raw_bytes.chunks(MUSE_FS_CHUNK_BYTES).enumerate() {
         let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
         let (mut st, mut resp) = send_muse_fs_write(
@@ -1586,6 +1876,7 @@ async fn upload_muse_attachments(
           resp = retry_resp;
         }
         if st == 400 && c_idx > 0 {
+          last_append_err = Some((st, resp));
           need_single_write_fallback = true;
           break;
         }
@@ -1599,6 +1890,17 @@ async fn upload_muse_attachments(
         }
       }
       if need_single_write_fallback {
+        if raw_bytes.len() > MUSE_SINGLE_WRITE_FALLBACK_MAX {
+          // >8MB 不做整文件回退：整写体积只会再撞上限/超时，
+          // 直接报分片追加的原始错误（含服务端 detail）。
+          let (st, resp) = last_append_err.unwrap_or((400, Value::Null));
+          let detail = format_muse_fs_error_detail(&resp);
+          return Err(if detail.is_empty() {
+            format!("Muse 分片追加上传「{}」返回 HTTP {st}", att.name)
+          } else {
+            format!("Muse 分片追加上传「{}」返回 HTTP {st}: {detail}", att.name)
+          });
+        }
         let (mut st, mut resp) = send_muse_fs_write(
           conn,
           &write_path,
@@ -1774,6 +2076,7 @@ async fn connect_muse_noise(
     next_stream_id: 2,
     sub_line_buf: String::new(),
     queued_sub_lines: VecDeque::new(),
+    chat_stream_watch: None,
   })
 }
 
@@ -2158,15 +2461,65 @@ async fn process_muse_event_line(
   }
 }
 
+async fn drain_muse_queued_sub_lines(
+  conn: &mut MuseNoiseConn,
+  client: &reqwest::Client,
+  cookie_header: &str,
+  state: &mut MuseStreamState,
+  progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  ignored_approval_ids: &HashSet<String>,
+) -> Option<ProtocolOutcome<ProtocolReply>> {
+  while let Some(line) = conn.queued_sub_lines.pop_front() {
+    if let Some(res) = process_muse_event_line(
+      conn,
+      client,
+      cookie_header,
+      &line,
+      state,
+      progress_tx,
+      ignored_approval_ids,
+    )
+    .await
+    {
+      return Some(res);
+    }
+  }
+  None
+}
+
+/// chat.stream 终局若可结案就给出结果。调用前先 drain 订阅行，
+/// 否则「无内容」判断会漏掉已排队未处理的正文。
+fn take_muse_chat_stream_outcome(
+  conn: &mut MuseNoiseConn,
+  state: &MuseStreamState,
+  flush_pending: bool,
+) -> Option<ProtocolOutcome<ProtocolReply>> {
+  let terminal = conn
+    .chat_stream_watch
+    .as_mut()
+    .and_then(|w| w.take_terminal(flush_pending))?;
+  muse_chat_stream_terminal_outcome(
+    terminal,
+    state.reply_text.clone(),
+    !state.media.is_empty(),
+    state.saw_message_done,
+  )
+}
+
 async fn stream_muse_reply(
   conn: &mut MuseNoiseConn,
   client: &reqwest::Client,
   cookie_header: &str,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   ignored_approval_ids: HashSet<String>,
+  chat_stream_id: Option<u64>,
 ) -> ProtocolOutcome<ProtocolReply> {
   // 不变式：只在 /chat/stream 已写出、或审批决定已被服务端接受后调用。
-  // 所以这里的超时/断连一律是「已发送待确认」，绝不能回退网页重发。
+  // 所以这里的超时/断连一律是「已发送待确认」，绝不能回退网页重发；
+  // 唯一例外是 chat.stream 明确 4xx 且无任何内容（确认被拒绝）。
+  // 审批恢复没有 chat.stream 流，chat_stream_id 为 None、行为不变。
+  // 发送与这里之间没有读过事件，此刻装监视不会漏。
+  conn.chat_stream_watch = chat_stream_id.map(MuseChatStreamWatch::new);
   let started_at = tokio::time::Instant::now();
   let hard_deadline = started_at + Duration::from_secs(240);
   let mut idle_deadline = started_at + Duration::from_secs(90);
@@ -2184,12 +2537,26 @@ async fn stream_muse_reply(
     settle_deadline: None,
   };
 
-  while let Some(line) = conn.queued_sub_lines.pop_front() {
-    if let Some(res) = process_muse_event_line(
+  if let Some(res) = drain_muse_queued_sub_lines(
+    conn,
+    client,
+    cookie_header,
+    &mut state,
+    &progress_tx,
+    &ignored_approval_ids,
+  )
+  .await
+  {
+    return res;
+  }
+
+  while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
+    // 探针（unary_json）可能排了订阅行、也可能记下 chat.stream 终局：
+    // 先处理排队正文再判终局，错误不必等满空闲超时才暴露。
+    if let Some(res) = drain_muse_queued_sub_lines(
       conn,
       client,
       cookie_header,
-      &line,
       &mut state,
       &progress_tx,
       &ignored_approval_ids,
@@ -2198,9 +2565,18 @@ async fn stream_muse_reply(
     {
       return res;
     }
-  }
-
-  while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
+    if let Some(res) = take_muse_chat_stream_outcome(conn, &state, false) {
+      return res;
+    }
+    if conn
+      .chat_stream_watch
+      .as_ref()
+      .is_some_and(|w| w.err_status.is_some())
+    {
+      // 非 2xx 已到、只差错误体收尾：最多再等 10 秒，不陪它等满空闲期；
+      // 到期后按已累计 body 结案（循环外 flush）。
+      idle_deadline = idle_deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
+    }
     let now = tokio::time::Instant::now();
     if let Some(sd) = state.settle_deadline {
       if now >= sd {
@@ -2282,27 +2658,47 @@ async fn stream_muse_reply(
     };
     idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
 
-    match ev {
-      MuseStreamEvent::Response { body, .. } => conn.push_sub_bytes(&body),
-      MuseStreamEvent::BodyChunk { data, .. } => conn.push_sub_bytes(&data),
-      MuseStreamEvent::Reset { .. } => {}
-    }
-
-    while let Some(line) = conn.queued_sub_lines.pop_front() {
-      if let Some(res) = process_muse_event_line(
-        conn,
-        client,
-        cookie_header,
-        &line,
-        &mut state,
-        &progress_tx,
-        &ignored_approval_ids,
-      )
-      .await
-      {
-        return res;
+    if !conn.observe_chat_stream(&ev) {
+      match ev {
+        MuseStreamEvent::Response { body, .. } => conn.push_sub_bytes(&body),
+        MuseStreamEvent::BodyChunk { data, .. } => conn.push_sub_bytes(&data),
+        MuseStreamEvent::Reset { .. } => {}
       }
     }
+
+    if let Some(res) = drain_muse_queued_sub_lines(
+      conn,
+      client,
+      cookie_header,
+      &mut state,
+      &progress_tx,
+      &ignored_approval_ids,
+    )
+    .await
+    {
+      return res;
+    }
+    if let Some(res) = take_muse_chat_stream_outcome(conn, &state, false) {
+      return res;
+    }
+  }
+
+  // 断连/到期：先处理排队正文，再把未收尾的非 2xx 按已累计 body 结案，
+  // 不让状态码/detail 退化成泛化超时，也不为已死的连接再发审批探针。
+  if let Some(res) = drain_muse_queued_sub_lines(
+    conn,
+    client,
+    cookie_header,
+    &mut state,
+    &progress_tx,
+    &ignored_approval_ids,
+  )
+  .await
+  {
+    return res;
+  }
+  if let Some(res) = take_muse_chat_stream_outcome(conn, &state, true) {
+    return res;
   }
 
   if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids).await {
@@ -2311,6 +2707,21 @@ async fn stream_muse_reply(
       thread_url: None,
       approval,
     };
+  }
+  if let Some(res) = drain_muse_queued_sub_lines(
+    conn,
+    client,
+    cookie_header,
+    &mut state,
+    &progress_tx,
+    &ignored_approval_ids,
+  )
+  .await
+  {
+    return res;
+  }
+  if let Some(res) = take_muse_chat_stream_outcome(conn, &state, true) {
+    return res;
   }
 
   if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
@@ -2371,6 +2782,7 @@ pub async fn send_and_stream_reply(
       Err(e) => return ProtocolOutcome::FallbackWebView(e),
     }
   };
+  let prompt = effective_muse_prompt(prompt, !items.is_empty());
   if !prompt.trim().is_empty() || items.is_empty() {
     items.push(serde_json::json!({ "type": "text", "text": prompt }));
   }
@@ -2397,7 +2809,7 @@ pub async fn send_and_stream_reply(
     );
   }
 
-  stream_muse_reply(&mut conn, &client, cookie_header, progress_tx, HashSet::new()).await
+  stream_muse_reply(&mut conn, &client, cookie_header, progress_tx, HashSet::new(), Some(stream_sid)).await
 }
 
 pub async fn resolve_approval_and_resume(
@@ -2512,7 +2924,7 @@ pub async fn resolve_approval_and_resume(
 
   let mut ignored_ids = HashSet::new();
   ignored_ids.insert(clean_aid.to_string());
-  stream_muse_reply(&mut conn, &client, cookie_header, progress_tx, ignored_ids).await
+  stream_muse_reply(&mut conn, &client, cookie_header, progress_tx, ignored_ids, None).await
 }
 
 #[cfg(test)]
@@ -2560,5 +2972,176 @@ mod tests {
       extract_muse_sub_action_id_from_script("createServerReference)(\"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\",\"x\",\"fetchSubscriptionAction\")").as_deref(),
       Some("40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63")
     );
+  }
+
+  #[test]
+  fn chat_stream_watch_accumulates_error_body_and_ignores_other_streams() {
+    let mut w = MuseChatStreamWatch::new(7);
+    // 别的流、2xx、无错误状态的 body 块都不消费。
+    assert!(!w.observe(&MuseStreamEvent::Response {
+      stream_id: 1,
+      status: 500,
+      body: b"x".to_vec(),
+      end_body: true,
+    }));
+    assert!(!w.observe(&MuseStreamEvent::BodyChunk {
+      stream_id: 7,
+      data: b"event".to_vec(),
+      end_body: false,
+    }));
+    // 非 2xx：Response + BodyChunk 累计，end_body 才终局。
+    assert!(w.observe(&MuseStreamEvent::Response {
+      stream_id: 7,
+      status: 413,
+      body: br#"{"message":"too "#.to_vec(),
+      end_body: false,
+    }));
+    assert!(w.take_terminal(false).is_none());
+    assert!(w.observe(&MuseStreamEvent::BodyChunk {
+      stream_id: 7,
+      data: br#"large"}"#.to_vec(),
+      end_body: true,
+    }));
+    assert_eq!(
+      w.take_terminal(false),
+      Some(MuseChatStreamTerminal::HttpError {
+        status: 413,
+        body: br#"{"message":"too large"}"#.to_vec(),
+      })
+    );
+
+    // 错误体未收尾就 Reset / 断连 flush：用已累计部分结案，不丢状态码。
+    let mut w = MuseChatStreamWatch::new(7);
+    w.observe(&MuseStreamEvent::Response {
+      stream_id: 7,
+      status: 502,
+      body: b"bad gateway".to_vec(),
+      end_body: false,
+    });
+    assert!(w.observe(&MuseStreamEvent::Reset {
+      stream_id: 7,
+      code: 2,
+      reason: String::new(),
+    }));
+    assert!(matches!(
+      w.take_terminal(false),
+      Some(MuseChatStreamTerminal::HttpError { status: 502, .. })
+    ));
+    let mut w = MuseChatStreamWatch::new(7);
+    w.observe(&MuseStreamEvent::Response {
+      stream_id: 7,
+      status: 500,
+      body: vec![b'x'; MUSE_CHAT_STREAM_ERR_BODY_MAX + 10],
+      end_body: false,
+    });
+    match w.take_terminal(true) {
+      Some(MuseChatStreamTerminal::HttpError { body, .. }) => {
+        assert_eq!(body.len(), MUSE_CHAT_STREAM_ERR_BODY_MAX)
+      }
+      other => panic!("flush 应结案未收尾非 2xx: {other:?}"),
+    }
+  }
+
+  #[test]
+  fn chat_stream_terminal_keeps_sent_unconfirmed_semantics() {
+    let err = |status: u64, body: &[u8]| MuseChatStreamTerminal::HttpError {
+      status,
+      body: body.to_vec(),
+    };
+    // 明确 4xx 且无内容：确认被拒绝，才可回退网页。
+    match muse_chat_stream_terminal_outcome(
+      err(413, br#"{"message":"too large"}"#),
+      String::new(),
+      false,
+      false,
+    ) {
+      Some(ProtocolOutcome::FallbackWebView(m)) => {
+        assert_eq!(m, "Muse chat.stream 返回 HTTP 413: too large")
+      }
+      other => panic!("4xx 无内容应回退: {other:?}"),
+    }
+    // 5xx/3xx：立即待确认带码/detail，绝不自动重发；部分正文保留。
+    for status in [500, 502, 503, 302] {
+      match muse_chat_stream_terminal_outcome(
+        err(status, b"upstream exploded"),
+        "部分正文".to_string(),
+        false,
+        false,
+      ) {
+        Some(ProtocolOutcome::SentUnconfirmed {
+          partial_text,
+          reason,
+          ..
+        }) => {
+          assert_eq!(partial_text, "部分正文");
+          assert!(reason.contains(&format!("HTTP {status}")), "{reason}");
+          assert!(reason.contains("upstream exploded"), "{reason}");
+        }
+        other => panic!("{status} 应待确认: {other:?}"),
+      }
+    }
+    // 4xx 但已有正文/媒体：证明服务端动过，不赌它没执行。
+    for (text, media) in [("已有正文", false), ("", true)] {
+      assert!(matches!(
+        muse_chat_stream_terminal_outcome(err(400, b"bad"), text.to_string(), media, false),
+        Some(ProtocolOutcome::SentUnconfirmed { .. })
+      ));
+    }
+    // 发送后 Reset 无内容：待确认（不证明未送达）；有内容/已完成则不抢先结案。
+    let reset = || MuseChatStreamTerminal::Reset {
+      code: 2,
+      reason: "stream closed".to_string(),
+    };
+    match muse_chat_stream_terminal_outcome(reset(), String::new(), false, false) {
+      Some(ProtocolOutcome::SentUnconfirmed { reason, .. }) => {
+        assert_eq!(reason, "Muse chat.stream 重置(2): stream closed")
+      }
+      other => panic!("Reset 无内容应待确认: {other:?}"),
+    }
+    assert!(muse_chat_stream_terminal_outcome(reset(), "正文".into(), false, false).is_none());
+    assert!(muse_chat_stream_terminal_outcome(reset(), String::new(), false, true).is_none());
+  }
+
+  #[test]
+  fn chat_stream_error_detail_is_truncated_and_scrubbed() {
+    // JSON 只取已知字符串字段，不转储整包回显。
+    assert_eq!(
+      format_muse_chat_stream_error_detail(
+        br#"{"error":{"message":"quota exceeded"},"echo":"SHOULD_NOT_LEAK"}"#
+      ),
+      "quota exceeded"
+    );
+    assert_eq!(
+      format_muse_chat_stream_error_detail(br#"{"echo":"SHOULD_NOT_LEAK"}"#),
+      ""
+    );
+    let scrubbed = format_muse_chat_stream_error_detail(
+      b"denied cookie=FAKEVALUE Authorization: FAKEVALUE2 Bearer FAKEVALUE3 session expired",
+    );
+    assert!(!scrubbed.contains("FAKEVALUE"), "{scrubbed}");
+    assert!(scrubbed.contains("session expired"), "{scrubbed}");
+    assert_eq!(
+      format_muse_chat_stream_error_detail(&vec![b'x'; 500]).chars().count(),
+      180
+    );
+    assert_eq!(format_muse_chat_stream_error_detail(b""), "");
+  }
+
+  #[test]
+  fn attachment_inline_limits_and_pure_attachment_prompt() {
+    let mb = 1024 * 1024;
+    assert!(muse_inline_image_fits("image/png", 2 * mb, 0));
+    assert!(!muse_inline_image_fits("image/png", 2 * mb + 1, 0));
+    // 本轮总 <=3MB：已内联 2MB 后再来 1MB 刚好，1MB+1 改走 file_ref。
+    assert!(muse_inline_image_fits("image/jpeg", mb, 2 * mb));
+    assert!(!muse_inline_image_fits("image/jpeg", mb + 1, 2 * mb));
+    assert!(!muse_inline_image_fits("image/png", 0, 0));
+    assert!(!muse_inline_image_fits("application/pdf", 10, 0));
+    assert_eq!(MUSE_SINGLE_WRITE_FALLBACK_MAX, 8 * mb);
+
+    assert_eq!(effective_muse_prompt("", true), "请查看并处理我上传的附件。");
+    assert_eq!(effective_muse_prompt("  ", true), "请查看并处理我上传的附件。");
+    assert_eq!(effective_muse_prompt("看这张图", true), "看这张图");
+    assert_eq!(effective_muse_prompt("", false), "");
   }
 }

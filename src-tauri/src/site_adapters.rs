@@ -475,6 +475,19 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
           url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
           method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
         } catch (_) {}
+        // 上传/二进制请求不克隆响应：群回复判定用不上，tee 只添干扰。
+        let binaryBody = false;
+        try {
+          const b = init && init.body;
+          binaryBody = Boolean(b && ((typeof FormData !== 'undefined' && b instanceof FormData) ||
+            (typeof Blob !== 'undefined' && b instanceof Blob) ||
+            b instanceof ArrayBuffer || ArrayBuffer.isView(b) ||
+            (typeof ReadableStream !== 'undefined' && b instanceof ReadableStream)));
+        } catch (_) {}
+        let uploadPath = false;
+        try {
+          uploadPath = /(?:^|\/)(?:fs|upload[\w-]*|files|attachments?|media|presign[\w-]*|blob)(?:\/|$)/i.test(new URL(url, location.href).pathname);
+        } catch (_) {}
         const p = origFetch(input, init);
         try {
           if (!url || TELEMETRY_RE.test(url)) return p;
@@ -503,7 +516,9 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
               entry.elapsedMs = nowTs - startedAt;
               const ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
               entry.contentType = ct;
-              if (entry.status >= 400 && resp.clone) {
+              const clen = Number(resp.headers && resp.headers.get ? resp.headers.get('content-length') : 0);
+              const skipClone = binaryBody || uploadPath || resp.bodyUsed || (clen > 1048576);
+              if (entry.status >= 400 && resp.clone && !skipClone) {
                 resp.clone().text().then((t) => {
                   entry.errorSnippet = (t || '').replace(/\s+/g, ' ').trim().slice(0, 240);
                   entry.done = true;
@@ -511,7 +526,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
                 }).catch(() => { entry.done = true; });
                 return;
               }
-              if (resp.clone && url.includes('/api/') && ct.includes('json')) {
+              if (resp.clone && !skipClone && url.includes('/api/') && ct.includes('json')) {
                 resp.clone().json().then((d) => {
                   if (d && typeof d === 'object') {
                     const hasErr = Boolean(d.error || d.errors || d.code || d.ok === false || d.authenticated === false);
@@ -533,7 +548,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
               }
               const looksStream = ct.includes('event-stream') || ct.includes('ndjson') || ct.includes('stream');
               const looksChatPost = method === 'POST' && (ct.includes('json') || ct.includes('text') || looksStream);
-              if (resp.ok && resp.clone && method === 'POST' && (looksStream || looksChatPost)) {
+              if (resp.ok && resp.clone && !skipClone && method === 'POST' && (looksStream || looksChatPost)) {
                 entry.isStream = looksStream;
                 void consumeStream(resp.clone(), entry);
               } else {

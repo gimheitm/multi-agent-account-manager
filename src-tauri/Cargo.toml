@@ -33,6 +33,7 @@ futures-util = "0.3"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "=2.12.6", features = ["unstable", "tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2.3.2"
+tauri-plugin-single-instance = "2.5.5"
 open = "5"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy", "json", "query"] }
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }

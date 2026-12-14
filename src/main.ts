@@ -3276,16 +3276,30 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               boundShort = binding.threadUrl;
             }
           }
+          // 文案按实际机制说：Muse / Hark 没有群聊专属会话，群聊就发在
+          // 账号主聊天里（Hark 绑定的多半正是主聊天，Muse 的绑定只剩
+          // 旧记录、发送时并不用）；只有通用网页成员在网址带会话号时
+          // 才可能新开并绑定一个会话；API / CLI 无状态。
+          const boundLabel =
+            m.providerId === "muse"
+              ? "旧会话绑定记录（群聊仍用账号主聊天）"
+              : m.providerId === "hark"
+                ? "已绑定会话（通常为主聊天）"
+                : "已绑定会话";
+          const unboundLabel =
+            m.providerId === "muse" || m.providerId === "hark"
+              ? "使用账号主聊天（群聊消息会出现在日常聊天里）"
+              : "首次发消息时尽量新开会话，网址带会话号才绑定得上";
           const bindingHtml = meta.isExternal
             ? `<div class="role-thread-row"><span class="thread-stateless-tag">无状态直连（每轮携带完整上下文）</span></div>`
             : binding
               ? `
                 <div class="role-thread-row">
-                  <span class="thread-bound-pill" title="${escapeHtml(binding.threadUrl)}">已绑定专属会话 · ${escapeHtml(boundShort)}</span>
+                  <span class="thread-bound-pill" title="${escapeHtml(binding.threadUrl)}">${boundLabel} · ${escapeHtml(boundShort)}</span>
                   <button class="mini-btn" data-reset-thread-provider="${escapeHtml(m.providerId)}" data-reset-thread-uuid="${escapeHtml(m.uuid)}" type="button" ${saving ? "disabled" : ""}>重置会话</button>
                 </div>
               `
-              : `<div class="role-thread-row"><span class="thread-unbound-tag">首次发消息时自动创建专属会话（不污染日常聊天）</span></div>`;
+              : `<div class="role-thread-row"><span class="thread-unbound-tag">${unboundLabel}</span></div>`;
 
           return `
             <div class="role-row">
@@ -3310,7 +3324,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         .join("");
 
       tabBody = `
-        <div class="modal-desc">配置各成员专属分工指令，并可查看/重置网页成员绑定的群聊独立会话 URL。</div>
+        <div class="modal-desc">配置各成员专属分工指令，并可查看/重置网页成员的会话绑定 URL。Muse / Hark 没有群聊专属会话，群聊消息发在账号主聊天里。</div>
         <div class="role-list">${roleRowsHtml || `<div class="group-picker-empty">暂无成员</div>`}</div>
       `;
     } else {
@@ -5979,7 +5993,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="stage-card">
           <div class="stage-logo-tile group-stage-icon">${ICON_GROUP}</div>
           <div class="placeholder-title">创建你的跨服务 AI 群聊</div>
-          <div class="placeholder-desc">支持 Muse / Hark 网页账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流、A2A 接力与独立会话绑定。</div>
+          <div class="placeholder-desc">支持 Muse / Hark / Today 网页账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流与 A2A 接力。Muse / Hark 成员在账号主聊天里回复。</div>
           <div class="stage-card-actions">
             <button id="stage-create-group-btn" class="btn primary" type="button">+ 创建群聊</button>
           </div>
@@ -6089,7 +6103,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       ? `
         <div class="group-empty-chat">
           <div class="group-empty-title">群聊已就绪</div>
-          <div class="group-empty-desc">可在下方切换「并行」「评审流」或「A2A 接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。</div>
+          <div class="group-empty-desc">可在下方切换「并行」「评审流」或「A2A 接力」协作模式；输入 @ 可模糊点名。Muse / Hark 成员在账号主聊天里回复，消息会出现在日常聊天里。</div>
         </div>
       `
       : visibleGroupMessages.length === 0
@@ -6293,10 +6307,18 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                         const chipAttrs = m.isExternal
                           ? `data-open-ext-agent-id="${escapeHtml(m.key.uuid)}"`
                           : `data-jump-provider="${escapeHtml(m.key.providerId)}" data-jump-uuid="${escapeHtml(m.key.uuid)}"`;
+                        // 同角色页的口径：Muse / Hark 无群聊专属会话，
+                        // 绑定不是独立会话，别在提示里许诺。
+                        const bindingNote =
+                          m.key.providerId === "muse"
+                            ? "有旧会话绑定记录（群聊仍用主聊天）"
+                            : m.key.providerId === "hark"
+                              ? "已绑定会话（通常为主聊天）"
+                              : "已绑定会话";
                         const chipTitle = m.isExternal
                           ? `点击编辑「${escapeHtml(m.alias)}」直连配置`
                           : m.hasBinding
-                            ? `已绑定群专属会话 · 点击进入「${escapeHtml(m.alias)}」(${escapeHtml(cat.label)}) 页面`
+                            ? `${bindingNote} · 点击进入「${escapeHtml(m.alias)}」(${escapeHtml(cat.label)}) 页面`
                             : `点击进入「${escapeHtml(m.alias)}」(${escapeHtml(cat.label)}) 原生会话页`;
                         return `
                           <button
@@ -6323,15 +6345,15 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             ? `
               <div class="new-topic-confirm">
                 <span class="new-topic-confirm-label">开启新话题：</span>
-                <button id="group-new-topic-keep-btn" class="btn primary" type="button" title="清空记录并让网页成员各自新开对话，保留共享上下文与技能">保留共享上下文</button>
-                <button id="group-new-topic-clean-btn" class="btn" type="button" title="清空记录、共享上下文，网页成员各自新开对话（技能与角色保留）">全部清空</button>
+                <button id="group-new-topic-keep-btn" class="btn primary" type="button" title="清空群聊记录与会话绑定，保留共享上下文与技能；Muse / Hark 仍在账号主聊天里回复，不会新开对话">保留共享上下文</button>
+                <button id="group-new-topic-clean-btn" class="btn" type="button" title="清空群聊记录、会话绑定与共享上下文（技能与角色保留）；Muse / Hark 仍在账号主聊天里回复，不会新开对话">全部清空</button>
                 <button id="group-new-topic-cancel-btn" class="btn" type="button">取消</button>
               </div>
             `
             : `
           <button id="group-search-toggle-btn" class="btn ${groupSearchOpen ? "primary" : ""}" type="button" title="搜索群聊消息">${ICON_SEARCH}</button>
           <button id="group-export-md-btn" class="btn" type="button" title="导出为 Markdown" ${activeGroup.messages.length === 0 ? "disabled" : ""}>${ICON_EXPORT}</button>
-          <button id="group-new-topic-btn" class="btn" type="button" title="清空记录并让所有网页成员新开原生对话，开始一个干净的话题">新话题</button>
+          <button id="group-new-topic-btn" class="btn" type="button" title="清空群聊记录与会话绑定，开始新话题；Muse / Hark 仍在账号主聊天里回复，主聊天里的旧消息不会消失">新话题</button>
           ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button" title="将最近一轮各成员完成回复浓缩追加至共享上下文">${ICON_PIN}<span>沉淀本轮结论</span></button>` : ""}
           <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">共享上下文 &amp; 技能${knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : ""}</button>
           <button id="group-edit-members-btn" class="btn" type="button">编辑成员</button>

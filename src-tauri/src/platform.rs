@@ -688,6 +688,174 @@ pub fn windows_webview_options_in_use(error: &tauri::Error) -> bool {
   )
 }
 
+/// 同一 WebView2 profile 的创建状态：创建串行锁 + 当前浏览器进程的退出通知。
+///
+/// WebView2 对同一 user data folder 只接受一组 environment options（代理等
+/// 启动参数包含在内）：旧浏览器进程还没退出时用不同参数创建会直接报
+/// `ERROR_INVALID_STATE`（见 `windows_webview_options_in_use`）。所以同一
+/// profile 的账号页 / Cookie 临时页 / 身份探测页都必须经
+/// `create_windows_account_webview` 串行创建，创建成功后登记该浏览器进程
+/// 的 `BrowserProcessExited`，下次撞上 options 占用时等它真正退出再重试，
+/// 而不是盲轮询。移植自上游 376382cc 的同名机制。
+#[cfg(windows)]
+#[derive(Default)]
+struct WindowsAccountWebView {
+  create_lock: tokio::sync::Mutex<()>,
+  /// (浏览器进程 pid, 退出通知)；通知为 true 或发送端已丢弃即视为过期。
+  browser_exit: std::sync::Mutex<Option<(u32, tokio::sync::watch::Receiver<bool>)>>,
+}
+
+#[cfg(windows)]
+impl WindowsAccountWebView {
+  /// 仍在运行的已登记浏览器进程的退出通知；无登记/已退出/发送端丢失时 None。
+  fn live_browser_exit(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+    self
+      .browser_exit
+      .lock()
+      .unwrap()
+      .as_ref()
+      .filter(|(_, receiver)| !*receiver.borrow() && receiver.has_changed().is_ok())
+      .map(|(_, receiver)| receiver.clone())
+  }
+}
+
+/// Windows 账号 webview 的统一创建入口（上游 376382cc）。
+///
+/// - 按 `profile_dir`（调用方统一为 `app_data_dir/profiles/<uuid>`，原样作
+///   键）取异步锁，同一 profile 的创建串行化，不同 profile 互不阻塞。
+///   锁表每次取锁时顺带清理：只保留有人正在创建/排队、或已登记浏览器进程
+///   仍在运行的条目，条目数至多为活跃 profile 数，不会无限增长。
+/// - `build` 每次尝试都重新调用（builder 被 `add_child` 消费；调用方也
+///   可借此在重试前做同步检查，如账号页的 alive_flag）。`build` 的错误
+///   原样返回、不重试。
+/// - 撞上 options 占用时：有已登记的旧浏览器进程就等其
+///   `BrowserProcessExited`（单次最多等 500ms 就复查一次，防止事件丢失
+///   或占用者不是已登记进程时干等）；没有登记（本进程启动后该 profile
+///   还没经此入口创建过、或登记失败）则 200ms 间隔重试。自拿到创建锁起
+///   最多等 12 秒，超时返回与原账号页重试相同的错误。注意排队等创建锁
+///   的时间不计入 12 秒：前一个同 profile 创建者最长可占用约 12 秒等待
+///   + 2 秒登记（`add_child` 本身的同步阻塞除外）。
+/// - 非 options 占用的创建错误立即返回，不重试。
+///
+/// 创建成功后在放锁前登记新浏览器进程的退出事件（最长等 2 秒，登记失败
+/// 只降级为下次盲重试，不影响本次创建）。std Mutex 只在取/放表项与读写
+/// 登记时短暂持有，从不跨 await。
+#[cfg(windows)]
+pub async fn create_windows_account_webview(
+  window: &tauri::Window,
+  profile_dir: &Path,
+  position: tauri::LogicalPosition<f64>,
+  size: tauri::LogicalSize<f64>,
+  mut build: impl FnMut() -> Result<tauri::webview::WebviewBuilder<tauri::Wry>, String>,
+) -> Result<tauri::Webview, String> {
+  use std::collections::HashMap;
+  use std::path::PathBuf;
+  use std::sync::{Arc, Mutex, OnceLock};
+
+  static PROFILES: OnceLock<Mutex<HashMap<PathBuf, Arc<WindowsAccountWebView>>>> = OnceLock::new();
+  let profile = {
+    let mut profiles = PROFILES.get_or_init(Default::default).lock().unwrap();
+    // 表锁内完成清理+取项：排队/创建中的条目 strong_count > 1 必被保留，
+    // 不会出现同一 profile 被清掉后又建出第二个锁的竞态。
+    profiles.retain(|_, profile| {
+      Arc::strong_count(profile) > 1 || profile.live_browser_exit().is_some()
+    });
+    Arc::clone(profiles.entry(profile_dir.to_path_buf()).or_default())
+  };
+  let _guard = profile.create_lock.lock().await;
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+  loop {
+    match window.add_child(build()?, position, size) {
+      Ok(webview) => {
+        register_windows_browser_exit(&webview, Arc::clone(&profile)).await;
+        return Ok(webview);
+      }
+      Err(error) if windows_webview_options_in_use(&error) => {
+        if tokio::time::Instant::now() >= deadline {
+          return Err("该账号的旧 WebView2 会话尚未退出，请稍后重新打开账号".to_string());
+        }
+        if let Some(mut exit) = profile.live_browser_exit() {
+          let _ = tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(500)),
+            exit.changed(),
+          )
+          .await;
+        } else {
+          tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+      }
+      Err(error) => return Err(format!("创建独立账号视图失败: {error}")),
+    }
+  }
+}
+
+/// 登记刚创建的 webview 所属浏览器进程的 `BrowserProcessExited`。
+///
+/// tauri 2.12.6 的 `PlatformWebview::environment()` 直接暴露 wry 的
+/// `ICoreWebView2Environment`，webview2-com 0.39 有
+/// `ICoreWebView2Environment5::add_BrowserProcessExited` 与
+/// `BrowserProcessExitedEventHandler`，所以是真实订阅，不是轮询伪装。
+/// 同一 pid 已登记且仍在运行时跳过（同 profile 多个 webview 共用一个
+/// 浏览器进程）；回调按 pid 过滤，触发后自摘除。只在创建锁内调用，
+/// 登记本身不会并发。任何一步失败都静默降级：下次创建撞占用时走
+/// 200ms 盲重试。等主线程回执最多 2 秒；超时后闭包若迟到执行，登记
+/// 仍然生效（profile 状态是 Arc 共享的）。
+#[cfg(windows)]
+async fn register_windows_browser_exit(
+  webview: &tauri::Webview,
+  profile: std::sync::Arc<WindowsAccountWebView>,
+) {
+  use std::sync::atomic::{AtomicI64, Ordering};
+  use std::sync::Arc;
+  use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment5;
+  use webview2_com::BrowserProcessExitedEventHandler;
+  use windows::core::Interface;
+
+  let (registered, ready) = tokio::sync::oneshot::channel();
+  if webview
+    .with_webview(move |view| unsafe {
+      let register = || -> windows::core::Result<()> {
+        let mut pid = 0;
+        view.controller().CoreWebView2()?.BrowserProcessId(&mut pid)?;
+        // 登记检查与回写各自短暂持锁，中间的 COM 调用不持 std Mutex：
+        // 创建锁已保证同一 profile 的登记串行，不怕检查与回写之间被插队。
+        if profile.browser_exit.lock().unwrap().as_ref().is_some_and(
+          |(previous_pid, receiver)| {
+            *previous_pid == pid && !*receiver.borrow() && receiver.has_changed().is_ok()
+          },
+        ) {
+          return Ok(());
+        }
+        let environment = view.environment().cast::<ICoreWebView2Environment5>()?;
+        let (exited, receiver) = tokio::sync::watch::channel(false);
+        let token_slot = Arc::new(AtomicI64::new(0));
+        let handler_token_slot = Arc::clone(&token_slot);
+        let handler_environment = environment.clone();
+        let handler = BrowserProcessExitedEventHandler::create(Box::new(move |_, args| {
+          let Some(args) = args else { return Ok(()) };
+          let mut exited_pid = 0;
+          args.BrowserProcessId(&mut exited_pid)?;
+          if exited_pid == pid {
+            exited.send_replace(true);
+            let _ = handler_environment
+              .remove_BrowserProcessExited(handler_token_slot.load(Ordering::Relaxed));
+          }
+          Ok(())
+        }));
+        let mut event_id = 0;
+        environment.add_BrowserProcessExited(&handler, &mut event_id)?;
+        token_slot.store(event_id, Ordering::Relaxed);
+        *profile.browser_exit.lock().unwrap() = Some((pid, receiver));
+        Ok(())
+      };
+      let _ = registered.send(register());
+    })
+    .is_ok()
+  {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ready).await;
+  }
+}
+
 #[cfg(windows)]
 pub async fn on_windows_navigation_completed(
   webview: &tauri::Webview,

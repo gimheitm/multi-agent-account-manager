@@ -126,125 +126,137 @@ const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
       window.__maamProtoScriptHints = [];
     };
 
-    if (typeof window.fetch === 'function') {
-      const prevFetch = window.fetch.bind(window);
-      window.fetch = function(input, init) {
-        const p = prevFetch(input, init);
-        try {
-          if (window.__maamProtoCapture === true) {
-            const url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
-            if (url && !IGNORE_URL_RE.test(url)) {
-              const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-              const isSensitiveUrl = SENSITIVE_URL_RE.test(url);
-              const reqBody = isSensitiveUrl ? '***REDACTED***' : summarizeBody(init && init.body);
-              p.then((resp) => {
-                try {
-                  if (!resp) return;
-                  const ct = (resp.headers && resp.headers.get && (resp.headers.get('content-type') || '')) || '';
-                  if (isSensitiveUrl) {
-                    pushLog({ kind: 'fetch', method, url: url.slice(0, 320), reqBody, status: resp.status, ct, resBody: '***REDACTED***' });
-                  } else if (resp.clone && (ct.includes('json') || ct.includes('text') || !ct)) {
-                    resp.clone().text().then((txt) => {
-                      let resPreview = txt.slice(0, 2500);
-                      if (ct.includes('json')) {
-                        try { resPreview = redactVal(JSON.parse(txt)); } catch (_) {}
-                      }
-                      pushLog({ kind: 'fetch', method, url: url.slice(0, 320), reqBody, status: resp.status, ct, resBody: resPreview });
-                    }).catch(() => {
+    // 抓包网络钩子（fetch/XHR/WebSocket）只在诊断开启的页面加载时安装：
+    // 平时不包装、不改 prototype，审批/上传/聊天推送走原生路径。开启诊断
+    // 后需刷新账号页（重建 webview 时标志才为 true），与开启提示语义一致；
+    // 已打开页面不会中途补装，避免半路换掉站点已捕获的 fetch/WebSocket。
+    window.__maamInstallProtoCaptureHooks = () => {
+      if (window.__maamProtoCaptureHooksInstalled) return;
+      window.__maamProtoCaptureHooksInstalled = true;
+
+      if (typeof window.fetch === 'function') {
+        const prevFetch = window.fetch.bind(window);
+        window.fetch = function(input, init) {
+          const p = prevFetch(input, init);
+          try {
+            if (window.__maamProtoCapture === true) {
+              const url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
+              if (url && !IGNORE_URL_RE.test(url)) {
+                const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+                const isSensitiveUrl = SENSITIVE_URL_RE.test(url);
+                const reqBody = isSensitiveUrl ? '***REDACTED***' : summarizeBody(init && init.body);
+                p.then((resp) => {
+                  try {
+                    if (!resp || resp.bodyUsed) return;
+                    const ct = (resp.headers && resp.headers.get && (resp.headers.get('content-type') || '')) || '';
+                    if (isSensitiveUrl) {
+                      pushLog({ kind: 'fetch', method, url: url.slice(0, 320), reqBody, status: resp.status, ct, resBody: '***REDACTED***' });
+                    } else if (resp.clone && !ct.includes('event-stream') && !ct.includes('ndjson') && (ct.includes('json') || ct.includes('text') || !ct)) {
+                      resp.clone().text().then((txt) => {
+                        let resPreview = txt.slice(0, 2500);
+                        if (ct.includes('json')) {
+                          try { resPreview = redactVal(JSON.parse(txt)); } catch (_) {}
+                        }
+                        pushLog({ kind: 'fetch', method, url: url.slice(0, 320), reqBody, status: resp.status, ct, resBody: resPreview });
+                      }).catch(() => {
+                        pushLog({ kind: 'fetch', method, url: url.slice(0, 320), reqBody, status: resp.status, ct });
+                      });
+                    } else {
                       pushLog({ kind: 'fetch', method, url: url.slice(0, 320), reqBody, status: resp.status, ct });
-                    });
-                  } else {
-                    pushLog({ kind: 'fetch', method, url: url.slice(0, 320), reqBody, status: resp.status, ct });
-                  }
-                } catch (_) {}
-              }).catch((err) => {
-                pushLog({ kind: 'fetch_err', method, url: url.slice(0, 320), reqBody, error: String(err).slice(0, 240) });
-              });
-            }
-          }
-        } catch (_) {}
-        return p;
-      };
-    }
-
-    if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
-      const origOpen = XMLHttpRequest.prototype.open;
-      const origSend = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.open = function(method, url) {
-        try {
-          this.__maamCap = { method: String(method || 'GET').toUpperCase(), url: String(url || '') };
-        } catch (_) {}
-        return origOpen.apply(this, arguments);
-      };
-      XMLHttpRequest.prototype.send = function(body) {
-        try {
-          if (window.__maamProtoCapture === true && this.__maamCap && !IGNORE_URL_RE.test(this.__maamCap.url)) {
-            const isSensitiveUrl = SENSITIVE_URL_RE.test(this.__maamCap.url);
-            const meta = { kind: 'xhr', method: this.__maamCap.method, url: this.__maamCap.url.slice(0, 320), reqBody: isSensitiveUrl ? '***REDACTED***' : summarizeBody(body) };
-            this.addEventListener('loadend', () => {
-              try {
-                let resPreview = '';
-                if (isSensitiveUrl) {
-                  resPreview = '***REDACTED***';
-                } else if (typeof this.responseText === 'string') {
-                  resPreview = this.responseText.slice(0, 2500);
-                }
-                pushLog(Object.assign({}, meta, { status: this.status, resBody: resPreview }));
-              } catch (_) {}
-            }, { once: true });
-          }
-        } catch (_) {}
-        return origSend.apply(this, arguments);
-      };
-    }
-
-    // Muse 实时通道是二进制 Noise WS：抓包诊断没开启时不包 Proxy、
-    // 不改 prototype.send，避免无收益地站在审批/聊天推送路径上。
-    // 诊断开启后刷新账号页，本脚本会带着 true 重新安装。
-    const captureHost = (location.hostname || '').toLowerCase();
-    const skipCaptureWs = (captureHost === 'muse.ai' || captureHost.endsWith('.muse.ai'))
-      && window.__maamProtoCapture !== true;
-    if (!skipCaptureWs && typeof window.WebSocket === 'function') {
-      const PrevWS = window.WebSocket;
-      const origWsSend = PrevWS.prototype.send;
-      PrevWS.prototype.send = function(data) {
-        try {
-          if (window.__maamProtoCapture === true) {
-            const url = String(this.url || '').slice(0, 200);
-            if (!IGNORE_URL_RE.test(url)) {
-              if (typeof data === 'string') {
-                pushLog({ kind: 'ws_send', url, text: data.slice(0, 2500) });
-              } else if (data && (data instanceof ArrayBuffer || ArrayBuffer.isView(data))) {
-                const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-                let bin = '';
-                const take = Math.min(bytes.length, 96);
-                for (let i = 0; i < take; i++) bin += String.fromCharCode(bytes[i]);
-                pushLog({ kind: 'ws_send', url, bytes: bytes.length, b64Head: btoa(bin) });
+                    }
+                  } catch (_) {}
+                }).catch((err) => {
+                  pushLog({ kind: 'fetch_err', method, url: url.slice(0, 320), reqBody, error: String(err).slice(0, 240) });
+                });
               }
             }
-          }
-        } catch (_) {}
-        return origWsSend.apply(this, arguments);
-      };
-      window.WebSocket = new Proxy(PrevWS, {
-        construct(target, args, newTarget) {
-          const ws = Reflect.construct(target, args, newTarget);
+          } catch (_) {}
+          return p;
+        };
+      }
+
+      if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url) {
           try {
-            const url = String((args && args[0]) || '').slice(0, 200);
-            if (!IGNORE_URL_RE.test(url)) {
-              ws.addEventListener('message', (ev) => {
-                if (window.__maamProtoCapture !== true) return;
-                if (typeof ev.data === 'string') {
-                  pushLog({ kind: 'ws_recv', url, text: ev.data.slice(0, 2500) });
-                } else if (ev.data instanceof ArrayBuffer) {
-                  pushLog({ kind: 'ws_recv', url, bytes: ev.data.byteLength });
-                }
-              });
+            this.__maamCap = { method: String(method || 'GET').toUpperCase(), url: String(url || '') };
+          } catch (_) {}
+          return origOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function(body) {
+          try {
+            if (window.__maamProtoCapture === true && this.__maamCap && !IGNORE_URL_RE.test(this.__maamCap.url)) {
+              const isSensitiveUrl = SENSITIVE_URL_RE.test(this.__maamCap.url);
+              const meta = { kind: 'xhr', method: this.__maamCap.method, url: this.__maamCap.url.slice(0, 320), reqBody: isSensitiveUrl ? '***REDACTED***' : summarizeBody(body) };
+              this.addEventListener('loadend', () => {
+                try {
+                  let resPreview = '';
+                  if (isSensitiveUrl) {
+                    resPreview = '***REDACTED***';
+                  } else if (typeof this.responseText === 'string') {
+                    resPreview = this.responseText.slice(0, 2500);
+                  }
+                  pushLog(Object.assign({}, meta, { status: this.status, resBody: resPreview }));
+                } catch (_) {}
+              }, { once: true });
             }
           } catch (_) {}
-          return ws;
-        }
-      });
+          return origSend.apply(this, arguments);
+        };
+      }
+
+      // Muse 实时通道是二进制 Noise WS：抓包诊断没开启时不包 Proxy、
+      // 不改 prototype.send，避免无收益地站在审批/聊天推送路径上。
+      // 诊断开启后刷新账号页，本脚本会带着 true 重新安装。
+      const captureHost = (location.hostname || '').toLowerCase();
+      const skipCaptureWs = (captureHost === 'muse.ai' || captureHost.endsWith('.muse.ai'))
+        && window.__maamProtoCapture !== true;
+      if (!skipCaptureWs && typeof window.WebSocket === 'function') {
+        const PrevWS = window.WebSocket;
+        const origWsSend = PrevWS.prototype.send;
+        PrevWS.prototype.send = function(data) {
+          try {
+            if (window.__maamProtoCapture === true) {
+              const url = String(this.url || '').slice(0, 200);
+              if (!IGNORE_URL_RE.test(url)) {
+                if (typeof data === 'string') {
+                  pushLog({ kind: 'ws_send', url, text: data.slice(0, 2500) });
+                } else if (data && (data instanceof ArrayBuffer || ArrayBuffer.isView(data))) {
+                  const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+                  let bin = '';
+                  const take = Math.min(bytes.length, 96);
+                  for (let i = 0; i < take; i++) bin += String.fromCharCode(bytes[i]);
+                  pushLog({ kind: 'ws_send', url, bytes: bytes.length, b64Head: btoa(bin) });
+                }
+              }
+            }
+          } catch (_) {}
+          return origWsSend.apply(this, arguments);
+        };
+        window.WebSocket = new Proxy(PrevWS, {
+          construct(target, args, newTarget) {
+            const ws = Reflect.construct(target, args, newTarget);
+            try {
+              const url = String((args && args[0]) || '').slice(0, 200);
+              if (!IGNORE_URL_RE.test(url)) {
+                ws.addEventListener('message', (ev) => {
+                  if (window.__maamProtoCapture !== true) return;
+                  if (typeof ev.data === 'string') {
+                    pushLog({ kind: 'ws_recv', url, text: ev.data.slice(0, 2500) });
+                  } else if (ev.data instanceof ArrayBuffer) {
+                    pushLog({ kind: 'ws_recv', url, bytes: ev.data.byteLength });
+                  }
+                });
+              }
+            } catch (_) {}
+            return ws;
+          }
+        });
+      }
+    };
+    if (window.__maamProtoCapture === true) {
+      window.__maamInstallProtoCaptureHooks();
     }
 
     document.addEventListener('click', (e) => {
@@ -1579,21 +1591,51 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     };
     if (isPrimaryHost) {
       if (typeof origFetch === 'function') {
+        // 被动身份/额度嗅探仍需这层最小 fetch 包装（还要看 401/403 与
+        // 聊天后额度刷新时机），但克隆响应体前严格门控：上传/文件类路径、
+        // PUT、二进制请求体、非同源、bodyUsed、Content-Length > 1MB 一律
+        // 不克隆，避免 tee 住上传与大响应。关键路径不受影响：同源
+        // /api/profile、/api/billing/summary、/api/auth/check、
+        // /api/client-version、/api/messages、/api/chat 仍可嗅探；Muse
+        // 额度/身份的 Turbopack 手术与 Hark/Today 探针走 origFetch 或直接
+        // 拿函数返回值 inspectNode，本就不依赖这里的克隆。
+        const UPLOAD_PATH_RE = /\/(?:fs|upload[\w-]*|files|attachments?|media|presign[\w-]*|blob)(?:\/|$)/i;
+        const isBinaryReqBody = (body) => {
+          if (!body) return false;
+          try {
+            if (typeof FormData !== 'undefined' && body instanceof FormData) return true;
+            if (typeof Blob !== 'undefined' && body instanceof Blob) return true;
+            if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return true;
+            if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) return true;
+          } catch (_) {}
+          return false;
+        };
         window.fetch = function(...args) {
-          const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+          const reqUrl = typeof args[0] === 'string' ? args[0]
+            : (args[0] && args[0].url) || (typeof URL !== 'undefined' && args[0] instanceof URL ? String(args[0]) : '');
+          const reqInit = args[1];
+          const reqMethod = String((reqInit && reqInit.method) || (args[0] && args[0].method) || 'GET').toUpperCase();
+          const isUploadReq = reqMethod === 'PUT' || isBinaryReqBody(reqInit && reqInit.body);
           const p = origFetch.apply(this, args);
           p.then((res) => {
             try {
               let reqPath = null;
+              let sameOriginPath = null;
               try {
-                const parsedUrl = new URL(reqUrl || '', location.origin);
-                if (
-                  (parsedUrl.origin === location.origin && parsedUrl.pathname.startsWith('/api/'))
-                ) {
-                  reqPath = parsedUrl.pathname;
+                if (reqUrl) {
+                  const parsedUrl = new URL(reqUrl, location.origin);
+                  if (parsedUrl.origin === location.origin) {
+                    sameOriginPath = parsedUrl.pathname;
+                    if (parsedUrl.pathname.startsWith('/api/')) {
+                      reqPath = parsedUrl.pathname;
+                    }
+                  }
                 }
               } catch (_) {}
               const ct = (res.headers && res.headers.get('content-type')) || '';
+              const contentLen = parseInt((res.headers && res.headers.get('content-length')) || '0', 10) || 0;
+              const skipBodyClone = !sameOriginPath || isUploadReq || res.bodyUsed
+                || contentLen > 1048576 || UPLOAD_PATH_RE.test(sameOriginPath);
               if (
                 reqPath &&
                 reqPath !== '/api/logout' &&
@@ -1613,7 +1655,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                 } else if (res.status === 403 && initHost.endsWith('muse.ai')) {
                   if (reqPath === '/api/auth/check') {
                     markAuthInvalid('auth_check_403');
-                  } else if (ct.includes('json')) {
+                  } else if (ct.includes('json') && !skipBodyClone) {
                     res.clone().text().then((body) => {
                       if (/"type"\s*:\s*"checkpointRequired"|"error"\s*:\s*"Authentication required"|"invalidation"/i.test(body)) {
                         markAuthInvalid('auth_403');
@@ -1632,7 +1674,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                   markAuthOk();
                 }
               }
-              if (!ct.includes('event-stream') && !ct.includes('ndjson') && (ct.includes('json') || ct.includes('text'))) {
+              if (!skipBodyClone && !ct.includes('event-stream') && !ct.includes('ndjson') && (ct.includes('json') || ct.includes('text'))) {
                 res.clone().text().then(inspectText).catch(() => {});
               }
               if (reqUrl.includes('/api/chat') || reqUrl.includes('/api/messages')) {
@@ -5316,7 +5358,8 @@ struct InnerState {
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
   /// 同节点同平台群聊回合串行锁（key=保活分组）。
   proxy_group_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
-  #[cfg(desktop)]
+  /// 群聊账号级回合锁：协议尝试与网页回退全程持有（直连账号也算，
+  /// 故不分桌面/移动；移动端协议回合同样串行）。
   group_member_locks: HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>,
   #[cfg_attr(not(desktop), allow(dead_code))]
   group_channel_last_account: HashMap<(String, ProviderId), AccountKey>,
@@ -5870,7 +5913,6 @@ impl SessionManager {
         in_flight_group_members: HashMap::new(),
         group_context_synced: HashMap::new(),
         proxy_group_locks: HashMap::new(),
-        #[cfg(desktop)]
         group_member_locks: HashMap::new(),
         group_channel_last_account: HashMap::new(),
         account_last_assigned_ms: HashMap::new(),
@@ -8406,36 +8448,35 @@ impl SessionManager {
       }
     }
 
-    let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    let webview = loop {
-      let window = app
-        .get_window("main")
-        .ok_or_else(|| "主窗口不存在".to_string())?;
-      let instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
-      let builder = tauri::webview::WebviewBuilder::new(
-        format!("{label_prefix}-{instance_id}"),
-        tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
-      )
-      .data_directory(profile_dir.clone())
-      .on_navigation(|url| url.as_str() == "about:blank")
-      .focused(false);
-      let builder =
-        platform::with_windows_account_proxy(builder, proxy.as_ref(), &app.config().identifier)?;
-      let (position, size) = Self::initial_hidden_child_rect(&window);
-      match window.add_child(builder, position, size) {
-        Ok(wv) => {
-          let _ = wv.hide();
-          break wv;
-        }
-        Err(err) if platform::windows_webview_options_in_use(&err) => {
-          if tokio::time::Instant::now() >= retry_until {
-            return Err("该账号的会话资料正忙，请稍后重试".to_string());
-          }
-          tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        }
-        Err(_) => return Err("无法打开该账号的会话资料，请重试".to_string()),
-      }
-    };
+    // 统一走按 profile 串行化的创建入口：旧浏览器进程还没退出时等其
+    // BrowserProcessExited 再重试，不再盲轮询。permit/缓存语义不变，
+    // permit 在排队+等待期间仍占用（并发限流本就该算上在建的临时页）。
+    // 临时页只停在 about:blank 读本地 Cookie，排队期间代理变化不会
+    // 产生网络泄漏，故不做创建后复核。错误文案随入口统一。
+    let window = app
+      .get_window("main")
+      .ok_or_else(|| "主窗口不存在".to_string())?;
+    let (position, size) = Self::initial_hidden_child_rect(&window);
+    let webview = platform::create_windows_account_webview(
+      &window,
+      &profile_dir,
+      position,
+      size,
+      || {
+        // 每次尝试取新号：失败的 add_child 不保证没登记过标签。
+        let instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
+        let builder = tauri::webview::WebviewBuilder::new(
+          format!("{label_prefix}-{instance_id}"),
+          tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
+        )
+        .data_directory(profile_dir.clone())
+        .on_navigation(|url| url.as_str() == "about:blank")
+        .focused(false);
+        platform::with_windows_account_proxy(builder, proxy.as_ref(), &app.config().identifier)
+      },
+    )
+    .await?;
+    let _ = webview.hide();
     Ok(Some((profile_dir, uuid, webview, Some(permit))))
   }
 
@@ -8614,26 +8655,39 @@ impl SessionManager {
         None => {
           let proxy = platform::parse_account_proxy(proxy_raw)?;
           let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
-          let instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
-          #[allow(unused_mut)]
-          let mut builder = tauri::webview::WebviewBuilder::new(
-            format!("cookie-import-{instance_id}"),
-            tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
-          )
-          .on_navigation(|nav_url| nav_url.as_str() == "about:blank")
-          .focused(false)
-          .data_directory(profile_dir.to_path_buf());
-          #[cfg(windows)]
-          {
-            builder = platform::with_windows_account_proxy(
-              builder,
-              proxy.as_ref(),
-              &app.config().identifier,
-            )?;
-          }
+          // 调用方三处传的 profile_dir 均为 app_data_dir/profiles/<uuid>，
+          // 与账号页/Cookie 临时页/探测页同键。临时页只停在 about:blank
+          // 写本地 Cookie，代理仍按原样用 proxy_raw 解析结果，不改语义。
+          let build_temp = || -> Result<tauri::webview::WebviewBuilder<tauri::Wry>, String> {
+            let instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
+            #[allow(unused_mut)]
+            let mut builder = tauri::webview::WebviewBuilder::new(
+              format!("cookie-import-{instance_id}"),
+              tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
+            )
+            .on_navigation(|nav_url| nav_url.as_str() == "about:blank")
+            .focused(false)
+            .data_directory(profile_dir.to_path_buf());
+            #[cfg(windows)]
+            {
+              builder = platform::with_windows_account_proxy(
+                builder,
+                proxy.as_ref(),
+                &app.config().identifier,
+              )?;
+            }
+            Ok(builder)
+          };
           let (position, size) = Self::initial_hidden_child_rect(&window);
+          // Windows 走按 profile 串行化的统一入口（旧进程占用 options 时
+          // 等其退出重试，错误文案随入口统一）；其余平台原样直建。
+          #[cfg(windows)]
+          let temp_wv =
+            platform::create_windows_account_webview(&window, profile_dir, position, size, build_temp)
+              .await?;
+          #[cfg(not(windows))]
           let temp_wv = window
-            .add_child(builder, position, size)
+            .add_child(build_temp()?, position, size)
             .map_err(|_| "无法创建 Cookie 导入视图，请重试".to_string())?;
           let _ = temp_wv.hide();
           (temp_wv, true)
@@ -11044,7 +11098,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.protocol_capture_enabled = enabled;
       locked.notice = Some(if enabled {
-        "已开启协议抓包诊断：Muse 账号页请先刷新一次，再触发授权点击或文件上传，最后到设置中导出抓包".to_string()
+        "已开启协议抓包诊断：请先刷新要抓包的账号页一次（钩子只在刷新后的页面安装），再触发授权点击或文件上传，最后到设置中导出抓包".to_string()
       } else {
         "已关闭协议抓包诊断".to_string()
       });
@@ -14939,8 +14993,10 @@ impl SessionManager {
   ) -> Result<(), String> {
     let main_win = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
     let (init_pos, init_size) = Self::initial_hidden_child_rect(&main_win);
+    // Windows 快照过期时的重建次数上限（见创建后复核）：最多重建 2 次、
+    // 共建 3 次，每次创建本身还可能排队 + 等旧进程退出 12 秒，不无限拖。
     #[cfg(windows)]
-    let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut stale_retries = 0u8;
 
     loop {
       let (proxy_url, timezone, provider_spec) = {
@@ -14962,27 +15018,111 @@ impl SessionManager {
           spec,
         )
       };
-      let builder = self.build_desktop_account_webview(
-        app,
-        key.clone(),
-        provider_spec,
-        parsed_uuid,
-        profile_dir,
-        proxy_url.as_ref(),
-        timezone.as_deref(),
-        webview_label,
-        view_instance_id,
-        Arc::new(AtomicBool::new(true)),
-        Arc::clone(alive_flag),
-        Arc::clone(load_gen),
-      );
+      // Windows 走按 profile 串行化的统一入口：快照只取一次，闭包同步
+      // 重建 builder。alive_flag 只在 close_warm_entry 清除，故闭包里查
+      // 它能及时放弃已被关掉的实例（关视图/淘汰/非活动页换节点等），
+      // 但保证不了快照仍是当前配置——活动页 failover 与解绑不关页、
+      // 新绑池/手工分配不必然关页、同步改节点或时区也不关页，所以
+      // 创建成功后还要复核（见下）。非 Windows 保留原直建逻辑。
       #[cfg(windows)]
-      let builder =
-        platform::with_windows_account_proxy(builder, proxy_url.as_ref(), &app.config().identifier)?;
-      let result = main_win.add_child(builder, init_pos, init_size);
+      let result = platform::create_windows_account_webview(
+        &main_win,
+        profile_dir,
+        init_pos,
+        init_size,
+        || {
+          if !alive_flag.load(Ordering::SeqCst) {
+            return Err("账号视图创建已取消".to_string());
+          }
+          let builder = self.build_desktop_account_webview(
+            app,
+            key.clone(),
+            provider_spec.clone(),
+            parsed_uuid,
+            profile_dir,
+            proxy_url.as_ref(),
+            timezone.as_deref(),
+            webview_label,
+            view_instance_id,
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(alive_flag),
+            Arc::clone(load_gen),
+          );
+          platform::with_windows_account_proxy(builder, proxy_url.as_ref(), &app.config().identifier)
+        },
+      )
+      .await;
+      #[cfg(not(windows))]
+      let result = {
+        let builder = self.build_desktop_account_webview(
+          app,
+          key.clone(),
+          provider_spec,
+          parsed_uuid,
+          profile_dir,
+          proxy_url.as_ref(),
+          timezone.as_deref(),
+          webview_label,
+          view_instance_id,
+          Arc::new(AtomicBool::new(true)),
+          Arc::clone(alive_flag),
+          Arc::clone(load_gen),
+        );
+        main_win
+          .add_child(builder, init_pos, init_size)
+          .map_err(|err| format!("创建独立账号视图失败: {err}"))
+      };
 
       match result {
         Ok(webview) => {
+          #[cfg(windows)]
+          {
+            // 排队 + 等旧进程退出期间配置可能已变，而初始页只是
+            // about:blank、尚未导航，所以导航前复核还来得及：
+            // None=实例已失效，Some(true)=仍是当前配置，
+            // Some(false)=快照过期（账号没了/代理解析失败/代理或时区
+            // 变了）。池账号换节点时本地桥地址不变，复核里的 resolve
+            // 会顺带把桥上游切到当前节点，故相等即正确放行；路由被
+            // 移除后重建的桥端口不同，会判过期。服务配置按账号键静态
+            // 解析，不会变。过期就关掉刚建的页重取快照（解析失败/账号
+            // 没了会在下一轮快照处报原错误）；同标签重建靠 close 同步
+            // 注销标签，不同代理再撞旧进程占用则由入口等其退出。
+            let state = {
+              let locked = self.inner.lock().await;
+              if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
+                None
+              } else {
+                Some(
+                  locked
+                    .store
+                    .accounts
+                    .iter()
+                    .find(|account| {
+                      account.provider_id == key.provider_id && account.uuid == key.uuid
+                    })
+                    .is_some_and(|account| {
+                      Self::resolve_account_effective_proxy(&locked.store, account)
+                        .is_ok_and(|current| current == proxy_url)
+                        && account.timezone == timezone
+                    }),
+                )
+              }
+            };
+            if state != Some(true) {
+              if state.is_none() {
+                let _ = webview.close();
+                return Ok(());
+              }
+              if webview.close().is_err() {
+                return Err("账号代理配置在打开期间发生变化，请稍后重新打开账号".to_string());
+              }
+              if stale_retries >= 2 {
+                return Err("账号代理配置在打开期间发生变化，请稍后重新打开账号".to_string());
+              }
+              stale_retries += 1;
+              continue;
+            }
+          }
           let keep_behind = {
             let locked = self.inner.lock().await;
             cfg!(target_os = "macos")
@@ -15001,14 +15141,16 @@ impl SessionManager {
             .navigate_desktop_account(app, &webview, key, view_instance_id, load_gen)
             .await;
         }
-        #[cfg(windows)]
-        Err(err) if platform::windows_webview_options_in_use(&err) => {
-          if tokio::time::Instant::now() >= retry_until {
-            return Err("该账号的旧 WebView2 会话尚未退出，请稍后重新打开账号".to_string());
+        Err(err) => {
+          // Windows 闭包的已取消、或创建失败时实例已被关掉：按原有效性
+          // 语义静默结束，不给已丢弃的实例报错。入口的超时/创建失败
+          // 文案与原重试循环相同。
+          #[cfg(windows)]
+          if !alive_flag.load(Ordering::SeqCst) {
+            return Ok(());
           }
-          tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+          return Err(err);
         }
-        Err(err) => return Err(format!("创建独立账号视图失败: {err}")),
       }
     }
   }
@@ -16399,57 +16541,96 @@ impl SessionManager {
     let Some(window) = app.get_window("main") else {
       return;
     };
-    let instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
-    #[allow(unused_mut)]
-    let mut builder = tauri::webview::WebviewBuilder::new(
-      format!("meta-id-{instance_id}"),
-      tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
-    )
-    .focused(false)
-    .on_navigation(|nav_url| {
-      if nav_url.as_str() == "about:blank" {
-        return true;
-      }
-      if nav_url.scheme() != "https" {
-        return false;
-      }
-      nav_url
-        .host_str()
-        .map(|h| {
-          let low = h.to_ascii_lowercase();
-          low == "meta.com" || low.ends_with(".meta.com")
-        })
-        .unwrap_or(false)
-    });
+    let build_probe = || -> Result<tauri::webview::WebviewBuilder<tauri::Wry>, String> {
+      let instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
+      #[allow(unused_mut)]
+      let mut builder = tauri::webview::WebviewBuilder::new(
+        format!("meta-id-{instance_id}"),
+        tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
+      )
+      .focused(false)
+      .on_navigation(|nav_url| {
+        if nav_url.as_str() == "about:blank" {
+          return true;
+        }
+        if nav_url.scheme() != "https" {
+          return false;
+        }
+        nav_url
+          .host_str()
+          .map(|h| {
+            let low = h.to_ascii_lowercase();
+            low == "meta.com" || low.ends_with(".meta.com")
+          })
+          .unwrap_or(false)
+      });
 
-    #[cfg(target_os = "macos")]
-    {
-      let _ = &proxy;
-      builder = builder
-        .data_store_identifier(*parsed_uuid.as_bytes())
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-      builder = builder.data_directory(profile_dir.clone());
-    }
-    #[cfg(windows)]
-    {
-      let Ok(b) = platform::with_windows_account_proxy(
-        builder,
-        proxy.as_ref(),
-        &app.config().identifier,
-      ) else {
-        return;
-      };
-      builder = b;
-    }
+      #[cfg(target_os = "macos")]
+      {
+        let _ = &proxy;
+        builder = builder
+          .data_store_identifier(*parsed_uuid.as_bytes())
+          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+      }
+      #[cfg(not(target_os = "macos"))]
+      {
+        builder = builder.data_directory(profile_dir.clone());
+      }
+      #[cfg(windows)]
+      {
+        builder = platform::with_windows_account_proxy(
+          builder,
+          proxy.as_ref(),
+          &app.config().identifier,
+        )?;
+      }
+      Ok(builder)
+    };
 
     let (position, size) = Self::initial_hidden_child_rect(&window);
-    let Ok(temp_wv) = window.add_child(builder, position, size) else {
+    // Windows 走按 profile 串行化的统一入口，失败仍静默放弃探测；
+    // 其余平台原样直建。
+    #[cfg(windows)]
+    let Ok(temp_wv) =
+      platform::create_windows_account_webview(&window, &profile_dir, position, size, build_probe)
+        .await
+    else {
+      return;
+    };
+    #[cfg(not(windows))]
+    let Ok(temp_wv) = build_probe().and_then(|builder| {
+      window
+        .add_child(builder, position, size)
+        .map_err(|err| err.to_string())
+    }) else {
       return;
     };
     let _ = temp_wv.hide();
+    #[cfg(windows)]
+    {
+      // 这页接下来真导航到 accountscenter.meta.com，而快照取在读
+      // Cookie 之前、创建还可能排队 + 等旧进程退出，窗口比旧直建长
+      // 得多：导航前复核实例仍有效、仍需探测、代理仍是快照（池换
+      // 节点时桥地址不变，resolve 顺带切上游），对不上就关页静默
+      // 放弃，绝不拿旧代理/直连去导航。
+      let still_current = {
+        let locked = self.inner.lock().await;
+        Self::is_view_instance_valid(&locked, &key, view_instance_id)
+          && locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.auto_alias)
+            .is_some_and(|acc| {
+              Self::resolve_account_effective_proxy(&locked.store, acc)
+                .is_ok_and(|current| current == proxy)
+            })
+      };
+      if !still_current {
+        let _ = temp_wv.close();
+        return;
+      }
+    }
 
     let run_probe = async {
       if platform::verify_desktop_profile_binding(&temp_wv, parsed_uuid, &profile_dir)
@@ -20677,6 +20858,27 @@ impl SessionManager {
 
     // 同节点同平台群聊回合串行（协议与网页都算），避免共用出口并发。
     let _proxy_guard = self.acquire_proxy_group_lock(member_key).await;
+    // 账号级锁在协议尝试前拿、协议+网页回退全程持有：直连（无代理组锁）
+    // 协议、以及一个群协议与另一个群网页同账号并发，都靠它串行，避免
+    // 共用主会话串话。锁序固定为代理组 -> 账号 -> 网页 worker 信号量，
+    // inner 锁只在取 Arc 时短暂持有；轻量状态探针只拿代理组锁、不等账号
+    // 锁，故无反序。无重入：回合内部不回调 run_group_member_turn，自动
+    // 换号/评审/A2A 接力都在本回合返回（守卫已释放）后才发起下一回合。
+    // API/CLI 外部成员不是站内账号，不上此锁。
+    let _member_guard = if matches!(transport, ResolvedMemberTransport::WebView { .. }) {
+      let member_lock = {
+        let mut locked = self.inner.lock().await;
+        Arc::clone(
+          locked
+            .group_member_locks
+            .entry(member_key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+      };
+      Some(member_lock.lock_owned().await)
+    } else {
+      None
+    };
 
     match transport {
       ResolvedMemberTransport::WebView { .. } => {
@@ -20701,21 +20903,16 @@ impl SessionManager {
         }
         #[cfg(desktop)]
         {
-          let member_lock = {
+          // 账号锁已在协议尝试前持有（见上），这里不再重复获取；
+          // in_flight 计数仍只覆盖网页段（保活布局只关心网页在飞）。
+          {
             let mut locked = self.inner.lock().await;
             *locked
               .in_flight_group_members
               .entry(member_key.clone())
               .or_insert(0) += 1;
             Self::apply_desktop_layout_locked(app, &locked);
-            Arc::clone(
-              locked
-                .group_member_locks
-                .entry(member_key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            )
-          };
-          let _member_guard = member_lock.lock_owned().await;
+          }
           let reply = if let Ok(_permit) = Arc::clone(&self.group_worker_semaphore).acquire_owned().await {
             self
               .execute_webview_member_turn(

@@ -1654,6 +1654,24 @@ async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 pub fn run() {
   let builder = tauri::Builder::default();
 
+  // Single instance, registered first as the plugin requires: plugins set
+  // up in registration order, and a second launch must be turned away
+  // before any other plugin or our own setup runs (a second process would
+  // otherwise open the same account data, proxies and tray). The second
+  // launch hands off and exits; here we just bring the existing main
+  // window back through the same recovery path as the tray / shortcut
+  // "show" — unminimize, repair off-screen geometry, show, focus — never
+  // the tray toggle, which would hide a window that is already up. If the
+  // main window does not exist yet (second launch during startup), there
+  // is nothing to do: this instance is about to show it anyway. No
+  // capability entry is needed: the plugin exposes no frontend commands.
+  #[cfg(desktop)]
+  let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    if let Some(win) = app.get_window("main") {
+      show_main_window_recovered(app, &win);
+    }
+  }));
+
   #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
 
