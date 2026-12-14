@@ -3078,9 +3078,13 @@ body,
   border-color: var(--card-active-border);
 }
 
+/* 群行悬停/选中时按钮不只要显形，还要恢复宽度：.row-ops 基础规则把宽
+   压到 0，之前这里只改 opacity，编辑/删除按钮实际是零宽看不见。 */
 .group-row:hover .row-ops > .action-icon-btn,
+.group-row:focus-within .row-ops > .action-icon-btn,
 .group-row.active .row-ops > .action-icon-btn {
   opacity: 1;
+  width: 24px;
 }
 
 .group-avatar-stack {
