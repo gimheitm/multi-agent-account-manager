@@ -1,125 +1,65 @@
 use base64::Engine as _;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
-const POOL_FAIL_THRESHOLD: u8 = 2;
-const POOL_COOLDOWN: Duration = Duration::from_secs(60);
 
-static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, url::Url>>> = OnceLock::new();
+const MAX_BRIDGE_ENTRIES: usize = 48;
 
+struct BridgeEntry {
+  local_url: url::Url,
+  shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+  last_used_ms: Arc<AtomicU64>,
+}
+
+static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, BridgeEntry>>> = OnceLock::new();
+
+trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> ProxyStream for S {}
+
+/// 账号本地路由：排他分配的恰一个节点。失败即 502，永不试别人节点、
+/// 永不直连；健康/冷却在 manager 层持久化，日常 resolve 不重置它。
 #[derive(Debug, Clone)]
 pub struct PoolRouteState {
   pub pool_id: String,
-  pub proxies: Vec<url::Url>,
-  pub pinned_index: usize,
-  pub fail_counts: Vec<u8>,
-  pub cooldown_until: Vec<Option<Instant>>,
+  pub upstream: url::Url,
 }
 
-impl PoolRouteState {
-  fn new(account_uuid: &str, pool_id: &str, proxies: Vec<url::Url>) -> Self {
-    let len = proxies.len().max(1);
-    let mut hash: u64 = 14695981039346656037;
-    for b in account_uuid.as_bytes() {
-      hash ^= *b as u64;
-      hash = hash.wrapping_mul(1099511628211);
-    }
-    let pinned_index = (hash as usize) % len;
-    Self {
-      pool_id: pool_id.to_string(),
-      fail_counts: vec![0; proxies.len()],
-      cooldown_until: vec![None; proxies.len()],
-      proxies,
-      pinned_index,
-    }
-  }
-
-  fn update_proxies(&mut self, pool_id: &str, new_proxies: Vec<url::Url>) {
-    self.pool_id = pool_id.to_string();
-    let prev_pinned_url = self.proxies.get(self.pinned_index).map(|u| u.as_str().to_string());
-    let new_pinned = prev_pinned_url
-      .and_then(|prev| new_proxies.iter().position(|u| u.as_str() == prev))
-      .unwrap_or_else(|| {
-        if new_proxies.is_empty() {
-          0
-        } else {
-          self.pinned_index % new_proxies.len()
-        }
-      });
-    self.fail_counts = vec![0; new_proxies.len()];
-    self.cooldown_until = vec![None; new_proxies.len()];
-    self.proxies = new_proxies;
-    self.pinned_index = new_pinned;
-  }
-
-  fn candidate_indices(&mut self) -> Vec<usize> {
-    let now = Instant::now();
-    for i in 0..self.proxies.len() {
-      if let Some(until) = self.cooldown_until[i] {
-        if now >= until {
-          self.cooldown_until[i] = None;
-          self.fail_counts[i] = 0;
-        }
-      }
-    }
-    let mut out = Vec::with_capacity(self.proxies.len());
-    for offset in 0..self.proxies.len() {
-      let idx = (self.pinned_index + offset) % self.proxies.len();
-      if self.cooldown_until[idx].is_none() {
-        out.push(idx);
-      }
-    }
-    out
-  }
-
-  fn mark_success(&mut self, idx: usize) {
-    if idx < self.proxies.len() {
-      self.fail_counts[idx] = 0;
-      self.cooldown_until[idx] = None;
-      self.pinned_index = idx;
-    }
-  }
-
-  fn mark_failure(&mut self, idx: usize) {
-    if idx < self.proxies.len() {
-      self.fail_counts[idx] = self.fail_counts[idx].saturating_add(1);
-      if self.fail_counts[idx] >= POOL_FAIL_THRESHOLD {
-        self.cooldown_until[idx] = Some(Instant::now() + POOL_COOLDOWN);
-      }
-    }
-  }
+struct PoolListenerEntry {
+  local_url: url::Url,
+  state: Arc<RwLock<PoolRouteState>>,
+  shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
-
-type PoolListenerEntry = (url::Url, Arc<RwLock<PoolRouteState>>);
 static POOL_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, PoolListenerEntry>>> = OnceLock::new();
 
 pub fn resolve_pool_http_proxy(
-  account_uuid: &str,
+  account_key: &str,
   pool_id: &str,
-  proxies: Vec<url::Url>,
+  upstream: url::Url,
 ) -> Result<url::Url, String> {
-  if proxies.is_empty() {
-    return Err("代理池内没有可用节点，已阻止直连".to_string());
-  }
   let map = POOL_ACCOUNT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理池路由锁异常".to_string())?;
-  if let Some((local_url, state_arc)) = guard.get(account_uuid) {
-    let url_clone = local_url.clone();
+  if let Some(entry) = guard.get(account_key) {
+    let url_clone = entry.local_url.clone();
     let pid = pool_id.to_string();
-    match state_arc.try_write() {
-      Ok(mut w) => w.update_proxies(&pid, proxies),
+    match entry.state.try_write() {
+      Ok(mut w) => {
+        w.pool_id = pid;
+        w.upstream = upstream;
+      }
       Err(_) => {
-        let state_clone = Arc::clone(state_arc);
+        let state_clone = Arc::clone(&entry.state);
         tauri::async_runtime::spawn(async move {
           let mut w = state_clone.write().await;
-          w.update_proxies(&pid, proxies);
+          w.pool_id = pid;
+          w.upstream = upstream;
         });
       }
     }
@@ -137,25 +77,52 @@ pub fn resolve_pool_http_proxy(
   let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
     .map_err(|e| format!("生成代理池地址失败: {e}"))?;
 
-  let state_arc = Arc::new(RwLock::new(PoolRouteState::new(account_uuid, pool_id, proxies)));
+  let state_arc = Arc::new(RwLock::new(PoolRouteState {
+    pool_id: pool_id.to_string(),
+    upstream,
+  }));
   let state_for_task = Arc::clone(&state_arc);
+  let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
       return;
     };
     loop {
-      let Ok((stream, _)) = listener.accept().await else {
-        break;
-      };
-      let st = Arc::clone(&state_for_task);
-      tauri::async_runtime::spawn(async move {
-        let _ = handle_pool_client(stream, st).await;
-      });
+      tokio::select! {
+        _ = &mut shutdown_rx => break,
+        accepted = listener.accept() => {
+          let Ok((stream, _)) = accepted else { break };
+          let st = Arc::clone(&state_for_task);
+          tauri::async_runtime::spawn(async move {
+            let _ = handle_pool_client(stream, st).await;
+          });
+        }
+      }
     }
   });
 
-  guard.insert(account_uuid.to_string(), (local_url.clone(), state_arc));
+  guard.insert(
+    account_key.to_string(),
+    PoolListenerEntry {
+      local_url: local_url.clone(),
+      state: state_arc,
+      shutdown: Some(shutdown_tx),
+    },
+  );
   Ok(local_url)
+}
+
+/// 解绑/删池/删账号时回收账号本地监听，旧端口不再能借道旧节点。
+pub fn remove_account_route(account_key: &str) {
+  if let Some(map) = POOL_ACCOUNT_MAP.get() {
+    if let Ok(mut guard) = map.lock() {
+      if let Some(mut entry) = guard.remove(account_key) {
+        if let Some(tx) = entry.shutdown.take() {
+          let _ = tx.send(());
+        }
+      }
+    }
+  }
 }
 
 pub async fn connect_proxied_tcp(
@@ -176,9 +143,9 @@ pub async fn connect_proxied_tcp(
 
   let effective = resolve_local_http_proxy(upstream)?;
   let mut stream = connect_upstream_tcp(&effective).await?;
-  let connect_req = format!(
-    "CONNECT {clean_host}:{target_port} HTTP/1.1\r\nHost: {clean_host}:{target_port}\r\n\r\n"
-  );
+  let authority = authority_host_port(clean_host, target_port);
+  let connect_req =
+    format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
   stream
     .write_all(connect_req.as_bytes())
     .await
@@ -200,39 +167,10 @@ pub async fn connect_proxied_tcp(
   Ok(stream)
 }
 
-pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url]) {
-  let Some(map) = POOL_ACCOUNT_MAP.get() else {
-    return;
-  };
-  let Ok(guard) = map.lock() else {
-    return;
-  };
-  for (_, (_, state_arc)) in guard.iter() {
-    let pid = pool_id.to_string();
-    let list = proxies.to_vec();
-    match state_arc.try_write() {
-      Ok(mut w) => {
-        if w.pool_id == pid {
-          w.update_proxies(&pid, list);
-        }
-      }
-      Err(_) => {
-        let state_clone = Arc::clone(state_arc);
-        tauri::async_runtime::spawn(async move {
-          let mut w = state_clone.write().await;
-          if w.pool_id == pid {
-            w.update_proxies(&pid, list);
-          }
-        });
-      }
-    }
-  }
-}
-
 fn needs_local_bridge(proxy: &url::Url) -> bool {
   match proxy.scheme() {
     "http" => !proxy.username().is_empty() || proxy.password().is_some(),
-    "socks5" | "socks5h" => true,
+    "https" | "socks5" | "socks5h" => true,
     _ => false,
   }
 }
@@ -246,7 +184,25 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   let map = BRIDGE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理桥接缓存锁异常".to_string())?;
   if let Some(existing) = guard.get(&key) {
-    return Ok(existing.clone());
+    existing
+      .last_used_ms
+      .store(crate::storage::now_ms(), Ordering::Relaxed);
+    return Ok(existing.local_url.clone());
+  }
+  // LRU 上限：超限淘汰最久未用的桥并关监听（已建隧道不受影响）。
+  while guard.len() >= MAX_BRIDGE_ENTRIES {
+    let Some(victim) = guard
+      .iter()
+      .min_by_key(|(_, e)| e.last_used_ms.load(Ordering::Relaxed))
+      .map(|(k, _)| k.clone())
+    else {
+      break;
+    };
+    if let Some(mut entry) = guard.remove(&victim) {
+      if let Some(tx) = entry.shutdown.take() {
+        let _ = tx.send(());
+      }
+    }
   }
 
   let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -261,22 +217,36 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
     .map_err(|e| format!("生成本地代理地址失败: {e}"))?;
 
   let upstream_owned = upstream.clone();
+  let last_used_ms = Arc::new(AtomicU64::new(crate::storage::now_ms()));
+  let last_used_task = Arc::clone(&last_used_ms);
+  let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
       return;
     };
     loop {
-      let Ok((stream, _)) = listener.accept().await else {
-        break;
-      };
-      let upstream_clone = upstream_owned.clone();
-      tauri::async_runtime::spawn(async move {
-        let _ = handle_client(stream, upstream_clone).await;
-      });
+      tokio::select! {
+        _ = &mut shutdown_rx => break,
+        accepted = listener.accept() => {
+          let Ok((stream, _)) = accepted else { break };
+          last_used_task.store(crate::storage::now_ms(), Ordering::Relaxed);
+          let upstream_clone = upstream_owned.clone();
+          tauri::async_runtime::spawn(async move {
+            let _ = handle_client(stream, upstream_clone).await;
+          });
+        }
+      }
     }
   });
 
-  guard.insert(key, local_url.clone());
+  guard.insert(
+    key,
+    BridgeEntry {
+      local_url: local_url.clone(),
+      shutdown: Some(shutdown_tx),
+      last_used_ms,
+    },
+  );
   Ok(local_url)
 }
 
@@ -362,6 +332,46 @@ async fn connect_upstream_tcp(upstream: &url::Url) -> Result<TcpStream, String> 
     .map_err(|e| format!("连接代理服务器失败: {e}"))?;
   let _ = stream.set_nodelay(true);
   Ok(stream)
+}
+
+async fn connect_upstream(upstream: &url::Url) -> Result<Box<dyn ProxyStream>, String> {
+  let stream = connect_upstream_tcp(upstream).await?;
+  if upstream.scheme() != "https" {
+    return Ok(Box::new(stream));
+  }
+  // HTTPS 代理：系统根证书校验，无 insecure/自签通道。
+  #[cfg(desktop)]
+  {
+    let host = upstream
+      .host_str()
+      .ok_or_else(|| "代理缺少主机".to_string())?
+      .trim_matches(['[', ']'])
+      .to_string();
+    let handshake = async {
+      let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+      tokio_native_tls::TlsConnector::from(tls)
+        .connect(&host, stream)
+        .await
+        .map_err(|e| e.to_string())
+    };
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
+      .await
+      .map_err(|_| "HTTPS 代理握手超时".to_string())??;
+    Ok(Box::new(stream))
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = stream;
+    Err("当前平台不支持 HTTPS 代理，已阻止直连".to_string())
+  }
+}
+
+fn authority_host_port(host: &str, port: u16) -> String {
+  if host.contains(':') && !host.starts_with('[') {
+    format!("[{host}]:{port}")
+  } else {
+    format!("{host}:{port}")
+  }
 }
 
 async fn socks5_handshake_connect<S: AsyncRead + AsyncWrite + Unpin>(
@@ -492,12 +502,13 @@ async fn connect_upstream_for_request(
   method: &str,
   target: &str,
   version: &str,
-) -> Result<(TcpStream, bool, Vec<u8>), String> {
+) -> Result<(Box<dyn ProxyStream>, bool, Vec<u8>), String> {
   if method.eq_ignore_ascii_case("CONNECT") {
     let (target_host, target_port) = split_host_port(target, 443)?;
-    let mut remote = connect_upstream_tcp(upstream).await?;
-    if upstream.scheme() == "http" {
-      let mut req = format!("CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n");
+    let mut remote = connect_upstream(upstream).await?;
+    if matches!(upstream.scheme(), "http" | "https") {
+      let authority = authority_host_port(&target_host, target_port);
+      let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
       if let Some(auth) = build_basic_auth_header(upstream) {
         req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
       }
@@ -506,7 +517,10 @@ async fn connect_upstream_for_request(
         .write_all(req.as_bytes())
         .await
         .map_err(|e| format!("发送上游 CONNECT 失败: {e}"))?;
-      let (resp_buf, resp_end) = read_http_head(&mut remote).await?;
+      let (resp_buf, resp_end) =
+        tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut remote))
+          .await
+          .map_err(|_| "上游代理 CONNECT 响应超时".to_string())??;
       let status_line = std::str::from_utf8(&resp_buf[..resp_end])
         .unwrap_or_default()
         .lines()
@@ -522,7 +536,12 @@ async fn connect_upstream_for_request(
       }
       return Ok((remote, true, resp_buf[resp_end..].to_vec()));
     } else {
-      socks5_handshake_connect(&mut remote, upstream, &target_host, target_port).await?;
+      tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        socks5_handshake_connect(&mut remote, upstream, &target_host, target_port),
+      )
+      .await
+      .map_err(|_| "SOCKS5 握手超时".to_string())??;
       return Ok((remote, true, Vec::new()));
     }
   }
@@ -533,11 +552,11 @@ async fn connect_upstream_for_request(
     .ok_or_else(|| "明文请求缺少目标主机".to_string())?
     .to_string();
   let target_port = parsed_target.port_or_known_default().unwrap_or(80);
-  let mut remote = connect_upstream_tcp(upstream).await?;
+  let mut remote = connect_upstream(upstream).await?;
   let mut lines = head_str.split("\r\n");
   let _ = lines.next();
 
-  if upstream.scheme() == "http" {
+  if matches!(upstream.scheme(), "http" | "https") {
     let mut rebuilt = format!("{method} {target} {version}\r\n");
     for line in lines {
       if line.is_empty() {
@@ -555,7 +574,12 @@ async fn connect_upstream_for_request(
     rebuilt.push_str("\r\n");
     remote.write_all(rebuilt.as_bytes()).await.map_err(|e| e.to_string())?;
   } else {
-    socks5_handshake_connect(&mut remote, upstream, &target_host, target_port).await?;
+    tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        socks5_handshake_connect(&mut remote, upstream, &target_host, target_port),
+      )
+      .await
+      .map_err(|_| "SOCKS5 握手超时".to_string())??;
     let path_and_query = match parsed_target.query() {
       Some(q) => format!("{}?{q}", parsed_target.path()),
       None => parsed_target.path().to_string(),
@@ -580,7 +604,7 @@ async fn connect_upstream_for_request(
 
 async fn finish_tunnel(
   mut client: TcpStream,
-  mut remote: TcpStream,
+  mut remote: Box<dyn ProxyStream>,
   send_200: bool,
   extra_downstream: Vec<u8>,
   extra_upstream: &[u8],
@@ -644,41 +668,20 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
 
-  let (candidates, proxies_snapshot) = {
-    let mut guard = state.write().await;
-    (guard.candidate_indices(), guard.proxies.clone())
-  };
-
-  if candidates.is_empty() {
-    let _ = client
-      .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: all-upstreams-unavailable\r\n\r\n")
-      .await;
-    return Err("代理池内所有节点均不可用，已拦截直连".to_string());
-  }
-
-  for idx in candidates {
-    let Some(upstream) = proxies_snapshot.get(idx) else {
-      continue;
-    };
-    match connect_upstream_for_request(upstream, head_str, method, target, version).await {
-      Ok((remote, send_200, extra_downstream)) => {
-        {
-          let mut guard = state.write().await;
-          guard.mark_success(idx);
-        }
-        return finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await;
-      }
-      Err(_) => {
-        let mut guard = state.write().await;
-        guard.mark_failure(idx);
-      }
+  let upstream = { state.read().await.upstream.clone() };
+  match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
+    Ok((remote, send_200, extra_downstream)) => {
+      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await
+    }
+    Err(_) => {
+      let _ = client
+        .write_all(
+          b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: assigned-node-unavailable\r\n\r\n",
+        )
+        .await;
+      Err("分配的代理节点连接失败，已阻止直连（周期探测会找空闲节点）".to_string())
     }
   }
-
-  let _ = client
-    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: failover-exhausted\r\n\r\n")
-    .await;
-  Err("代理池节点连接全部失败，已阻止直连".to_string())
 }
 
 #[cfg(test)]
@@ -770,7 +773,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn pool_router_fails_over_and_blocks_direct_when_all_dead() {
+  async fn pool_router_uses_assigned_node_and_blocks_direct_when_dead() {
     let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_addr = dead_listener.local_addr().unwrap();
     drop(dead_listener);
@@ -782,7 +785,7 @@ mod tests {
     let local_pool = resolve_pool_http_proxy(
       "acc-pool-test",
       "pool-1",
-      vec![dead_url.clone(), live_url],
+      live_url,
     )
     .unwrap();
 
@@ -800,7 +803,8 @@ mod tests {
     stream.read_exact(&mut pong).await.unwrap();
     assert_eq!(&pong, b"PONG");
 
-    sync_pool_routes("pool-1", &[dead_url]);
+    // 排他单节点死：502 拦截，不试别人、不直连。
+    let _ = resolve_pool_http_proxy("acc-pool-test", "pool-1", dead_url).unwrap();
     let mut blocked_stream = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
       .await
       .unwrap();

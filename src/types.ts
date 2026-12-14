@@ -76,6 +76,8 @@ export interface ProxyTestResult {
   targetHost: string;
   usedProxy: boolean;
   message: string;
+  exitIp?: string | null;
+  exitLocation?: string | null;
 }
 
 export interface QuotaDetail {
@@ -94,6 +96,45 @@ export interface ProxyPool {
   name: string;
   proxies: string[];
   timezone: string | null;
+  updatedAtMs?: number;
+}
+
+export interface ProxyNodeHealth {
+  fingerprint: string;
+  ok: boolean;
+  latencyMs: number | null;
+  checkedAtMs: number;
+  cooldownUntilMs: number;
+  message: string;
+}
+
+export interface ProxyPoolNodeView {
+  poolId: string;
+  nodeId: string;
+  fingerprint: string;
+  label: string;
+  templated: boolean;
+}
+
+export interface ExistingProxyMigrationRow {
+  providerId: ProviderId;
+  uuid: string;
+  alias: string;
+  nodeLabel: string;
+  templated: boolean;
+  sharedWith: string[];
+  timezone: string | null;
+}
+
+export interface ExistingProxyMigrationPreview {
+  accountCount: number;
+  nodeCount: number;
+  sharedAccountCount: number;
+  templatedAccountCount: number;
+  skippedEmpty: number;
+  skippedBound: number;
+  invalidAccounts: string[];
+  rows: ExistingProxyMigrationRow[];
 }
 
 export interface AccountRecord {
@@ -104,6 +145,11 @@ export interface AccountRecord {
   autoAlias: boolean;
   proxyUrl: string | null;
   proxyPoolId?: string | null;
+  proxyPoolNodeId?: string | null;
+  proxyNodeFingerprint?: string | null;
+  proxyAssignmentShared?: boolean;
+  proxyAssignmentPinned?: boolean;
+  proxyAssignedAtMs?: number;
   timezone: string | null;
   avatarUrl: string | null;
   customAvatarUrl: string | null;
@@ -287,6 +333,8 @@ export interface ManagerSnapshot {
   externalAgents: ExternalAgentRecord[];
   directChats?: DirectChatRecord[];
   proxyPools?: ProxyPool[];
+  proxyNodeHealth?: ProxyNodeHealth[];
+  proxyPoolNodes?: ProxyPoolNodeView[];
   accountErrors?: AccountPageError[];
   harkBrowserWaitingUuid?: string | null;
   officialRelayUrl?: string | null;

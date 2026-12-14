@@ -17,7 +17,8 @@ use crate::storage::{
   normalize_max_warm_desktop_views, normalize_uuid, now_ms, save_store_atomic, AccountKey,
   AccountRecord, AccountsStoreFile, AppSettings, AuthState, ConflictItem, DirectChatRecord,
   DirectApprovalRequest, ExternalAgentKind, ExternalAgentRecord, GroupChatRecord, GroupMediaAttachment,
-  GroupMemberRole, GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode, ProxyPool, QuotaDetail,
+  GroupMemberRole, GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode, ProxyNodeHealth,
+  ProxyPool, ProxyPoolTombstone, QuotaDetail,
 };
 use serde::Serialize;
 #[cfg(desktop)]
@@ -4982,6 +4983,10 @@ pub struct ManagerSnapshot {
   pub external_agents: Vec<ExternalAgentRecord>,
   pub direct_chats: Vec<DirectChatRecord>,
   pub proxy_pools: Vec<ProxyPool>,
+  #[serde(default)]
+  pub proxy_node_health: Vec<ProxyNodeHealth>,
+  #[serde(default)]
+  pub proxy_pool_nodes: Vec<ProxyPoolNodeView>,
   pub account_errors: Vec<AccountPageError>,
   pub hark_browser_waiting_uuid: Option<String>,
   pub official_relay_url: Option<String>,
@@ -4991,7 +4996,45 @@ pub struct ManagerSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProxyPoolNodeView {
+  pub pool_id: String,
+  pub node_id: String,
+  pub fingerprint: String,
+  pub label: String,
+  pub templated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingProxyMigrationRow {
+  pub provider_id: ProviderId,
+  pub uuid: String,
+  pub alias: String,
+  /// 脱敏节点标签（scheme://host:port），不带账密。
+  pub node_label: String,
+  pub templated: bool,
+  pub shared_with: Vec<String>,
+  pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingProxyMigrationPreview {
+  pub account_count: usize,
+  pub node_count: usize,
+  pub shared_account_count: usize,
+  pub templated_account_count: usize,
+  pub skipped_empty: usize,
+  pub skipped_bound: usize,
+  pub invalid_accounts: Vec<String>,
+  pub rows: Vec<ExistingProxyMigrationRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProxyPoolNodeTestResult {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub node_id: Option<String>,
   pub proxy: String,
   pub ok: bool,
   pub latency_ms: u64,
@@ -5222,6 +5265,8 @@ struct InnerState {
   #[cfg(desktop)]
   in_flight_group_members: HashMap<AccountKey, usize>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
+  /// 同节点同平台群聊回合串行锁（key=保活分组）。
+  proxy_group_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
   #[cfg(desktop)]
   group_member_locks: HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -5698,7 +5743,18 @@ pub struct SessionManager {
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
     let store_path = app_data_dir.join("accounts.json");
-    let loaded = load_or_migrate_store(&store_path);
+    let mut loaded = load_or_migrate_store(&store_path);
+    // 旧数据：无分配的池账号先落一份持久化排他/均衡共用分配，启动后
+    // 探测再纠偏。直连零影响。
+    if !loaded.store.proxy_pools.is_empty() {
+      let pools = loaded.store.proxy_pools.clone();
+      let health = loaded.store.proxy_node_health.clone();
+      if crate::proxy_pool::rebalance(&mut loaded.store.accounts, &pools, &health, now_ms(), true)
+        .changed
+      {
+        let _ = save_store_atomic(&store_path, &loaded.store);
+      }
+    }
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
     let initial_provider = loaded
@@ -5761,6 +5817,7 @@ impl SessionManager {
         #[cfg(desktop)]
         in_flight_group_members: HashMap::new(),
         group_context_synced: HashMap::new(),
+        proxy_group_locks: HashMap::new(),
         #[cfg(desktop)]
         group_member_locks: HashMap::new(),
         group_channel_last_account: HashMap::new(),
@@ -5893,6 +5950,20 @@ impl SessionManager {
       external_agents: locked.store.external_agents.clone(),
       direct_chats: locked.store.direct_chats.clone(),
       proxy_pools: locked.store.proxy_pools.clone(),
+      proxy_node_health: locked.store.proxy_node_health.clone(),
+      proxy_pool_nodes: locked
+        .store
+        .proxy_pools
+        .iter()
+        .flat_map(|p| crate::proxy_pool::pool_nodes(p))
+        .map(|n| ProxyPoolNodeView {
+          pool_id: n.pool_id,
+          node_id: n.node_id,
+          fingerprint: n.fingerprint,
+          label: n.label,
+          templated: n.templated,
+        })
+        .collect(),
       account_errors,
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
@@ -5900,38 +5971,339 @@ impl SessionManager {
     }
   }
 
+  fn account_route_key(account: &AccountRecord) -> String {
+    format!("{}:{}", account.provider_id.as_str(), account.uuid)
+  }
+
+  fn expand_account_proxy(raw: &str, account: &AccountRecord) -> String {
+    platform::resolve_proxy_url_template(
+      raw,
+      account.provider_id.as_str(),
+      &account.uuid,
+      Some(&account.alias),
+    )
+  }
+
+  /// 唯一有效代理入口。None 只表示用户明确没配代理；绑池但池没了/
+  /// 无可用节点一律 Err，绝不回退直连。排他与自动共用都只走分配节点。
   fn resolve_account_effective_proxy(
     store: &AccountsStoreFile,
     account: &AccountRecord,
   ) -> Result<Option<Url>, String> {
     if let Some(pool_id) = account.proxy_pool_id.as_deref() {
-      if let Some(pool) = store.proxy_pools.iter().find(|p| p.id == pool_id) {
-        let mut parsed = Vec::with_capacity(pool.proxies.len());
-        for raw in &pool.proxies {
-          let resolved = platform::resolve_proxy_url_template(
-            raw,
-            account.provider_id.as_str(),
-            &account.uuid,
-            Some(&account.alias),
-          );
-          if let Some(url) = platform::parse_account_proxy(&resolved)? {
-            parsed.push(url);
-          }
+      let pool = store
+        .proxy_pools
+        .iter()
+        .find(|p| p.id == pool_id)
+        .ok_or_else(|| "账号绑定的代理池已不存在，已阻止直连；请在代理池里重新配置".to_string())?;
+      let node_id = account.proxy_pool_node_id.as_deref().ok_or_else(|| {
+        format!(
+          "代理池「{}」当前无任何可用节点（待分配），已阻止直连；节点恢复后会自动分配",
+          pool.name
+        )
+      })?;
+      let node = crate::proxy_pool::pool_nodes(pool)
+        .into_iter()
+        .find(|n| n.node_id == node_id)
+        .ok_or_else(|| "分配的代理节点已失效，已阻止直连；请重新探测分配".to_string())?;
+      let upstream =
+        platform::parse_account_proxy(&Self::expand_account_proxy(&node.manual_url, account))?
+          .ok_or_else(|| "代理节点地址无效".to_string())?;
+      return Ok(Some(crate::proxy_bridge::resolve_pool_http_proxy(
+        &Self::account_route_key(account),
+        &pool.id,
+        upstream,
+      )?));
+    }
+    match account
+      .proxy_url
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      None => Ok(None),
+      Some(raw) => platform::parse_account_proxy(&Self::expand_account_proxy(raw, account)),
+    }
+  }
+
+  /// 探测指定指纹的手动池节点（None=全部），并发 12，204 双端点回退。
+  async fn probe_pool_nodes(
+    pools: &[ProxyPool],
+    only: Option<&HashSet<String>>,
+  ) -> Vec<ProxyNodeHealth> {
+    const COOLDOWN_MS: u64 = 5 * 60_000;
+    let now = now_ms();
+    let mut seen = HashSet::new();
+    let mut manual: Vec<(String, String)> = Vec::new();
+    for pool in pools {
+      for node in crate::proxy_pool::pool_nodes(pool) {
+        if only.is_some_and(|set| !set.contains(&node.fingerprint)) {
+          continue;
         }
-        if !parsed.is_empty() {
-          let local_url =
-            crate::proxy_bridge::resolve_pool_http_proxy(&account.uuid, &pool.id, parsed)?;
-          return Ok(Some(local_url));
+        if seen.insert(node.fingerprint.clone()) {
+          manual.push((node.fingerprint, node.manual_url));
         }
       }
     }
-    let resolved_single = platform::resolve_proxy_url_template(
-      account.proxy_url.as_deref().unwrap_or_default(),
-      account.provider_id.as_str(),
-      &account.uuid,
-      Some(&account.alias),
+    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+    let mut tasks = Vec::new();
+    for (fp, raw) in manual {
+      let sem = Arc::clone(&sem);
+      tasks.push(tokio::spawn(async move {
+        let _permit = sem.acquire_owned().await;
+        let resolved =
+          platform::resolve_proxy_url_template(&raw, "muse", "probe000", Some("probe"));
+        (fp, platform::test_proxy_node_latency(&resolved).await)
+      }));
+    }
+    let mut out = Vec::new();
+    for task in tasks {
+      if let Ok((fp, res)) = task.await {
+        out.push(match res {
+          Ok(r) if r.ok => ProxyNodeHealth {
+            fingerprint: fp,
+            ok: true,
+            latency_ms: Some(r.latency_ms),
+            checked_at_ms: now,
+            cooldown_until_ms: 0,
+            message: r.message,
+          },
+          Ok(r) => ProxyNodeHealth {
+            fingerprint: fp,
+            ok: false,
+            latency_ms: None,
+            checked_at_ms: now,
+            cooldown_until_ms: now + COOLDOWN_MS,
+            message: r.message,
+          },
+          Err(msg) => ProxyNodeHealth {
+            fingerprint: fp,
+            ok: false,
+            latency_ms: None,
+            checked_at_ms: now,
+            cooldown_until_ms: now + COOLDOWN_MS,
+            message: msg,
+          },
+        });
+      }
+    }
+    out
+  }
+
+  fn rebalance_locked(app: &AppHandle, locked: &mut InnerState, release_bad: bool) -> Result<bool, String> {
+    Self::rebalance_locked_inner(app, locked, release_bad, true)
+  }
+
+  fn rebalance_locked_if_changed(
+    app: &AppHandle,
+    locked: &mut InnerState,
+    release_bad: bool,
+  ) -> Result<bool, String> {
+    Self::rebalance_locked_inner(app, locked, release_bad, false)
+  }
+
+  /// 锁内再平衡 + 落盘 + 路由/缓存/warm 收尾。活动页与群聊回合进行中
+  /// 的账号只要当前节点可用就不中途迁走（空闲/下次打开前再拆）；
+  /// 当前节点确认不可用时仍立即 failover。
+  fn rebalance_locked_inner(
+    app: &AppHandle,
+    locked: &mut InnerState,
+    release_bad: bool,
+    always_save: bool,
+  ) -> Result<bool, String> {
+    let before: Vec<(Option<String>, bool)> = locked
+      .store
+      .accounts
+      .iter()
+      .map(|a| (a.proxy_node_fingerprint.clone(), a.proxy_assignment_shared))
+      .collect();
+    let pools = locked.store.proxy_pools.clone();
+    let health = locked.store.proxy_node_health.clone();
+    let mut busy_keys: HashSet<AccountKey> = locked
+      .active_slot
+      .iter()
+      .map(|slot| slot.account_key.clone())
+      .collect();
+    #[cfg(desktop)]
+    busy_keys.extend(
+      locked
+        .in_flight_group_members
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(key, _)| key.clone()),
     );
-    platform::parse_account_proxy(&resolved_single)
+    let busy_indices: HashSet<usize> = locked
+      .store
+      .accounts
+      .iter()
+      .enumerate()
+      .filter(|(_, a)| {
+        busy_keys.contains(&AccountKey {
+          provider_id: a.provider_id.clone(),
+          uuid: a.uuid.clone(),
+        })
+      })
+      .map(|(idx, _)| idx)
+      .collect();
+    let report = crate::proxy_pool::rebalance_deferring(
+      &mut locked.store.accounts,
+      &pools,
+      &health,
+      now_ms(),
+      release_bad,
+      &busy_indices,
+    );
+    if !report.changed && !always_save {
+      return Ok(false);
+    }
+    save_store_atomic(&locked.store_path, &locked.store)?;
+    for (i, account) in locked.store.accounts.clone().iter().enumerate() {
+      if before[i]
+        == (
+          account.proxy_node_fingerprint.clone(),
+          account.proxy_assignment_shared,
+        )
+      {
+        continue;
+      }
+      match Self::resolve_account_effective_proxy(&locked.store, account) {
+        Ok(url) => crate::protocol_client::evict_protocol_http_client(url.as_ref()),
+        Err(_) => crate::proxy_bridge::remove_account_route(&Self::account_route_key(account)),
+      }
+      #[cfg(desktop)]
+      {
+        let key = AccountKey {
+          provider_id: account.provider_id.clone(),
+          uuid: account.uuid.clone(),
+        };
+        // 活动页只会在当前节点不可用时换上游；本地桥原地切换，
+        // 已建连接不硬断、新连接走新节点，不强关页面。
+        if locked.active_slot.as_ref().is_none_or(|s| s.account_key != key) {
+          locked.prewarm_failed.remove(&key);
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+          }
+        }
+      }
+      #[cfg(not(desktop))]
+      let _ = app;
+    }
+    Ok(report.changed)
+  }
+
+  /// 探测（全部或仅冷却到期/未知/过期）后排他再平衡；变化推快照。
+  async fn recheck_proxy_health(&self, app: &AppHandle, force_all: bool) {
+    let (pools, only) = {
+      let mut locked = self.inner.lock().await;
+      if locked.store.proxy_pools.is_empty() {
+        return;
+      }
+      let now = now_ms();
+      let only = if force_all {
+        None
+      } else {
+        let mut set = HashSet::new();
+        for pool in &locked.store.proxy_pools {
+          if !locked
+            .store
+            .accounts
+            .iter()
+            .any(|a| a.proxy_pool_id.as_deref() == Some(pool.id.as_str()))
+          {
+            continue;
+          }
+          for node in crate::proxy_pool::pool_nodes(pool) {
+            let due = match locked
+              .store
+              .proxy_node_health
+              .iter()
+              .find(|h| h.fingerprint == node.fingerprint)
+            {
+              None => true,
+              Some(h) if !h.ok => h.cooldown_until_ms <= now,
+              Some(h) => now.saturating_sub(h.checked_at_ms) >= 5 * 60_000,
+            };
+            if due {
+              set.insert(node.fingerprint);
+            }
+          }
+        }
+        if set.is_empty() {
+          // 没有到期探测也做一次便宜的空闲再平衡：活动时被延迟的
+          // 临时共用，切走后一分钟内自动拆回排他。
+          if Self::rebalance_locked_if_changed(app, &mut locked, true).unwrap_or(false) {
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+          }
+          return;
+        }
+        Some(set)
+      };
+      (locked.store.proxy_pools.clone(), only)
+    };
+    let probed = Self::probe_pool_nodes(&pools, only.as_ref()).await;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      for entry in probed {
+        match locked
+          .store
+          .proxy_node_health
+          .iter_mut()
+          .find(|h| h.fingerprint == entry.fingerprint)
+        {
+          Some(existing) => *existing = entry,
+          None => locked.store.proxy_node_health.push(entry),
+        }
+      }
+      let live: HashSet<String> = locked
+        .store
+        .proxy_pools
+        .iter()
+        .flat_map(|p| crate::proxy_pool::pool_nodes(p))
+        .map(|n| n.fingerprint)
+        .collect();
+      locked
+        .store
+        .proxy_node_health
+        .retain(|h| live.contains(&h.fingerprint));
+      if Self::rebalance_locked(app, &mut locked, true).is_err() {
+        return;
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
+
+
+  /// 同节点同平台串行锁（群聊回合/协议探针共用）；直连不串行。
+  async fn acquire_proxy_group_lock(
+    &self,
+    key: &AccountKey,
+  ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let lock = {
+      let mut locked = self.inner.lock().await;
+      let group = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .filter(|a| a.proxy_pool_id.is_some() || a.proxy_url.is_some())
+        .map(|a| Self::normalized_proxy_group(&locked.store, a));
+      group.map(|g| {
+        Arc::clone(
+          locked
+            .proxy_group_locks
+            .entry(g)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+      })
+    };
+    match lock {
+      Some(lock) => Some(lock.lock_owned().await),
+      None => None,
+    }
   }
 
   fn expand_proxy_pool_entries(raw_lines: &[String]) -> Result<Vec<String>, String> {
@@ -5950,15 +6322,15 @@ impl SessionManager {
             && start_s.bytes().all(|b| b.is_ascii_digit())
             && end_s.bytes().all(|b| b.is_ascii_digit())
           {
-            let start_p: u16 = start_s.parse().map_err(|_| format!("端口范围无效: {trimmed}"))?;
-            let end_p: u16 = end_s.parse().map_err(|_| format!("端口范围无效: {trimmed}"))?;
+            let start_p: u16 = start_s.parse().map_err(|_| "端口范围无效".to_string())?;
+            let end_p: u16 = end_s.parse().map_err(|_| "端口范围无效".to_string())?;
             if start_p == 0 || end_p < start_p || end_p - start_p > 100 {
-              return Err(format!("端口范围无效或跨度过大(最多100个): {trimmed}"));
+              return Err("端口范围无效或跨度过大(最多100个)".to_string());
             }
             for port in start_p..=end_p {
               let candidate = format!("{prefix}:{port}");
               let parsed = platform::parse_account_proxy(&candidate)?
-                .ok_or_else(|| format!("代理地址无效: {candidate}"))?;
+                .ok_or_else(|| "代理地址无效".to_string())?;
               let normalized = platform::format_account_proxy(&parsed);
               if seen.insert(normalized.clone()) {
                 out.push(normalized);
@@ -5969,14 +6341,14 @@ impl SessionManager {
         }
       }
       let parsed = platform::parse_account_proxy(trimmed)?
-        .ok_or_else(|| format!("代理地址无效: {trimmed}"))?;
+        .ok_or_else(|| "代理地址无效".to_string())?;
       let normalized = platform::format_account_proxy(&parsed);
       if seen.insert(normalized.clone()) {
         out.push(normalized);
       }
     }
-    if out.is_empty() {
-      return Err("请至少输入一条有效代理地址".to_string());
+    if out.len() > 200 {
+      return Err("手动节点最多 200 条".to_string());
     }
     Ok(out)
   }
@@ -6048,6 +6420,22 @@ impl SessionManager {
     }
 
     self.retry_pending_cleanups(app).await;
+
+    // 健康探测异步跑不拖启动；之后每 60 秒重探冷却到期/过期节点，
+    // 恢复自动拆回排他、变坏自动找空闲或均衡共用。
+    {
+      let mgr = Arc::clone(self);
+      let app_clone = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr.recheck_proxy_health(&app_clone, true).await;
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+          interval.tick().await;
+          mgr.recheck_proxy_health(&app_clone, false).await;
+        }
+      });
+    }
 
     let mgr_periodic = Arc::clone(self);
     let app_periodic = app.clone();
@@ -6255,37 +6643,49 @@ impl SessionManager {
       .unwrap_or_default()
   }
 
-  #[cfg(desktop)]
-  fn normalized_proxy_group(account: &AccountRecord) -> (ProviderId, String) {
-    let proxy = account
-      .proxy_url
-      .as_deref()
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .unwrap_or("")
-      .to_ascii_lowercase();
-    // Today 是国内服务，没有多号同 IP 限流问题：每个 Today 账号自成一组，
-    // 不参与“同代理仅保活当前账号”的隔离，多个 Today 账号可同时保活。
-    // 这样同代理的多个 Today 账号不会互相挤掉 warm webview，也不会被
-    // 当成“重复”在闲置回收、切换清理、预热时跳过。
+  /// 保活分组 = 平台 + 实际节点指纹：不同节点全保活；同节点同平台
+  /// （排他共用/同独立代理/同直连）只保活当前；Today 豁免；模板按会话。
+  fn normalized_proxy_group(store: &AccountsStoreFile, account: &AccountRecord) -> String {
     if account.provider_id.is_today() {
-      return (
-        account.provider_id.clone(),
-        format!("{proxy}|{}", account.uuid),
-      );
+      return format!("today|{}", account.uuid);
     }
-    (account.provider_id.clone(), proxy)
+    let pid = account.provider_id.as_str();
+    if let Some(pool_id) = account.proxy_pool_id.as_deref() {
+      let Some(pool) = store.proxy_pools.iter().find(|p| p.id == pool_id) else {
+        return format!("{pid}|pool-missing|{}", account.uuid);
+      };
+      let nodes = crate::proxy_pool::pool_nodes(pool);
+      return match account
+        .proxy_pool_node_id
+        .as_deref()
+        .and_then(|id| nodes.iter().find(|n| n.node_id == id))
+      {
+        Some(node) if node.templated => format!("{pid}|session|{}", account.uuid),
+        Some(node) => format!("{pid}|node|{}", node.fingerprint),
+        None => format!("{pid}|pool-unassigned|{}", account.uuid),
+      };
+    }
+    match account.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      None => format!("{pid}|direct"),
+      Some(raw) if crate::proxy_pool::is_templated_proxy(raw) => {
+        format!(
+          "{pid}|node|{}",
+          crate::proxy_pool::manual_fingerprint(&Self::expand_account_proxy(raw, account))
+        )
+      }
+      Some(raw) => format!("{pid}|node|{}", crate::proxy_pool::manual_fingerprint(raw)),
+    }
   }
 
   #[cfg(desktop)]
-  fn proxy_group_for_key(locked: &InnerState, key: &AccountKey) -> (ProviderId, String) {
+  fn proxy_group_for_key(locked: &InnerState, key: &AccountKey) -> String {
     locked
       .store
       .accounts
       .iter()
       .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-      .map(Self::normalized_proxy_group)
-      .unwrap_or_else(|| (key.provider_id.clone(), String::new()))
+      .map(|a| Self::normalized_proxy_group(&locked.store, a))
+      .unwrap_or_else(|| format!("{}|direct", key.provider_id.as_str()))
   }
 
   #[cfg(desktop)]
@@ -6915,6 +7315,11 @@ impl SessionManager {
         auto_alias,
         proxy_url,
         proxy_pool_id: None,
+        proxy_pool_node_id: None,
+        proxy_node_fingerprint: None,
+        proxy_assignment_shared: false,
+        proxy_assignment_pinned: false,
+        proxy_assigned_at_ms: 0,
         timezone,
         avatar_url: None,
         custom_avatar_url: None,
@@ -6983,23 +7388,42 @@ impl SessionManager {
     &self,
     raw_provider: &str,
     raw_proxy_url: &str,
+    raw_uuid: Option<&str>,
   ) -> Result<ProxyTestResult, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
-    let entry_url = {
+    let entry_url = resolve_provider(&provider_id)
+      .ok_or_else(|| "未找到对应的服务配置".to_string())?
+      .info
+      .entry_url;
+    let resolved = if raw_proxy_url.trim().is_empty() && raw_uuid.is_some() {
       let locked = self.inner.lock().await;
-      let _ = locked;
-      resolve_provider(&provider_id)
-        .ok_or_else(|| "未找到对应的服务配置".to_string())?
-        .info
-        .entry_url
+      let account = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == provider_id && Some(a.uuid.as_str()) == raw_uuid)
+        .ok_or_else(|| "未找到匹配的账号记录".to_string())?;
+      Self::resolve_account_effective_proxy(&locked.store, account)?
+        .map(|u| platform::format_account_proxy(&u))
+        .unwrap_or_default()
+    } else {
+      platform::resolve_proxy_url_template(raw_proxy_url, provider_id.as_str(), "probe000", Some("probe"))
     };
-    let resolved = platform::resolve_proxy_url_template(
-      raw_proxy_url,
-      provider_id.as_str(),
-      "probe000",
-      Some("probe"),
+    let (result, exit) = tokio::join!(
+      platform::test_account_proxy(&entry_url, &resolved),
+      platform::probe_proxy_exit_ip(&resolved)
     );
-    platform::test_account_proxy(&entry_url, &resolved).await
+    let mut result = result?;
+    if let Some((ip, loc)) = exit {
+      result.message = format!(
+        "{} · 出口 {ip}{}",
+        result.message,
+        loc.as_ref().map(|l| format!(" ({l})")).unwrap_or_default()
+      );
+      result.exit_ip = Some(ip);
+      result.exit_location = loc;
+    }
+    Ok(result)
   }
 
   pub async fn get_custom_avatar_video(
@@ -7060,6 +7484,10 @@ impl SessionManager {
       updated.proxy_url = proxy.map(|url| platform::format_account_proxy(&url));
       if updated.proxy_url.is_some() {
         updated.proxy_pool_id = None;
+        updated.proxy_pool_node_id = None;
+        updated.proxy_node_fingerprint = None;
+        updated.proxy_assignment_shared = false;
+        updated.proxy_assignment_pinned = false;
       }
     }
     if let Some(tz) = timezone_update {
@@ -7144,6 +7572,132 @@ impl SessionManager {
     Ok(Self::snapshot_from_locked(&locked))
   }
 
+  /// 收池前逐号校验/规范化独立代理。无效账号只记别名（绝不回显带
+  /// 账密的地址），并从计划克隆里剔除；真正执行时有无效项就整单中止。
+  fn existing_proxy_migration_context(
+    store: &AccountsStoreFile,
+  ) -> (Vec<AccountRecord>, Vec<String>) {
+    let mut accounts = store.accounts.clone();
+    let mut invalid = Vec::new();
+    for account in &mut accounts {
+      if account.proxy_pool_id.is_some() {
+        continue;
+      }
+      let Some(raw) = account
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+      else {
+        continue;
+      };
+      match platform::parse_account_proxy(&raw) {
+        Ok(Some(parsed)) => {
+          account.proxy_url = Some(platform::format_account_proxy(&parsed));
+        }
+        _ => {
+          invalid.push(account.alias.clone());
+          account.proxy_url = None;
+        }
+      }
+    }
+    (accounts, invalid)
+  }
+
+  pub async fn preview_existing_proxy_migration(&self) -> ExistingProxyMigrationPreview {
+    let locked = self.inner.lock().await;
+    let (accounts, invalid_accounts) = Self::existing_proxy_migration_context(&locked.store);
+    let plan =
+      crate::proxy_pool::plan_existing_proxy_migration(&accounts, &locked.store.proxy_pools);
+    let rows = plan
+      .entries
+      .iter()
+      .map(|entry| {
+        let account = &accounts[entry.account_idx];
+        ExistingProxyMigrationRow {
+          provider_id: account.provider_id.clone(),
+          uuid: account.uuid.clone(),
+          alias: account.alias.clone(),
+          node_label: entry.node_label.clone(),
+          templated: entry.templated,
+          shared_with: entry
+            .peer_indices
+            .iter()
+            .map(|&idx| accounts[idx].alias.clone())
+            .collect(),
+          timezone: account.timezone.clone(),
+        }
+      })
+      .collect::<Vec<_>>();
+    ExistingProxyMigrationPreview {
+      account_count: rows.len(),
+      node_count: plan.proxies.len(),
+      shared_account_count: rows.iter().filter(|r| !r.shared_with.is_empty()).count(),
+      templated_account_count: rows.iter().filter(|r| r.templated).count(),
+      skipped_empty: plan.skipped_empty.saturating_sub(invalid_accounts.len()),
+      skipped_bound: plan.skipped_bound,
+      invalid_accounts,
+      rows,
+    }
+  }
+
+  /// 一键把现有独立代理收进新池：逐号钉回原节点，不探测、不再平衡，
+  /// 所以初始出口与迁移前一致。整单事务：任一步失败恢复原 store。
+  pub async fn migrate_existing_proxies_to_pool(
+    &self,
+    raw_name: Option<&str>,
+  ) -> Result<ManagerSnapshot, String> {
+    let name = raw_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("现有独立代理");
+    let mut locked = self.inner.lock().await;
+    if !locked.conflicts.is_empty() {
+      return Err("请先处理 UUID 归属冲突后再收池".to_string());
+    }
+    let (accounts, invalid) = Self::existing_proxy_migration_context(&locked.store);
+    if !invalid.is_empty() {
+      return Err(format!(
+        "以下账号的独立代理地址无效，已整单中止（未改任何账号）：{}",
+        invalid.join("、")
+      ));
+    }
+    let plan =
+      crate::proxy_pool::plan_existing_proxy_migration(&accounts, &locked.store.proxy_pools);
+    if plan.proxies.len() > 200 {
+      return Err("现有独立代理去重后超过 200 个节点，已中止".to_string());
+    }
+    let account_count = plan.entries.len();
+    let node_count = plan.proxies.len();
+    let shared_count = plan
+      .entries
+      .iter()
+      .filter(|e| !e.peer_indices.is_empty())
+      .count();
+    let backup = locked.store.clone();
+    locked.store.accounts = accounts;
+    let pool = match crate::proxy_pool::apply_existing_proxy_migration(
+      &mut locked.store.accounts,
+      &plan,
+      Uuid::new_v4().to_string(),
+      name.to_string(),
+      now_ms(),
+    ) {
+      Ok(pool) => pool,
+      Err(err) => {
+        locked.store = backup;
+        return Err(err);
+      }
+    };
+    locked.store.proxy_pools.push(pool);
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store = backup;
+      return Err(err);
+    }
+    locked.notice = Some(format!(
+      "已把 {account_count} 个账号的独立代理收进池「{name}」（{node_count} 个节点，{shared_count} 个账号与他人共用）；每号仍钉在原节点，时区未动"
+    ));
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
   pub async fn save_proxy_pool(
     &self,
     app: &AppHandle,
@@ -7158,10 +7712,9 @@ impl SessionManager {
       return Err("代理池名称不能为空".to_string());
     }
     let proxies = Self::expand_proxy_pool_entries(raw_proxies)?;
-    let parsed_urls = proxies
-      .iter()
-      .filter_map(|p| platform::parse_account_proxy(p).ok().flatten())
-      .collect::<Vec<_>>();
+    if proxies.is_empty() {
+      return Err("请至少输入一条有效代理地址".to_string());
+    }
     let timezone = raw_timezone
       .map(platform::parse_account_timezone)
       .transpose()?
@@ -7170,66 +7723,151 @@ impl SessionManager {
       .iter()
       .map(|k| (k.provider_id.clone(), k.uuid.clone()))
       .collect();
-
-    let mut locked = self.inner.lock().await;
-    let resolved_id = pool_id
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .map(ToString::to_string)
-      .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    let pool = ProxyPool {
-      id: resolved_id.clone(),
-      name: name.to_string(),
-      proxies: proxies.clone(),
-      timezone: timezone.clone(),
-    };
-    if let Some(pos) = locked.store.proxy_pools.iter().position(|p| p.id == resolved_id) {
-      locked.store.proxy_pools[pos] = pool;
-    } else {
-      locked.store.proxy_pools.push(pool);
-    }
-
-    let mut affected_keys = Vec::new();
-    for acc in &mut locked.store.accounts {
-      let key_tuple = (acc.provider_id.clone(), acc.uuid.clone());
-      let should_bind = target_set.contains(&key_tuple);
-      let was_bound = acc.proxy_pool_id.as_deref() == Some(resolved_id.as_str());
-      if should_bind {
-        if !was_bound {
+    {
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("请先处理 UUID 归属冲突后再修改代理池".to_string());
+      }
+      let backup = locked.store.clone();
+      let resolved_id = pool_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+      // 改绑前先记下每号原来的出口（独立代理，或旧池分配节点），
+      // 目标池里有同一节点时钉回去，绝不随机打乱。
+      let original_proxies: HashMap<(ProviderId, String), String> = locked
+        .store
+        .accounts
+        .iter()
+        .filter_map(|acc| {
+          let original = acc
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+              let pool = locked
+                .store
+                .proxy_pools
+                .iter()
+                .find(|p| Some(p.id.as_str()) == acc.proxy_pool_id.as_deref())?;
+              crate::proxy_pool::pool_nodes(pool)
+                .into_iter()
+                .find(|n| Some(n.node_id.as_str()) == acc.proxy_pool_node_id.as_deref())
+                .map(|n| n.manual_url)
+            })?;
+          Some(((acc.provider_id.clone(), acc.uuid.clone()), original))
+        })
+        .collect();
+      let old_fingerprints: Option<HashSet<String>> = locked
+        .store
+        .proxy_pools
+        .iter()
+        .find(|p| p.id == resolved_id)
+        .map(|p| {
+          crate::proxy_pool::pool_nodes(p)
+            .into_iter()
+            .map(|n| n.fingerprint)
+            .collect()
+        });
+      let new_fingerprints: HashSet<String> = proxies
+        .iter()
+        .map(|raw| crate::proxy_pool::manual_fingerprint(raw))
+        .collect();
+      let pool = ProxyPool {
+        id: resolved_id.clone(),
+        name: name.to_string(),
+        proxies,
+        timezone: timezone.clone(),
+        updated_at_ms: now_ms(),
+      };
+      if let Some(pos) = locked.store.proxy_pools.iter().position(|p| p.id == resolved_id) {
+        locked.store.proxy_pools[pos] = pool;
+      } else {
+        locked.store.proxy_pools.push(pool);
+      }
+      locked
+        .store
+        .deleted_proxy_pool_tombstones
+        .retain(|t| t.pool_id != resolved_id);
+      // 用户明确改了节点集合（加/删节点）时，旧的钉住共用解除钉住，
+      // 让新增空闲节点能把共用号拆回排他；节点没变则原出口继续钉住。
+      if old_fingerprints.is_some_and(|old| old != new_fingerprints) {
+        for acc in &mut locked.store.accounts {
+          if acc.proxy_pool_id.as_deref() == Some(resolved_id.as_str())
+            && acc.proxy_assignment_shared
+          {
+            acc.proxy_assignment_pinned = false;
+          }
+        }
+      }
+      let mut newly_bound = Vec::new();
+      let mut unbound_keys = Vec::new();
+      for (idx, acc) in locked.store.accounts.iter_mut().enumerate() {
+        let should_bind = target_set.contains(&(acc.provider_id.clone(), acc.uuid.clone()));
+        let was_bound = acc.proxy_pool_id.as_deref() == Some(resolved_id.as_str());
+        if should_bind && !was_bound {
+          newly_bound.push(idx);
           acc.proxy_pool_id = Some(resolved_id.clone());
           acc.proxy_url = None;
+          acc.proxy_pool_node_id = None;
+          acc.proxy_node_fingerprint = None;
+          acc.proxy_assignment_shared = false;
+          acc.proxy_assignment_pinned = false;
           if acc.timezone.is_none() {
             acc.timezone = timezone.clone();
           }
-          affected_keys.push(AccountKey {
+        } else if !should_bind && was_bound {
+          acc.proxy_pool_id = None;
+          acc.proxy_pool_node_id = None;
+          acc.proxy_node_fingerprint = None;
+          acc.proxy_assignment_shared = false;
+          acc.proxy_assignment_pinned = false;
+          crate::proxy_bridge::remove_account_route(&Self::account_route_key(acc));
+          unbound_keys.push(AccountKey {
             provider_id: acc.provider_id.clone(),
             uuid: acc.uuid.clone(),
           });
         }
-      } else if was_bound {
-        acc.proxy_pool_id = None;
-        affected_keys.push(AccountKey {
-          provider_id: acc.provider_id.clone(),
-          uuid: acc.uuid.clone(),
-        });
       }
-    }
-
-    save_store_atomic(&locked.store_path, &locked.store)?;
-    crate::proxy_bridge::sync_pool_routes(&resolved_id, &parsed_urls);
-
-    #[cfg(desktop)]
-    for key in affected_keys {
-      locked.prewarm_failed.remove(&key);
-      if let Some(entry) = locked.warm_pool.remove(&key) {
-        Self::close_warm_entry(app, entry);
+      let pools_now = locked.store.proxy_pools.clone();
+      for idx in newly_bound {
+        let key = (
+          locked.store.accounts[idx].provider_id.clone(),
+          locked.store.accounts[idx].uuid.clone(),
+        );
+        if let Some(original) = original_proxies.get(&key) {
+          crate::proxy_pool::pin_original_proxy(
+            &mut locked.store.accounts,
+            &pools_now,
+            idx,
+            original,
+            now_ms(),
+          );
+        }
       }
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        locked.store = backup;
+        return Err(err);
+      }
+      #[cfg(desktop)]
+      for key in unbound_keys {
+        locked.prewarm_failed.remove(&key);
+        if locked.active_slot.as_ref().is_none_or(|slot| slot.account_key != key) {
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+          }
+        }
+      }
+      #[cfg(not(desktop))]
+      let _ = unbound_keys;
     }
-    #[cfg(not(desktop))]
-    let _ = app;
-
-    Ok(Self::snapshot_from_locked(&locked))
+    // 保存后全节点探测再排他分配：已知坏不分，超额均衡共用。模板按
+    // 账号逐个展开推桥，不再有整池未展开覆盖。
+    self.recheck_proxy_health(app, true).await;
+    Ok(self.get_snapshot().await)
   }
 
   pub async fn delete_proxy_pool(
@@ -7238,27 +7876,47 @@ impl SessionManager {
     pool_id: &str,
   ) -> Result<ManagerSnapshot, String> {
     let mut locked = self.inner.lock().await;
+    let backup = locked.store.clone();
     locked.store.proxy_pools.retain(|p| p.id != pool_id);
-    let mut affected_keys = Vec::new();
+    locked
+      .store
+      .deleted_proxy_pool_tombstones
+      .retain(|t| t.pool_id != pool_id);
+    locked
+      .store
+      .deleted_proxy_pool_tombstones
+      .push(ProxyPoolTombstone {
+        pool_id: pool_id.to_string(),
+        deleted_at_ms: now_ms(),
+      });
+    let mut affected = Vec::new();
     for acc in &mut locked.store.accounts {
       if acc.proxy_pool_id.as_deref() == Some(pool_id) {
         acc.proxy_pool_id = None;
-        affected_keys.push(AccountKey {
+        acc.proxy_pool_node_id = None;
+        acc.proxy_node_fingerprint = None;
+        acc.proxy_assignment_shared = false;
+        acc.proxy_assignment_pinned = false;
+        crate::proxy_bridge::remove_account_route(&Self::account_route_key(acc));
+        affected.push(AccountKey {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         });
       }
     }
-    save_store_atomic(&locked.store_path, &locked.store)?;
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store = backup;
+      return Err(err);
+    }
     #[cfg(desktop)]
-    for key in affected_keys {
+    for key in affected {
       locked.prewarm_failed.remove(&key);
       if let Some(entry) = locked.warm_pool.remove(&key) {
         Self::close_warm_entry(app, entry);
       }
     }
     #[cfg(not(desktop))]
-    let _ = app;
+    let _ = (app, affected);
     Ok(Self::snapshot_from_locked(&locked))
   }
 
@@ -7267,27 +7925,32 @@ impl SessionManager {
     raw_provider: &str,
     raw_proxies: &[String],
   ) -> Result<Vec<ProxyPoolNodeTestResult>, String> {
+    let _ = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let proxies = Self::expand_proxy_pool_entries(raw_proxies)?;
-    let provider_id =
-      ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
-    let spec = resolve_provider(&provider_id)
-      .ok_or_else(|| "未找到对应的服务配置".to_string())?;
-    let entry_url = spec.info.entry_url;
-    let pid_str = provider_id.as_str().to_string();
-    let mut tasks = Vec::with_capacity(proxies.len());
+    if proxies.is_empty() {
+      return Err("没有可测速的节点".to_string());
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+    let mut tasks = Vec::new();
     for proxy in proxies {
-      let target = entry_url.clone();
-      let resolved = platform::resolve_proxy_url_template(&proxy, &pid_str, "probe000", Some("probe"));
+      let sem = Arc::clone(&sem);
       tasks.push(tokio::spawn(async move {
-        match platform::test_account_proxy(&target, &resolved).await {
+        let _permit = sem.acquire_owned().await;
+        let resolved =
+          platform::resolve_proxy_url_template(&proxy, "muse", "probe000", Some("probe"));
+        let node_id = Some(crate::proxy_pool::manual_node_id(&proxy));
+        let label = crate::proxy_pool::redact_proxy_url(&proxy);
+        match platform::test_proxy_node_latency(&resolved).await {
           Ok(res) => ProxyPoolNodeTestResult {
-            proxy,
+            node_id,
+            proxy: label,
             ok: res.ok,
             latency_ms: res.latency_ms,
             message: res.message,
           },
           Err(err) => ProxyPoolNodeTestResult {
-            proxy,
+            node_id,
+            proxy: label,
             ok: false,
             latency_ms: 0,
             message: err,
@@ -7295,7 +7958,7 @@ impl SessionManager {
         }
       }));
     }
-    let mut results = Vec::with_capacity(tasks.len());
+    let mut results = Vec::new();
     for task in tasks {
       if let Ok(item) = task.await {
         results.push(item);
@@ -7304,8 +7967,69 @@ impl SessionManager {
     Ok(results)
   }
 
+  /// 分配动作：recheck / share_temp / assign_node（force=确认抢占）。
+  pub async fn proxy_assignment_action(
+    &self,
+    app: &AppHandle,
+    action: &str,
+    raw_provider: Option<&str>,
+    raw_uuid: Option<&str>,
+    node_id: Option<&str>,
+    force: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    if action == "recheck" {
+      self.recheck_proxy_health(app, true).await;
+      return Ok(self.get_snapshot().await);
+    }
+    let provider_id = ProviderId::parse(raw_provider.unwrap_or_default())
+      .ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid =
+      normalize_uuid(raw_uuid.unwrap_or_default()).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .accounts
+      .iter()
+      .position(|a| a.provider_id == provider_id && a.uuid == uuid)
+      .ok_or_else(|| "未找到匹配的账号记录".to_string())?;
+    let pools = locked.store.proxy_pools.clone();
+    let health = locked.store.proxy_node_health.clone();
+    let notice = match action {
+      "share_temp" => {
+        let label = crate::proxy_pool::share_temporarily(
+          &mut locked.store.accounts,
+          &pools,
+          &health,
+          idx,
+          node_id,
+          now_ms(),
+        )?;
+        Some(format!("临时共用 {label} 已应用（若已有空闲健康节点会直接排他，之后恢复也会自动拆回）"))
+      }
+      "assign_node" => {
+        let node_id = node_id.ok_or_else(|| "请选择节点".to_string())?;
+        crate::proxy_pool::assign_specific(
+          &mut locked.store.accounts,
+          &pools,
+          idx,
+          node_id,
+          force,
+          now_ms(),
+        )?
+        .map(|alias| format!("已抢占该节点；「{alias}」已改用空闲节点或均衡共用"))
+      }
+      other => return Err(format!("未知的分配动作: {other}")),
+    };
+    Self::rebalance_locked(app, &mut locked, false)?;
+    if notice.is_some() {
+      locked.notice = notice;
+    }
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
   pub async fn check_accounts_proxy_health(
     &self,
+    app: &AppHandle,
     raw_provider: &str,
   ) -> Result<Vec<AccountProxyHealthResult>, String> {
     let provider_id =
@@ -7313,144 +8037,104 @@ impl SessionManager {
     let spec = resolve_provider(&provider_id)
       .ok_or_else(|| "未找到对应的服务配置".to_string())?;
     let entry_url = spec.info.entry_url;
-
-    let (accounts, pools) = {
+    self.recheck_proxy_health(app, false).await;
+    let store = {
       let locked = self.inner.lock().await;
-      let accs = locked
-        .store
-        .accounts
-        .iter()
-        .filter(|a| a.provider_id == provider_id)
-        .cloned()
-        .collect::<Vec<_>>();
-      (accs, locked.store.proxy_pools.clone())
+      locked.store.clone()
     };
-
-    let mut unique_proxies = HashSet::new();
-    for acc in &accounts {
-      if let Some(pid) = acc.proxy_pool_id.as_deref() {
-        if let Some(pool) = pools.iter().find(|p| p.id == pid) {
-          for p in &pool.proxies {
-            unique_proxies.insert(platform::resolve_proxy_url_template(
-              p,
-              acc.provider_id.as_str(),
-              &acc.uuid,
-              Some(&acc.alias),
-            ));
-          }
-          continue;
-        }
-      }
-      if let Some(p) = acc.proxy_url.as_deref() {
-        unique_proxies.insert(platform::resolve_proxy_url_template(
-          p,
-          acc.provider_id.as_str(),
-          &acc.uuid,
-          Some(&acc.alias),
-        ));
-      }
-    }
-
-    let mut tasks = Vec::with_capacity(unique_proxies.len());
-    for proxy in unique_proxies {
-      let target = entry_url.clone();
-      tasks.push(tokio::spawn(async move {
-        let res = match platform::test_account_proxy(&target, &proxy).await {
-          Ok(r) => (r.ok, Some(r.latency_ms), r.message),
-          Err(e) => (false, None, e),
-        };
-        (proxy, res)
-      }));
-    }
-
-    let mut result_map: HashMap<String, (bool, Option<u64>, String)> = HashMap::new();
-    for task in tasks {
-      if let Ok((proxy, res)) = task.await {
-        result_map.insert(proxy, res);
-      }
-    }
-
-    let mut out = Vec::with_capacity(accounts.len());
-    for acc in accounts {
-      if let Some(pid) = acc.proxy_pool_id.as_deref() {
-        if let Some(pool) = pools.iter().find(|p| p.id == pid) {
-          let mut best_ms: Option<u64> = None;
-          let mut ok_count = 0usize;
-          let mut first_err = None;
-          for p in &pool.proxies {
-            let resolved_p = platform::resolve_proxy_url_template(
-              p,
-              acc.provider_id.as_str(),
-              &acc.uuid,
-              Some(&acc.alias),
-            );
-            if let Some((ok, ms, msg)) = result_map.get(&resolved_p) {
-              if *ok {
-                ok_count += 1;
-                if let Some(m) = ms {
-                  best_ms = Some(best_ms.map_or(*m, |prev| prev.min(*m)));
+    let mut out = Vec::new();
+    for acc in store.accounts.iter().filter(|a| a.provider_id == provider_id) {
+      let mut result = AccountProxyHealthResult {
+        provider_id: acc.provider_id.clone(),
+        uuid: acc.uuid.clone(),
+        configured: true,
+        ok: false,
+        latency_ms: None,
+        message: String::new(),
+      };
+      if let Some(pool_id) = acc.proxy_pool_id.as_deref() {
+        match store.proxy_pools.iter().find(|p| p.id == pool_id) {
+          None => result.message = "绑定的代理池已不存在，已阻止直连".to_string(),
+          Some(pool) => match acc.proxy_pool_node_id.as_deref() {
+            None => result.message = format!("代理池「{}」无任何可用节点（待分配）", pool.name),
+            Some(node_id) => {
+              match crate::proxy_pool::pool_nodes(pool)
+                .into_iter()
+                .find(|n| n.node_id == node_id)
+              {
+                None => result.message = "分配的节点已失效".to_string(),
+                Some(node) => {
+                  let h = store
+                    .proxy_node_health
+                    .iter()
+                    .find(|h| h.fingerprint == node.fingerprint);
+                  let peers: Vec<&str> = if node.templated {
+                    Vec::new()
+                  } else {
+                    store
+                      .accounts
+                      .iter()
+                      .filter(|a| {
+                        !(a.provider_id == acc.provider_id && a.uuid == acc.uuid)
+                          && a.proxy_node_fingerprint.as_deref()
+                            == Some(node.fingerprint.as_str())
+                      })
+                      .map(|a| a.alias.as_str())
+                      .collect()
+                  };
+                  result.ok = h.is_some_and(|h| h.ok);
+                  result.latency_ms = h.and_then(|h| h.latency_ms);
+                  result.message = format!(
+                    "{}「{}」· {}{}{}",
+                    if node.templated {
+                      "模板会话节点"
+                    } else if peers.is_empty() {
+                      "排他节点"
+                    } else if acc.proxy_assignment_pinned {
+                      "原出口共用节点"
+                    } else {
+                      "临时共用节点"
+                    },
+                    pool.name,
+                    node.label,
+                    if peers.is_empty() {
+                      String::new()
+                    } else {
+                      format!(" · 与 {} 共用", peers.join("、"))
+                    },
+                    h.map(|h| format!(" · {}", h.message)).unwrap_or_default()
+                  );
                 }
-              } else if first_err.is_none() {
-                first_err = Some(msg.clone());
               }
             }
-          }
-          let ok = ok_count > 0;
-          let message = if ok {
-            format!(
-              "代理池「{}」可用 ({}/{} 节点 · {}ms)",
-              pool.name,
-              ok_count,
-              pool.proxies.len(),
-              best_ms.unwrap_or(0)
-            )
-          } else {
-            format!(
-              "代理池「{}」全部节点不可用：{}",
-              pool.name,
-              first_err.unwrap_or_else(|| "连接失败".to_string())
-            )
-          };
-          out.push(AccountProxyHealthResult {
-            provider_id: acc.provider_id,
-            uuid: acc.uuid,
-            configured: true,
-            ok,
-            latency_ms: best_ms,
-            message,
-          });
-          continue;
+          },
         }
-      }
-      if let Some(raw_proxy) = acc.proxy_url.as_deref() {
-        let resolved_single = platform::resolve_proxy_url_template(
-          raw_proxy,
-          acc.provider_id.as_str(),
-          &acc.uuid,
-          Some(&acc.alias),
-        );
-        let (ok, latency_ms, message) = result_map
-          .get(&resolved_single)
-          .cloned()
-          .unwrap_or((false, None, "未检测到代理状态".to_string()));
-        out.push(AccountProxyHealthResult {
-          provider_id: acc.provider_id,
-          uuid: acc.uuid,
-          configured: true,
-          ok,
-          latency_ms,
-          message,
-        });
+      } else if acc.proxy_url.is_some() {
+        match Self::resolve_account_effective_proxy(&store, acc) {
+          Ok(Some(url)) => {
+            let raw = platform::format_account_proxy(&url);
+            match platform::test_account_proxy(&entry_url, &raw).await {
+              Ok(r) => {
+                result.ok = r.ok;
+                result.latency_ms = Some(r.latency_ms);
+                result.message = r.message;
+              }
+              Err(err) => result.message = err,
+            }
+          }
+          Ok(None) => {
+            result.configured = false;
+            result.ok = true;
+            result.message = "未配置独立代理（使用系统网络）".to_string();
+          }
+          Err(err) => result.message = err,
+        }
       } else {
-        out.push(AccountProxyHealthResult {
-          provider_id: acc.provider_id,
-          uuid: acc.uuid,
-          configured: false,
-          ok: true,
-          latency_ms: None,
-          message: "未配置独立代理（使用系统网络）".to_string(),
-        });
+        result.configured = false;
+        result.ok = true;
+        result.message = "未配置独立代理（使用系统网络）".to_string();
       }
+      out.push(result);
     }
     Ok(out)
   }
@@ -8153,7 +8837,8 @@ impl SessionManager {
         .position(|a| a.provider_id == provider_id && a.uuid == uuid)
         .ok_or_else(|| "账号归属核对失败，未找到该账号".to_string())?;
 
-      locked.store.accounts.remove(idx);
+      let removed = locked.store.accounts.remove(idx);
+      crate::proxy_bridge::remove_account_route(&Self::account_route_key(&removed));
       for group in &mut locked.store.group_chats {
         group
           .members
@@ -8791,6 +9476,7 @@ impl SessionManager {
     key: AccountKey,
     emit_notice: bool,
   ) -> Result<ManagerSnapshot, String> {
+    let _proxy_guard = self.acquire_proxy_group_lock(&key).await;
     let proxy_url = {
       let locked = self.inner.lock().await;
       let acc = locked
@@ -10748,7 +11434,7 @@ impl SessionManager {
         if let Some(active_key) = locked.active_slot.as_ref().map(|s| s.account_key.clone()) {
           Self::evict_same_proxy_group_warm_entries(app, &mut locked, &active_key);
         } else {
-          let mut seen_groups: HashSet<(ProviderId, String)> = HashSet::new();
+          let mut seen_groups: HashSet<String> = HashSet::new();
           let needs_auth_members = Self::group_needs_auth_members(&locked);
           let mut entries: Vec<(AccountKey, u64)> = locked
             .warm_pool
@@ -11132,7 +11818,7 @@ impl SessionManager {
     include_proxy: bool,
     account_keys: Option<&[String]>,
   ) -> Result<(crate::sync_bundle::SyncBundlePayload, usize), String> {
-    let (accounts, group_chats, external_agents, direct_chats, deleted_group_tombstones) = {
+    let (accounts, group_chats, external_agents, direct_chats, deleted_group_tombstones, proxy_pools, deleted_proxy_pool_tombstones) = {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("存在 UUID 归属冲突，请先处理冲突后再导出".to_string());
@@ -11175,6 +11861,10 @@ impl SessionManager {
           if !include_proxy {
             cloned.proxy_url = None;
             cloned.proxy_pool_id = None;
+            cloned.proxy_pool_node_id = None;
+            cloned.proxy_node_fingerprint = None;
+            cloned.proxy_assignment_shared = false;
+            cloned.proxy_assignment_pinned = false;
           }
           // MP4 动态头像只存本机，不进入同步包，避免包体膨胀。
           if cloned
@@ -11246,12 +11936,27 @@ impl SessionManager {
       } else {
         locked.store.deleted_group_tombstones.clone()
       };
+      let subset = accounts.len() < total_count;
+      let (proxy_pools, deleted_proxy_pool_tombstones) = if !include_proxy {
+        (Vec::new(), Vec::new())
+      } else if subset {
+        let referenced: HashSet<String> =
+          accounts.iter().filter_map(|a| a.proxy_pool_id.clone()).collect();
+        (
+          locked.store.proxy_pools.iter().filter(|p| referenced.contains(&p.id)).cloned().collect(),
+          Vec::new(),
+        )
+      } else {
+        (locked.store.proxy_pools.clone(), locked.store.deleted_proxy_pool_tombstones.clone())
+      };
       (
         accounts,
         group_chats,
         locked.store.external_agents.clone(),
         direct_chats,
         deleted_group_tombstones,
+        proxy_pools,
+        deleted_proxy_pool_tombstones,
       )
     };
 
@@ -11356,6 +12061,8 @@ impl SessionManager {
       external_agents,
       direct_chats,
       deleted_group_tombstones,
+      proxy_pools,
+      deleted_proxy_pool_tombstones,
     };
     crate::sync_bundle::trim_sync_payload_data_media(&mut payload);
     Ok((payload, cookie_account_count))
@@ -11404,6 +12111,26 @@ impl SessionManager {
         payload.deleted_group_tombstones,
         now_ms(),
       );
+      if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
+        let mut incoming_pools = payload.proxy_pools;
+        for pool in &mut incoming_pools {
+          pool.proxies = pool
+            .proxies
+            .iter()
+            .filter_map(|raw| {
+              platform::parse_account_proxy(raw).ok().flatten().map(|u| platform::format_account_proxy(&u))
+            })
+            .take(200)
+            .collect();
+          pool.timezone = pool.timezone.as_deref().and_then(|t| platform::parse_account_timezone(t).ok().flatten());
+        }
+        incoming_pools.retain(|p| !p.id.trim().is_empty() && !p.proxies.is_empty());
+        let mut pools = std::mem::take(&mut locked.store.proxy_pools);
+        let mut tombs = std::mem::take(&mut locked.store.deleted_proxy_pool_tombstones);
+        crate::proxy_pool::merge_proxy_pools(&mut pools, &mut tombs, incoming_pools, payload.deleted_proxy_pool_tombstones);
+        locked.store.proxy_pools = pools;
+        locked.store.deleted_proxy_pool_tombstones = tombs;
+      }
       let local_auth_updated: HashMap<String, u64> = locked
         .store
         .accounts
@@ -11444,8 +12171,7 @@ impl SessionManager {
         } else {
           None
         };
-        // hybrid 同步包不含代理池本身：incoming 的池 id 只有本地恰好有同 id 的池才认，
-        // 悬空 id 一律当没有（已有账号保持本地现状，新账号清掉）。
+        // 池本体已先合并；悬空 id 仍当没有（已有账号保持本地现状）。
         let pool_id_valid = if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
           incoming
             .proxy_pool_id
@@ -11480,9 +12206,18 @@ impl SessionManager {
             if pool_id_valid.is_some() {
               existing.proxy_pool_id = pool_id_valid;
               existing.proxy_url = None;
+              existing.proxy_pool_node_id = incoming.proxy_pool_node_id.clone();
+              existing.proxy_node_fingerprint = incoming.proxy_node_fingerprint.clone();
+              existing.proxy_assignment_shared = incoming.proxy_assignment_shared;
+              existing.proxy_assignment_pinned = incoming.proxy_assignment_pinned;
+              existing.proxy_assigned_at_ms = incoming.proxy_assigned_at_ms;
             } else if proxy_valid.is_some() {
               existing.proxy_url = proxy_valid;
               existing.proxy_pool_id = None;
+              existing.proxy_pool_node_id = None;
+              existing.proxy_node_fingerprint = None;
+              existing.proxy_assignment_shared = false;
+              existing.proxy_assignment_pinned = false;
             }
             // 两边都没有有效代理时不动本地：保持「不传播删除代理」的现状。
             if (existing.proxy_url.clone(), existing.proxy_pool_id.clone()) != prev_proxy_state {
@@ -11514,10 +12249,18 @@ impl SessionManager {
             } else {
               rec.proxy_url = proxy_valid;
               rec.proxy_pool_id = None;
+              rec.proxy_pool_node_id = None;
+              rec.proxy_node_fingerprint = None;
+              rec.proxy_assignment_shared = false;
+              rec.proxy_assignment_pinned = false;
             }
           } else {
             rec.proxy_url = None;
             rec.proxy_pool_id = None;
+            rec.proxy_pool_node_id = None;
+            rec.proxy_node_fingerprint = None;
+            rec.proxy_assignment_shared = false;
+            rec.proxy_assignment_pinned = false;
           }
           rec.timezone = tz_valid;
           rec.auth_state = AuthState::Unknown;
@@ -11735,6 +12478,24 @@ impl SessionManager {
         if let Some(entry) = locked.warm_pool.remove(key) {
           Self::close_warm_entry(app, entry);
         }
+      }
+      if include_proxy {
+        // 墓碑删掉的池明确解绑；然后排他/均衡共用确定性收敛
+        //（冲突按 assigned_at+账号键，本机健康只影响已知坏释放与否，
+        //  这里不释放坏节点以免双机健康差异来回跳，周期探测再纠偏）。
+        let tomb_ids: HashSet<String> = locked.store.deleted_proxy_pool_tombstones.iter().map(|t| t.pool_id.clone()).collect();
+        let live_ids: HashSet<String> = locked.store.proxy_pools.iter().map(|p| p.id.clone()).collect();
+        for acc in &mut locked.store.accounts {
+          if acc.proxy_pool_id.as_ref().is_some_and(|id| tomb_ids.contains(id) && !live_ids.contains(id)) {
+            acc.proxy_pool_id = None;
+            acc.proxy_pool_node_id = None;
+            acc.proxy_node_fingerprint = None;
+            acc.proxy_assignment_shared = false;
+            acc.proxy_assignment_pinned = false;
+            crate::proxy_bridge::remove_account_route(&Self::account_route_key(acc));
+          }
+        }
+        let _ = Self::rebalance_locked(app, &mut locked, false);
       }
       save_store_atomic(&locked.store_path, &locked.store)?;
     }
@@ -12743,11 +13504,20 @@ impl SessionManager {
           locked.prewarm_failed.clear();
         }
         let active_key = locked.active_slot.as_ref().map(|s| s.account_key.clone());
-        locked
-          .warm_pool
-          .iter()
-          .filter(|(k, _)| force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
-          .map(|(k, v)| (k.clone(), v.webview_label.clone(), v.view_instance_id))
+        // 同节点同平台探针不并发：每组只探一个（活动优先）。
+        let mut seen_groups = HashSet::new();
+        let mut keys: Vec<AccountKey> = locked.warm_pool.keys().cloned().collect();
+        keys.sort_by_key(|k| active_key.as_ref() != Some(k));
+        keys
+          .into_iter()
+          .filter(|k| force || !isolate_same_proxy || active_key.as_ref() == Some(k))
+          .filter(|k| !isolate_same_proxy || seen_groups.insert(Self::proxy_group_for_key(&locked, k)))
+          .filter_map(|k| {
+            locked
+              .warm_pool
+              .get(&k)
+              .map(|v| (k, v.webview_label.clone(), v.view_instance_id))
+          })
           .collect::<Vec<_>>()
       };
 
@@ -12925,6 +13695,22 @@ impl SessionManager {
       }
     }
 
+    // 下次打开前先拆临时共用：目标号此时还不是活动页，有空闲健康
+    // 节点就迁回排他（旧 warm 页会随分配变化关闭），不中途硬切。
+    {
+      let mut locked = self.inner.lock().await;
+      let needs_rebalance = locked.store.accounts.iter().any(|a| {
+        a.provider_id == key.provider_id
+          && a.uuid == key.uuid
+          && a.proxy_pool_id.is_some()
+          && (a.proxy_pool_node_id.is_none()
+            || (a.proxy_assignment_shared && !a.proxy_assignment_pinned))
+      });
+      if needs_rebalance {
+        let _ = Self::rebalance_locked_if_changed(app, &mut locked, true);
+      }
+    }
+
     let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
     let needs_lw_probe = {
@@ -13044,6 +13830,9 @@ impl SessionManager {
           locked.prewarm_failed.remove(&key);
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
           if Self::uses_native_direct_stage(&acc) {
+            if locked.store.settings.isolate_same_proxy_keep_alive {
+              Self::evict_same_proxy_group_warm_entries(app, &mut locked, &key);
+            }
             if let Some(entry) = locked.warm_pool.remove(&key) {
               Self::close_warm_entry(app, entry);
             }
@@ -14925,8 +15714,8 @@ impl SessionManager {
           None
         } else {
           let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
-          let occupied_proxy_groups: HashSet<(ProviderId, String)> = if isolate_same_proxy {
-            let mut set: HashSet<(ProviderId, String)> = locked
+          let occupied_proxy_groups: HashSet<String> = if isolate_same_proxy {
+            let mut set: HashSet<String> = locked
               .warm_pool
               .keys()
               .map(|k| Self::proxy_group_for_key(&locked, k))
@@ -14953,7 +15742,7 @@ impl SessionManager {
               && !locked.store.pending_cleanup.contains(&k)
               && !locked.prewarm_failed.contains(&k)
               && (!isolate_same_proxy
-                || !occupied_proxy_groups.contains(&Self::normalized_proxy_group(a)))
+                || !occupied_proxy_groups.contains(&Self::normalized_proxy_group(&locked.store, a)))
           };
           locked
             .store
@@ -15107,28 +15896,20 @@ impl SessionManager {
       .timezone
       .as_deref()
       .map(platform::build_timezone_override_init_js);
-    let resolved_mobile_proxy = account
-      .proxy_pool_id
-      .as_deref()
-      .or(account.proxy_url.as_deref())
-      .and_then(|_| {
-        let guard_res = self.inner.try_lock();
-        guard_res.ok().and_then(|locked| {
-          Self::resolve_account_effective_proxy(&locked.store, &account)
-            .ok()
-            .flatten()
-            .map(|u| platform::format_account_proxy(&u))
-        })
-      })
-      .or_else(|| {
-        account
-          .proxy_url
-          .as_deref()
-          .and_then(|raw| platform::parse_account_proxy(raw).ok().flatten())
-          .map(|parsed| crate::proxy_bridge::resolve_local_http_proxy(&parsed).ok())
-          .flatten()
-          .map(|u| platform::format_account_proxy(&u))
-      });
+    // 移动端同样 fail-closed：配了池/代理却解析失败就报错，绝不静默直连。
+    let resolved_mobile_proxy = if account.proxy_pool_id.is_some() || account.proxy_url.is_some() {
+      let mut locked = self.inner.lock().await;
+      match Self::resolve_account_effective_proxy(&locked.store, &account) {
+        Ok(url) => url.map(|u| platform::format_account_proxy(&u)),
+        Err(err) => {
+          locked.active_slot = None;
+          locked.notice = Some(err);
+          return Ok(Self::snapshot_from_locked(&locked));
+        }
+      }
+    } else {
+      None
+    };
     let payload = crate::platform::mobile::OpenMobileAccountPayload {
       provider_id: account.provider_id.as_str().to_string(),
       provider_name: spec.info.short_name,
@@ -19749,7 +20530,7 @@ impl SessionManager {
         pid,
         alias,
         cookie_header.len(),
-        proxy.as_ref().map(|u| u.as_str())
+        proxy.as_ref().map(|u| crate::proxy_pool::redact_proxy_url(u.as_str()))
       );
       if pid.is_hark() {
         let sess = crate::protocol_hark::check_session(proxy.as_ref(), &cookie_header).await;
@@ -19819,6 +20600,9 @@ impl SessionManager {
         return GroupMemberTurnOutcome::Failed;
       }
     };
+
+    // 同节点同平台群聊回合串行（协议与网页都算），避免共用出口并发。
+    let _proxy_guard = self.acquire_proxy_group_lock(member_key).await;
 
     match transport {
       ResolvedMemberTransport::WebView { .. } => {
@@ -21161,6 +21945,11 @@ mod tests {
       auto_alias: false,
       proxy_url: None,
       proxy_pool_id: None,
+      proxy_pool_node_id: None,
+      proxy_node_fingerprint: None,
+      proxy_assignment_shared: false,
+      proxy_assignment_pinned: false,
+      proxy_assigned_at_ms: 0,
       timezone: None,
       avatar_url: None,
       custom_avatar_url: None,
@@ -21202,6 +21991,8 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      proxy_node_health: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
@@ -21295,6 +22086,8 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      proxy_node_health: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
@@ -21531,6 +22324,8 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      proxy_node_health: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
@@ -22571,6 +23366,8 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      proxy_node_health: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
@@ -22709,6 +23506,8 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      proxy_node_health: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-existing-proxy-migration"
+description = "Enables the preview_existing_proxy_migration command without any pre-configured scope."
+commands.allow = ["preview_existing_proxy_migration"]
+
+[[permission]]
+identifier = "deny-preview-existing-proxy-migration"
+description = "Denies the preview_existing_proxy_migration command without any pre-configured scope."
+commands.deny = ["preview_existing_proxy_migration"]

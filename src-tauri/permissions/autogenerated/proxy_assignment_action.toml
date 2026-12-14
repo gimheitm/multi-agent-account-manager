@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-proxy-assignment-action"
+description = "Enables the proxy_assignment_action command without any pre-configured scope."
+commands.allow = ["proxy_assignment_action"]
+
+[[permission]]
+identifier = "deny-proxy-assignment-action"
+description = "Denies the proxy_assignment_action command without any pre-configured scope."
+commands.deny = ["proxy_assignment_action"]

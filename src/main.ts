@@ -9,6 +9,7 @@ import type {
   DirectChatRecord,
   DirectUploadAttachment,
   DownloadNoticeEvent,
+  ExistingProxyMigrationPreview,
   ExternalAgentKind,
   ExternalAgentRecord,
   ExportSyncBundleResponse,
@@ -65,6 +66,7 @@ const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
 ];
 
 type ProxyPoolNodeTestResult = {
+  nodeId?: string;
   proxy: string;
   ok: boolean;
   latencyMs: number;
@@ -100,10 +102,63 @@ async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
     if (modal.kind === "none") {
       rerenderPreservingScroll();
     }
-  } catch {
+  } catch (err) {
+    console.warn("代理健康检测失败", err);
   } finally {
     proxyHealthInFlight = false;
   }
+}
+
+
+function redactProxyLabel(raw: string | null | undefined): string {
+  if (!raw) return "";
+  try {
+    const url = new URL(raw.replace(/\{[^}]+\}/g, "session"));
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    return "代理节点";
+  }
+}
+
+function proxyNodeHealthText(state: ManagerSnapshot, fingerprint: string): string {
+  const health = (state.proxyNodeHealth ?? []).find((h) => h.fingerprint === fingerprint);
+  if (!health) return "未探测";
+  if (health.ok) return health.latencyMs != null ? `健康 ${health.latencyMs}ms` : "健康";
+  if (health.cooldownUntilMs > Date.now()) {
+    return `冷却至 ${new Date(health.cooldownUntilMs).toLocaleTimeString()}${health.message ? ` · ${health.message}` : ""}`;
+  }
+  return "冷却已到期，待复查";
+}
+
+/// 账号实际出口一句话：排他/临时共用（与谁）/原出口钉住/待分配/悬空。
+function accountProxySummary(state: ManagerSnapshot, acc: AccountRecord): string {
+  if (!acc.proxyPoolId) {
+    return acc.proxyUrl ? `独立代理 ${redactProxyLabel(acc.proxyUrl)}` : "直连网络";
+  }
+  const pool = (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId);
+  if (!pool) return "代理池已不存在（已阻止直连）";
+  const node = (state.proxyPoolNodes ?? []).find(
+    (n) => n.poolId === pool.id && n.nodeId === acc.proxyPoolNodeId
+  );
+  if (!node) return `池「${pool.name}」· 无可用节点（待分配，不直连）`;
+  const health = proxyNodeHealthText(state, node.fingerprint);
+  if (node.templated) return `池「${pool.name}」· 模板会话 ${node.label} · ${health}`;
+  const peers = state.accounts.filter(
+    (a) =>
+      !(a.providerId === acc.providerId && a.uuid === acc.uuid) &&
+      a.proxyNodeFingerprint === node.fingerprint
+  );
+  const kind = peers.length === 0
+    ? acc.proxyAssignmentPinned
+      ? "原出口排他（钉住）"
+      : "排他"
+    : acc.proxyAssignmentShared
+      ? acc.proxyAssignmentPinned
+        ? "原出口共用（钉住）"
+        : "临时共用"
+      : "排他主号";
+  const peerText = peers.length > 0 ? ` · 与 ${peers.map((a) => a.alias).join("、")} 共用` : "";
+  return `池「${pool.name}」· ${kind} ${node.label}${peerText} · ${health}`;
 }
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
@@ -124,6 +179,9 @@ type ModalMode =
       testResults?: ProxyPoolNodeTestResult[];
       saving?: boolean;
       error?: string;
+      migrationPreview?: ExistingProxyMigrationPreview | null;
+      migrationNameDraft?: string;
+      pendingForce?: { providerId: ProviderId; uuid: string; nodeId: string; message: string } | null;
     }
   | {
       kind: "group";
@@ -2225,7 +2283,12 @@ async function callCommand(
         modal.kind === "group-knowledge") ||
       ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
         modal.kind === "external-agents") ||
-      (cmd === "update_app_settings" && modal.kind === "settings")
+      (cmd === "update_app_settings" && modal.kind === "settings") ||
+      ((cmd === "save_proxy_pool" ||
+        cmd === "delete_proxy_pool" ||
+        cmd === "proxy_assignment_action" ||
+        cmd === "migrate_existing_proxies_to_pool") &&
+        modal.kind === "proxy-pool")
     ) {
       modal.error = String(err);
     } else if (snapshot) {
@@ -2803,10 +2866,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${supportsProxy ? `
           <div class="setting-field">
             <div class="setting-field-head">
-              <span class="modal-desc">多账号独立代理池（路由器模式）</span>
+              <span class="modal-desc">手动代理池（排他优先）</span>
               <button id="settings-open-proxy-pool-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>管理代理池 (${(state.proxyPools ?? []).length})</button>
             </div>
-            <div class="modal-hint">也可在账号列表顶部工具栏直接点击「代理池」，支持 HTTP / SOCKS5（含账密）与故障自动切换。</div>
+            <div class="modal-hint">也可在账号列表顶部工具栏直接点击「代理池」，支持 HTTP / HTTPS / SOCKS5（含账密）、现有独立代理收池与故障切换。</div>
           </div>
           ` : ""}
           ${!isMobile ? `
@@ -3339,10 +3402,92 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const editing = Boolean(ppModal.poolId);
     const poolAccounts = state.accounts;
     const providerMap = new Map(state.providers.map((p) => [p.id, p.shortName]));
+    const migration = ppModal.migrationPreview;
+    const hasIndependent = state.accounts.some((a) => !a.proxyPoolId && a.proxyUrl);
+    const migrationHtml =
+      hasIndependent || migration
+        ? `<div class="pool-assignment-panel">
+            <div class="pool-label-row">
+              <span class="modal-desc">把现有独立代理收进池（每号钉回原节点，不打乱出口）</span>
+              <button id="pool-migration-preview-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${migration ? "重新预览" : "预览收池"}</button>
+            </div>
+            ${
+              migration
+                ? `<div class="modal-hint">${migration.accountCount} 个账号 → ${migration.nodeCount} 个去重节点；${migration.sharedAccountCount} 个账号原本就与他人共用（现状保留并标注），${migration.templatedAccountCount} 个模板会话；跳过空代理 ${migration.skippedEmpty}、已绑池 ${migration.skippedBound}。各账号时区不动，初始不探测不再平衡。</div>
+                  ${
+                    migration.invalidAccounts.length > 0
+                      ? `<div class="update-error-box" role="alert">独立代理地址无效，整单不会执行：${escapeHtml(migration.invalidAccounts.join("、"))}</div>`
+                      : ""
+                  }
+                  <div class="pool-assignment-list">
+                    ${migration.rows
+                      .map(
+                        (row) => `<div class="pool-assignment-row">
+                          <span class="pool-acc-tag">${escapeHtml(providerMap.get(row.providerId) ?? row.providerId)}</span>
+                          <span class="pool-assignment-name">${escapeHtml(row.alias)}</span>
+                          <span class="pool-assignment-status">${escapeHtml(row.nodeLabel)}${row.templated ? " · 模板会话" : row.sharedWith.length > 0 ? ` · 原出口共用（钉住）· 与 ${escapeHtml(row.sharedWith.join("、"))} 共用` : " · 原出口排他（钉住）"}${row.timezone ? ` · 时区 ${escapeHtml(row.timezone)}` : ""}</span>
+                        </div>`
+                      )
+                      .join("")}
+                  </div>
+                  <div class="pool-assignment-actions">
+                    <input id="pool-migration-name-input" class="modal-input" maxlength="40" value="${escapeHtml(ppModal.migrationNameDraft ?? "现有独立代理")}" ${saving ? "disabled" : ""} />
+                    <button id="pool-migration-confirm-btn" class="btn primary" type="button" ${saving || migration.accountCount === 0 || migration.invalidAccounts.length > 0 ? "disabled" : ""}>确认收池</button>
+                  </div>`
+                : `<div class="modal-hint">先预览逐号原节点、共用与时区，确认后才建池；空代理和已绑池账号不碰。</div>`
+            }
+          </div>`
+        : "";
+    const savedPool = ppModal.poolId ? pools.find((p) => p.id === ppModal.poolId) : undefined;
+    const savedNodes = savedPool
+      ? (state.proxyPoolNodes ?? []).filter((n) => n.poolId === savedPool.id)
+      : [];
+    const boundAccounts = savedPool
+      ? state.accounts.filter((a) => a.proxyPoolId === savedPool.id)
+      : [];
+    const assignmentHtml = savedPool
+      ? `<div class="pool-assignment-panel">
+          <div class="pool-label-row">
+            <span class="modal-desc">实际分配（排他优先；无空闲时临时共用负载最少的健康节点）</span>
+            <button id="pool-recheck-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>重新探测并分配</button>
+          </div>
+          ${
+            ppModal.pendingForce
+              ? `<div class="update-error-box" role="alert">${escapeHtml(ppModal.pendingForce.message)} <button id="pool-force-assign-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>确认抢占</button></div>`
+              : ""
+          }
+          <div class="pool-assignment-list">
+            ${
+              boundAccounts.length === 0
+                ? `<div class="modal-hint">暂无已绑定账号；保存绑定后再看实际分配。</div>`
+                : boundAccounts
+                    .map(
+                      (acc) => `<div class="pool-assignment-row" data-assignment-provider="${escapeHtml(acc.providerId)}" data-assignment-uuid="${escapeHtml(acc.uuid)}">
+                        <span class="pool-acc-tag">${escapeHtml(providerMap.get(acc.providerId) ?? acc.providerId)}</span>
+                        <span class="pool-assignment-name">${escapeHtml(acc.alias)}</span>
+                        <span class="pool-assignment-status">${escapeHtml(accountProxySummary(state, acc))}</span>
+                        <select class="modal-input pool-assignment-select" data-assignment-node ${saving || savedNodes.length === 0 ? "disabled" : ""}>
+                          ${savedNodes
+                            .map(
+                              (node) =>
+                                `<option value="${escapeHtml(node.nodeId)}" ${acc.proxyPoolNodeId === node.nodeId ? "selected" : ""}>${escapeHtml(node.label)}${node.templated ? "（模板）" : ""} · ${escapeHtml(proxyNodeHealthText(state, node.fingerprint))}</option>`
+                            )
+                            .join("")}
+                        </select>
+                        <button class="mini-btn" data-assignment-action="assign_node" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""}>改派</button>
+                        <button class="mini-btn" data-assignment-action="share_temp" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""}>临时共用所选</button>
+                      </div>`
+                    )
+                    .join("")
+            }
+          </div>
+          <div class="modal-hint">同节点同平台只保活当前账号；活动页不中途迁走，空闲或下次打开时再拆回排他。全池都坏才报错，永不直连。指纹按协议+服务器+端口+凭据识别，同服务器不同账密、不同域名同 IP 或多节点同出口 IP 无法保证出口唯一。</div>
+        </div>`
+      : "";
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card proxy-pool-modal">
-          <div class="modal-title">路由器代理池（多对多绑定）</div>
+          <div class="modal-title">手动代理池（排他优先）</div>
           <div class="pool-tabs-row">
             ${pools
               .map(
@@ -3420,9 +3565,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         .join("")
                 }
               </div>
-              <div class="modal-hint">支持端口区间与 Resin 粘性会话模板：用户名可用 <code>{account}</code>（自动派生为 <code>平台.账号ID</code>）、<code>{provider}</code>、<code>{short_uuid}</code>、<code>{alias}</code>。故障时自动切换池内节点，全部不可用时拦截保护不走直连。</div>
+              <div class="modal-hint">支持端口区间与 Resin 粘性会话模板：用户名可用 <code>{account}</code>（自动派生为 <code>平台.账号ID</code>）、<code>{provider}</code>、<code>{short_uuid}</code>、<code>{alias}</code>。账号改绑时池里有它原代理会优先钉回原节点；故障先找空闲健康节点，无空闲自动临时共用负载最少的健康节点，全部不可用才拦截报错不走直连。</div>
             </div>
           </div>
+          ${migrationHtml}
+          ${assignmentHtml}
           ${ppModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(ppModal.error)}</div>` : ""}
           <div class="modal-footer">
             ${editing ? `<button id="pool-delete-btn" class="btn danger-outline left-action" type="button" ${saving ? "disabled" : ""}>删除此池</button>` : ""}
@@ -3509,26 +3656,23 @@ function renderAccountRowHtml(
     !isMobile && idx < 9
       ? `<span class="shortcut-pill" title="快捷切号">${isMac ? "⌘" : "^"}${idx + 1}</span>`
       : "";
-  const boundPool = acc.proxyPoolId
-    ? (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId)
-    : undefined;
-  const hasConfiguredProxy = Boolean(boundPool || acc.proxyUrl);
+  const hasConfiguredProxy = Boolean(acc.proxyPoolId || acc.proxyUrl);
   const health = proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
   let proxyBadgeHtml = "";
   if (supportsProxy) {
     if (!hasConfiguredProxy) {
       proxyBadgeHtml = `<span class="proxy-status-icon is-system" title="未配置独立代理（使用系统网络）">${ICON_PROXY_STATUS}</span>`;
     } else if (!health) {
-      const label = boundPool ? `代理池「${boundPool.name}」检测中…` : `独立代理检测中… (${acc.proxyUrl})`;
+      const label = `${accountProxySummary(state, acc)} · 检测中…`;
       proxyBadgeHtml = `<span class="proxy-status-icon is-pending" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     } else if (health.ok) {
       const msText = typeof health.latencyMs === "number" ? `${health.latencyMs}ms` : "已连通";
-      const label = boundPool
-        ? `${health.message}`
-        : `代理正常 · ${msText} (${acc.proxyUrl})`;
+      const label = acc.proxyPoolId
+        ? health.message
+        : `代理正常 · ${msText} (${redactProxyLabel(acc.proxyUrl)})`;
       proxyBadgeHtml = `<span class="proxy-status-icon is-ok" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     } else {
-      const label = boundPool ? health.message : `代理异常 · ${health.message} (${acc.proxyUrl})`;
+      const label = acc.proxyPoolId ? health.message : `代理异常 · ${health.message} (${redactProxyLabel(acc.proxyUrl)})`;
       proxyBadgeHtml = `<span class="proxy-status-icon is-err" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     }
   }
@@ -4244,7 +4388,7 @@ function renderMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): st
           }
           ${
             showPoolTool
-              ? `<button id="proxy-pool-btn" class="toolbar-chip" type="button" title="为一批账号配置路由器式代理池"><span>代理池${poolCount > 0 ? ` (${poolCount})` : ""}</span></button>`
+              ? `<button id="proxy-pool-btn" class="toolbar-chip" type="button" title="手动代理池：排他优先，无空闲临时共用"><span>代理池${poolCount > 0 ? ` (${poolCount})` : ""}</span></button>`
               : ""
           }
         </div>
@@ -4725,12 +4869,8 @@ function renderNativeDirectStageCard(
   isModal: boolean
 ): string {
   const cookieInfo = formatCookieExpiry(acc, true);
-  const boundPool = acc.proxyPoolId
-    ? (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId)
-    : undefined;
-  const effectiveProxy = boundPool
-    ? `代理池：${boundPool.name}`
-    : acc.proxyUrl ?? "";
+  const effectiveProxy =
+    acc.proxyPoolId || acc.proxyUrl ? accountProxySummary(state, acc) : "";
   const authBadge = `<span class="direct-proto-pill ok">轻量协议模式</span>`;
 
   const headerAvatarUrl = resolveStillAvatarUrl(acc);
@@ -4903,7 +5043,6 @@ function renderDesktopDetailDrawer(
   if (!acc) return "";
   const prov = state.providers.find((p) => p.id === acc.providerId);
   const cookieExp = formatCookieExpiry(acc);
-  const poolName = (state.proxyPools ?? []).find((pl) => pl.id === acc.proxyPoolId)?.name;
   const pinId = `acc:${acc.providerId}:${acc.uuid}`;
   const lightweight = usesNativeDirectStage(acc);
   const presence = resolveAccountPresence(state, acc);
@@ -4928,7 +5067,7 @@ function renderDesktopDetailDrawer(
 
         <div class="wx-drawer-section-title">网络与环境隔离</div>
         <div class="wx-drawer-card">
-          <div class="wx-drawer-kv"><span>代理路由</span><strong>${escapeHtml(poolName ? `池 · ${poolName}` : acc.proxyUrl || "直连网络")}</strong></div>
+          <div class="wx-drawer-kv"><span>代理路由</span><strong>${escapeHtml(accountProxySummary(state, acc))}</strong></div>
           <div class="wx-drawer-kv"><span>伪装时区</span><strong>${escapeHtml(acc.timezone || "跟随系统")}</strong></div>
         </div>
 
@@ -4984,8 +5123,8 @@ function renderDesktopStageArea(
     const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
     const quotaState = resolveQuotaState(activeAcc);
     const presence = resolveAccountPresence(state, activeAcc);
-    const poolName = (state.proxyPools ?? []).find((pl) => pl.id === activeAcc.proxyPoolId)?.name;
-    const routeLabel = poolName ? `代理池: ${poolName}` : activeAcc.proxyUrl ? "独立代理" : "";
+    const routeLabel =
+      activeAcc.proxyPoolId || activeAcc.proxyUrl ? accountProxySummary(state, activeAcc) : "";
     const supportsLightweight =
       (activeAcc.providerId === "hark" || activeAcc.providerId === "muse") &&
       (activeAcc.authState === "authenticated" || Boolean(activeAcc.lightweightChat));
@@ -8249,6 +8388,135 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
 
+
+    document.querySelector("#pool-migration-preview-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "proxy-pool" || modal.saving) return;
+      modal.saving = true;
+      modal.error = undefined;
+      render();
+      try {
+        const preview = await invoke<ExistingProxyMigrationPreview>(
+          "preview_existing_proxy_migration"
+        );
+        if (modal.kind === "proxy-pool") {
+          modal.migrationPreview = preview;
+          modal.migrationNameDraft = modal.migrationNameDraft ?? "现有独立代理";
+        }
+      } catch (err) {
+        if (modal.kind === "proxy-pool") modal.error = String(err);
+      } finally {
+        if (modal.kind === "proxy-pool") {
+          modal.saving = false;
+          render();
+        }
+      }
+    });
+    document
+      .querySelector<HTMLInputElement>("#pool-migration-name-input")
+      ?.addEventListener("input", (e) => {
+        if (modal.kind === "proxy-pool") {
+          modal.migrationNameDraft = (e.currentTarget as HTMLInputElement).value;
+        }
+      });
+    document.querySelector("#pool-migration-confirm-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "proxy-pool" || modal.saving || !modal.migrationPreview) return;
+      const beforeIds = new Set((state.proxyPools ?? []).map((p) => p.id));
+      modal.saving = true;
+      modal.error = undefined;
+      render();
+      try {
+        snapshot = await invoke<ManagerSnapshot>("migrate_existing_proxies_to_pool", {
+          name: modal.migrationNameDraft?.trim() || "现有独立代理",
+        });
+        syncViewModeFromSnapshot(snapshot);
+        const created = (snapshot.proxyPools ?? []).find((p) => !beforeIds.has(p.id));
+        if (modal.kind === "proxy-pool" && created) {
+          modal.poolId = created.id;
+          modal.nameDraft = created.name;
+          modal.proxiesDraft = created.proxies.join("\n");
+          modal.timezoneDraft = created.timezone ?? "";
+          modal.selectedAccounts = snapshot.accounts
+            .filter((a) => a.proxyPoolId === created.id)
+            .map((a) => ({ providerId: a.providerId, uuid: a.uuid }));
+          modal.migrationPreview = null;
+          modal.pendingForce = null;
+        }
+      } catch (err) {
+        if (modal.kind === "proxy-pool") modal.error = String(err);
+      } finally {
+        if (modal.kind === "proxy-pool") {
+          modal.saving = false;
+          render();
+        }
+      }
+    });
+
+    const runProxyAssignment = async (
+      action: string,
+      providerId: ProviderId | null,
+      uuid: string | null,
+      nodeId: string | null,
+      force: boolean
+    ) => {
+      if (modal.kind !== "proxy-pool" || modal.saving) return;
+      modal.saving = true;
+      modal.error = undefined;
+      render();
+      try {
+        snapshot = await invoke<ManagerSnapshot>("proxy_assignment_action", {
+          action,
+          providerId,
+          uuid,
+          nodeId,
+          force,
+        });
+        syncViewModeFromSnapshot(snapshot);
+        if (modal.kind === "proxy-pool") modal.pendingForce = null;
+      } catch (err) {
+        if (modal.kind === "proxy-pool") {
+          const message = String(err);
+          if (action === "assign_node" && !force && providerId && uuid && nodeId && message.includes("排他占用")) {
+            modal.pendingForce = { providerId, uuid, nodeId, message };
+          } else {
+            modal.error = message;
+          }
+        }
+      } finally {
+        if (modal.kind === "proxy-pool") {
+          modal.saving = false;
+          render();
+        }
+      }
+    };
+    document.querySelector("#pool-recheck-btn")?.addEventListener("click", async () => {
+      await runProxyAssignment("recheck", null, null, null, false);
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-assignment-action]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const row = btn.closest<HTMLElement>("[data-assignment-uuid]");
+        const select = row?.querySelector<HTMLSelectElement>("[data-assignment-node]");
+        if (!row || !select) return;
+        await runProxyAssignment(
+          btn.dataset.assignmentAction ?? "",
+          (row.dataset.assignmentProvider as ProviderId) || provider.id,
+          row.dataset.assignmentUuid ?? "",
+          select.value,
+          false
+        );
+      });
+    });
+    document.querySelector("#pool-force-assign-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "proxy-pool" || !modal.pendingForce) return;
+      const pending = modal.pendingForce;
+      await runProxyAssignment(
+        "assign_node",
+        pending.providerId,
+        pending.uuid,
+        pending.nodeId,
+        true
+      );
+    });
+
     document.querySelector("#pool-delete-btn")?.addEventListener("click", async () => {
       if (modal.kind !== "proxy-pool" || !modal.poolId || modal.saving) return;
       modal.saving = true;
@@ -9153,6 +9421,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const res = await invoke<ProxyTestResult>("test_account_proxy", {
         providerId: pid,
         proxyUrl: currentModal.proxyDraft.trim(),
+        uuid: currentModal.kind === "rename" ? currentModal.account.uuid : null,
       });
       if (modal === currentModal) {
         currentModal.proxyTestResult = res;

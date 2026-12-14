@@ -76,6 +76,13 @@
     "allow-update-webdav-auto-sync",
     "allow-get-browser-bridge-status",
     "allow-update-browser-bridge-config",
-    "allow-open-browser-extension-dir"
+    "allow-open-browser-extension-dir",
+    "allow-save-proxy-pool",
+    "allow-delete-proxy-pool",
+    "allow-test-proxy-pool",
+    "allow-check-accounts-proxy-health",
+    "allow-proxy-assignment-action",
+    "allow-preview-existing-proxy-migration",
+    "allow-migrate-existing-proxies-to-pool"
   ]
 }

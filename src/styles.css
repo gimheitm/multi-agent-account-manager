@@ -5480,6 +5480,64 @@ body,
   border: 1px solid var(--border);
 }
 
+.pool-assignment-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+}
+
+.pool-assignment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.pool-assignment-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: var(--list-bg);
+  font-size: 12px;
+}
+
+.pool-assignment-name {
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.pool-assignment-status {
+  flex: 1 1 220px;
+  min-width: 0;
+  color: var(--text-sub);
+  overflow-wrap: anywhere;
+}
+
+.pool-assignment-select {
+  width: auto;
+  max-width: 230px;
+  padding: 5px 7px;
+  font-size: 11.5px;
+}
+
+.pool-assignment-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.pool-assignment-actions .modal-input {
+  flex: 1;
+}
+
 .mobile-im-shell {
   padding-bottom: 0;
   background: var(--stage-bg);

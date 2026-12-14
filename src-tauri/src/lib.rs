@@ -7,6 +7,7 @@ mod protocol_hark;
 mod protocol_muse;
 mod providers;
 mod proxy_bridge;
+mod proxy_pool;
 mod session_manager;
 mod site_adapters;
 mod storage;
@@ -699,11 +700,14 @@ async fn test_account_proxy(
   webview: tauri::Webview,
   provider_id: String,
   proxy_url: String,
+  uuid: Option<String>,
 ) -> Result<ProxyTestResult, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以测试代理连接".to_string());
   }
-  mgr.test_account_proxy(&provider_id, &proxy_url).await
+  mgr
+    .test_account_proxy(&provider_id, &proxy_url, uuid.as_deref())
+    .await
 }
 
 #[tauri::command]
@@ -753,6 +757,7 @@ async fn test_proxy_pool(
 
 #[tauri::command]
 async fn check_accounts_proxy_health(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   provider_id: String,
@@ -760,7 +765,56 @@ async fn check_accounts_proxy_health(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以检测代理延迟".to_string());
   }
-  mgr.check_accounts_proxy_health(&provider_id).await
+  mgr.check_accounts_proxy_health(&app, &provider_id).await
+}
+
+#[tauri::command]
+async fn proxy_assignment_action(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  action: String,
+  provider_id: Option<String>,
+  uuid: Option<String>,
+  node_id: Option<String>,
+  force: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以调整代理分配".to_string());
+  }
+  mgr
+    .proxy_assignment_action(
+      &app,
+      &action,
+      provider_id.as_deref(),
+      uuid.as_deref(),
+      node_id.as_deref(),
+      force,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn preview_existing_proxy_migration(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<session_manager::ExistingProxyMigrationPreview, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以预览代理收池".to_string());
+  }
+  Ok(mgr.preview_existing_proxy_migration().await)
+}
+
+#[tauri::command]
+async fn migrate_existing_proxies_to_pool(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  name: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以把独立代理收进池".to_string());
+  }
+  mgr.migrate_existing_proxies_to_pool(name.as_deref()).await
 }
 
 #[tauri::command]
@@ -1678,6 +1732,9 @@ pub fn run() {
       delete_proxy_pool,
       test_proxy_pool,
       check_accounts_proxy_health,
+      proxy_assignment_action,
+      preview_existing_proxy_migration,
+      migrate_existing_proxies_to_pool,
       copy_account_cookie,
       import_account_cookies,
       reopen_hark_browser_login,

@@ -369,12 +369,52 @@ pub fn parse_account_proxy(raw: &str) -> Result<Option<url::Url>, String> {
   if !SUPPORTS_ACCOUNT_PROXY {
     return Err("当前平台不支持账号代理".to_string());
   }
-  let invalid = || "请输入有效的代理地址（http:// 或 socks5://，支持 user:pass@主机:端口）".to_string();
+  let invalid = || "请输入有效的代理地址（http://、https:// 或 socks5://，支持 user:pass@主机:端口）".to_string();
   if raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
     return Err(invalid());
   }
+  let scheme_alias_owned;
+  let raw = if raw
+    .get(..10)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socket5://"))
+  {
+    scheme_alias_owned = format!("socks5://{}", &raw[10..]);
+    scheme_alias_owned.as_str()
+  } else if raw
+    .get(..8)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks://"))
+  {
+    scheme_alias_owned = format!("socks5://{}", &raw[8..]);
+    scheme_alias_owned.as_str()
+  } else {
+    raw
+  };
+  let normalized_owned;
+  let raw = if !raw.contains("://") {
+    if !raw.contains('@') && !raw.starts_with('[') {
+      let parts: Vec<&str> = raw.split(':').collect();
+      if parts.len() == 4
+        && !parts[0].is_empty()
+        && !parts[1].is_empty()
+        && parts[1].bytes().all(|b| b.is_ascii_digit())
+        && !parts[2].is_empty()
+        && !parts[3].is_empty()
+      {
+        normalized_owned = format!("http://{}:{}@{}:{}", parts[2], parts[3], parts[0], parts[1]);
+      } else {
+        normalized_owned = format!("http://{raw}");
+      }
+    } else {
+      normalized_owned = format!("http://{raw}");
+    }
+    normalized_owned.as_str()
+  } else {
+    raw
+  };
   let scheme_len = if raw.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://")) {
     7
+  } else if raw.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://")) {
+    8
   } else if raw.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5://")) {
     9
   } else if raw.get(..10).is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5h://")) {
@@ -399,7 +439,7 @@ pub fn parse_account_proxy(raw: &str) -> Result<Option<url::Url>, String> {
     return Err(invalid());
   }
   let parsed = url::Url::parse(raw).map_err(|_| invalid())?;
-  if !matches!(parsed.scheme(), "http" | "socks5" | "socks5h")
+  if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
     || parsed.host().is_none()
     || !parsed.port_or_known_default().is_some_and(|port| port != 0)
     || !matches!(parsed.path(), "" | "/")
@@ -484,6 +524,7 @@ fn unescape_template_braces(s: &str) -> String {
 #[allow(dead_code)]
 pub fn format_account_proxy(proxy: &url::Url) -> String {
   let scheme = match proxy.scheme() {
+    "https" => "https",
     "socks5" | "socks5h" => "socks5",
     _ => "http",
   };
@@ -2996,6 +3037,14 @@ pub struct ProxyTestResult {
   pub target_host: String,
   pub used_proxy: bool,
   pub message: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit_ip: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit_location: Option<String>,
+}
+
+pub fn new_reqwest_client_builder() -> reqwest::ClientBuilder {
+  reqwest::Client::builder()
 }
 
 /// 代理探测状态分类（上游 v0.4.1）：连通不等于可用。200/204/206/3xx/401/404 等
@@ -3023,7 +3072,7 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     .to_string();
   let used_proxy = proxy_opt.is_some();
 
-  let mut builder = reqwest::Client::builder()
+  let mut builder = new_reqwest_client_builder()
     .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
     .connect_timeout(std::time::Duration::from_secs(4))
     .timeout(std::time::Duration::from_secs(6))
@@ -3112,7 +3161,9 @@ where
         target_host,
         used_proxy,
         message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
-      });
+        exit_ip: None,
+        exit_location: None,
+          });
     }
   };
 
@@ -3139,7 +3190,9 @@ where
       target_host,
       used_proxy,
       message: format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）"),
-    });
+      exit_ip: None,
+      exit_location: None,
+      });
   }
 
   let warm_start = std::time::Instant::now();
@@ -3164,7 +3217,9 @@ where
         message: format!(
           "{prefix} · {target_host} · 延迟 {latency_ms}ms（首连 {cold_ms}ms · HTTP {warm_code}）"
         ),
-      });
+        exit_ip: None,
+        exit_location: None,
+          });
     }
   }
 
@@ -3176,7 +3231,207 @@ where
     target_host: target_host.clone(),
     used_proxy,
     message: format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code})"),
+    exit_ip: None,
+    exit_location: None,
   })
+}
+
+const PROXY_LATENCY_PROBE_PRIMARY: &str = "http://www.gstatic.com/generate_204";
+const PROXY_LATENCY_PROBE_FALLBACK: &str = "http://cp.cloudflare.com/generate_204";
+
+async fn probe_generate_204(
+  client: &reqwest::Client,
+  url: &str,
+  used_proxy: bool,
+) -> (ProxyTestResult, bool) {
+  let prefix = if used_proxy { "代理连通" } else { "系统网络连通" };
+  let err_prefix = if used_proxy { "代理不可用" } else { "连接失败" };
+  let target_host = url::Url::parse(url)
+    .ok()
+    .and_then(|u| u.host_str().map(str::to_string))
+    .unwrap_or_else(|| "generate_204".to_string());
+
+  let start = std::time::Instant::now();
+  let cold_res = client.get(url).send().await;
+  let cold_ms = start.elapsed().as_millis() as u64;
+
+  let resp = match cold_res {
+    Ok(r) => r,
+    Err(err) => {
+      let should_fallback = err.is_timeout() || (err.is_connect() && cold_ms >= 300);
+      let reason = if err.is_timeout() {
+        "连接超时".to_string()
+      } else if err.is_connect() {
+        if used_proxy {
+          "无法连接到代理或代理握手失败".to_string()
+        } else {
+          "无法连接到测速服务器".to_string()
+        }
+      } else {
+        format!("请求失败: {}", err.without_url())
+      };
+      return (
+        ProxyTestResult {
+          ok: false,
+          latency_ms: cold_ms,
+          status_code: None,
+          target_host,
+          used_proxy,
+          message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
+          exit_ip: None,
+          exit_location: None,
+              },
+        should_fallback,
+      );
+    }
+  };
+
+  let code = resp.status().as_u16();
+  let _ = resp.bytes().await;
+  if let Err(reason) = classify_proxy_probe_status(code) {
+    let should_fallback = code != 407;
+    return (
+      ProxyTestResult {
+        ok: false,
+        latency_ms: cold_ms,
+        status_code: Some(code),
+        target_host,
+        used_proxy,
+        message: format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）"),
+        exit_ip: None,
+        exit_location: None,
+          },
+      should_fallback,
+    );
+  }
+
+  let warm_start = std::time::Instant::now();
+  let warm_res = client.get(url).send().await;
+  let warm_ms = warm_start.elapsed().as_millis() as u64;
+
+  if let Ok(warm_resp) = warm_res {
+    let warm_code = warm_resp.status().as_u16();
+    let _ = warm_resp.bytes().await;
+    if classify_proxy_probe_status(warm_code).is_ok() {
+      let latency_ms = warm_ms.max(1);
+      return (
+        ProxyTestResult {
+          ok: true,
+          latency_ms,
+          status_code: Some(warm_code),
+          target_host,
+          used_proxy,
+          message: format!("{prefix} · 延迟 {latency_ms}ms（首连 {cold_ms}ms）"),
+          exit_ip: None,
+          exit_location: None,
+              },
+        false,
+      );
+    }
+  }
+
+  let latency_ms = cold_ms.max(1);
+  (
+    ProxyTestResult {
+      ok: true,
+      latency_ms,
+      status_code: Some(code),
+      target_host,
+      used_proxy,
+      message: format!("{prefix} · 首连 {latency_ms}ms (HTTP {code})"),
+      exit_ip: None,
+      exit_location: None,
+      },
+    false,
+  )
+}
+
+pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult, String> {
+  let proxy_opt = parse_account_proxy(raw_proxy)?;
+  let used_proxy = proxy_opt.is_some();
+
+  let mut builder = new_reqwest_client_builder()
+    .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
+    .connect_timeout(std::time::Duration::from_secs(3))
+    .timeout(std::time::Duration::from_secs(5))
+    .pool_max_idle_per_host(1)
+    .redirect(reqwest::redirect::Policy::none());
+
+  if let Some(ref proxy_url) = proxy_opt {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
+    let proxy = reqwest::Proxy::all(effective.as_str())
+      .map_err(|e| format!("构造代理客户端失败: {e}"))?;
+    builder = builder.proxy(proxy);
+  }
+
+  let client = builder
+    .build()
+    .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
+
+  let (primary_res, should_fallback) =
+    probe_generate_204(&client, PROXY_LATENCY_PROBE_PRIMARY, used_proxy).await;
+  if primary_res.ok || !should_fallback {
+    return Ok(primary_res);
+  }
+
+  let (fallback_res, _) =
+    probe_generate_204(&client, PROXY_LATENCY_PROBE_FALLBACK, used_proxy).await;
+  Ok(fallback_res)
+}
+
+pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>)> {
+  let proxy_opt = parse_account_proxy(raw_proxy).ok()?;
+  let mut builder = new_reqwest_client_builder()
+    .user_agent("curl/8.7.1")
+    .connect_timeout(std::time::Duration::from_secs(3))
+    .timeout(std::time::Duration::from_millis(3500))
+    .redirect(reqwest::redirect::Policy::none());
+  if let Some(ref proxy_url) = proxy_opt {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
+    let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
+    builder = builder.proxy(proxy);
+  }
+  let client = builder.build().ok()?;
+
+  if let Ok(resp) = client.get("https://ipinfo.io/json").send().await {
+    if resp.status().is_success() {
+      if let Ok(val) = resp.json::<serde_json::Value>().await {
+        if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+          let country = val.get("country").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+          let city = val.get("city").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+          let loc = match (country.is_empty(), city.is_empty()) {
+            (false, false) => Some(format!("{country} · {city}")),
+            (false, true) => Some(country.to_string()),
+            (true, false) => Some(city.to_string()),
+            (true, true) => None,
+          };
+          return Some((ip.to_string(), loc));
+        }
+      }
+    }
+  }
+
+  let mut fallback_builder = new_reqwest_client_builder()
+    .user_agent("curl/8.7.1")
+    .connect_timeout(std::time::Duration::from_secs(3))
+    .timeout(std::time::Duration::from_secs(3))
+    .redirect(reqwest::redirect::Policy::none());
+  if let Some(ref proxy_url) = proxy_opt {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
+    let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
+    fallback_builder = fallback_builder.proxy(proxy);
+  }
+  let fallback_client = fallback_builder.build().ok()?;
+  if let Ok(resp) = fallback_client.get("https://api.ipify.org?format=json").send().await {
+    if resp.status().is_success() {
+      if let Ok(val) = resp.json::<serde_json::Value>().await {
+        if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+          return Some((ip.to_string(), None));
+        }
+      }
+    }
+  }
+  None
 }
 
 #[cfg(mobile)]

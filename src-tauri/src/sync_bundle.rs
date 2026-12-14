@@ -2,7 +2,8 @@ use crate::platform::ImportedCookieSpec;
 use crate::storage::{
   chat_message_activity_ms, group_chat_activity_ms, now_ms, sanitize_group_media,
   sanitize_group_tombstones, AccountRecord, DirectChatRecord, ExternalAgentRecord,
-  GroupChatMessage, GroupChatRecord, GroupDeletionTombstone, GroupReplyStatus,
+  GroupChatMessage, GroupChatRecord, GroupDeletionTombstone, GroupReplyStatus, ProxyPool,
+  ProxyPoolTombstone,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -54,6 +55,12 @@ pub struct SyncBundlePayload {
   /// 按账号子集导出的包不带墓碑，子集分享不该删接收方的群。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub deleted_group_tombstones: Vec<GroupDeletionTombstone>,
+  /// 手动代理池本体 + 删池墓碑：仅“包含代理”时带；子集只带被引用池
+  /// 且不带墓碑。分配在账号字段里随包走，健康不随包（本机状态）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub proxy_pools: Vec<ProxyPool>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deleted_proxy_pool_tombstones: Vec<ProxyPoolTombstone>,
 }
 
 /// 同步包内嵌 data URL 媒体总量上限：加密包 16MiB 上限下明文约 12MB，
@@ -86,6 +93,8 @@ pub fn sync_payload_fingerprint(payload: &SyncBundlePayload) -> String {
     }
     specs.sort_by(|a, b| (&a.domain, &a.path, &a.name).cmp(&(&b.domain, &b.path, &b.name)));
   }
+  normalized.proxy_pools.sort_by(|a, b| a.id.cmp(&b.id));
+  normalized.deleted_proxy_pool_tombstones.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
   let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
   let digest = Sha256::digest(&bytes);
   digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -1611,6 +1620,11 @@ mod tests {
         auto_alias: false,
         proxy_url: None,
         proxy_pool_id: None,
+        proxy_pool_node_id: None,
+        proxy_node_fingerprint: None,
+        proxy_assignment_shared: false,
+        proxy_assignment_pinned: false,
+        proxy_assigned_at_ms: 0,
         timezone: Some("America/New_York".to_string()),
         avatar_url: None,
         custom_avatar_url: None,
@@ -1628,6 +1642,8 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       deleted_group_tombstones: Vec::new(),
+      proxy_pools: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
@@ -1666,6 +1682,8 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       deleted_group_tombstones: Vec::new(),
+      proxy_pools: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
     };
     let mut later = base.clone();
     later.exported_at_ms = 999;
@@ -1875,6 +1893,8 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       deleted_group_tombstones: Vec::new(),
+      proxy_pools: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
     };
     base.group_chats[0].messages =
       vec![test_msg("m1", 100, GroupReplyStatus::Queued, "", 100)];
@@ -1937,6 +1957,8 @@ mod tests {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       deleted_group_tombstones: Vec::new(),
+      proxy_pools: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
     };
     trim_sync_payload_data_media(&mut payload);
     assert_eq!(payload.group_chats[0].messages[1].media.len(), 1);

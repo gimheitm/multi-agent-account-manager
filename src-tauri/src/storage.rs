@@ -267,6 +267,34 @@ pub struct ProxyPool {
   pub proxies: Vec<String>,
   #[serde(default)]
   pub timezone: Option<String>,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+/// 节点健康（按全局指纹，本机状态，不同步）：冷却到期后周期重探。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyNodeHealth {
+  pub fingerprint: String,
+  #[serde(default)]
+  pub ok: bool,
+  #[serde(default)]
+  pub latency_ms: Option<u64>,
+  #[serde(default)]
+  pub checked_at_ms: u64,
+  #[serde(default)]
+  pub cooldown_until_ms: u64,
+  #[serde(default)]
+  pub message: String,
+}
+
+/// 删池墓碑：WebDAV/同步包传播删除，防止对端旧池复活。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyPoolTombstone {
+  pub pool_id: String,
+  #[serde(default)]
+  pub deleted_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +310,21 @@ pub struct AccountRecord {
   pub proxy_url: Option<String>,
   #[serde(default)]
   pub proxy_pool_id: Option<String>,
+  /// 排他分配的节点 id（manual:<指纹前缀>）；None=待分配。
+  #[serde(default)]
+  pub proxy_pool_node_id: Option<String>,
+  /// 分配节点的全局稳定指纹（跨池排他与保活分组的真相）。
+  #[serde(default)]
+  pub proxy_node_fingerprint: Option<String>,
+  /// true=共用分配（不占排他名额；自动共用有空闲健康节点时拆回排他）。
+  #[serde(default)]
+  pub proxy_assignment_shared: bool,
+  /// true=原出口/手工钉住：均衡与空闲拆分不挪走，只有节点失效或
+  /// 健康探测确认不可用时才 failover。迁移收池靠它保证出口不被打乱。
+  #[serde(default)]
+  pub proxy_assignment_pinned: bool,
+  #[serde(default)]
+  pub proxy_assigned_at_ms: u64,
   #[serde(default)]
   pub timezone: Option<String>,
   #[serde(default)]
@@ -557,6 +600,10 @@ pub struct AccountsStoreFile {
   pub direct_chats: Vec<DirectChatRecord>,
   #[serde(default)]
   pub proxy_pools: Vec<ProxyPool>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub proxy_node_health: Vec<ProxyNodeHealth>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deleted_proxy_pool_tombstones: Vec<ProxyPoolTombstone>,
   #[serde(default)]
   pub settings: AppSettings,
 }
@@ -573,6 +620,8 @@ impl Default for AccountsStoreFile {
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      proxy_node_health: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
       settings: AppSettings::default(),
     }
   }
@@ -946,6 +995,40 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+      let opt_str = |camel: &str, snake: &str| {
+        item_obj
+          .get(camel)
+          .or_else(|| item_obj.get(snake))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string)
+      };
+      let proxy_pool_node_id = if proxy_pool_id.is_some() {
+        opt_str("proxyPoolNodeId", "proxy_pool_node_id")
+      } else {
+        None
+      };
+      let proxy_node_fingerprint = if proxy_pool_node_id.is_some() {
+        opt_str("proxyNodeFingerprint", "proxy_node_fingerprint")
+      } else {
+        None
+      };
+      let proxy_assignment_shared = proxy_pool_node_id.is_some()
+        && item_obj
+          .get("proxyAssignmentShared")
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false);
+      let proxy_assignment_pinned = proxy_pool_node_id.is_some()
+        && item_obj
+          .get("proxyAssignmentPinned")
+          .or_else(|| item_obj.get("proxy_assignment_pinned"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false);
+      let proxy_assigned_at_ms = item_obj
+        .get("proxyAssignedAtMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
 
       accounts.push(AccountRecord {
         provider_id,
@@ -955,6 +1038,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         auto_alias,
         proxy_url,
         proxy_pool_id,
+        proxy_pool_node_id,
+        proxy_node_fingerprint,
+        proxy_assignment_shared,
+        proxy_assignment_pinned,
+        proxy_assigned_at_ms,
         timezone,
         avatar_url,
         custom_avatar_url,
@@ -1750,11 +1838,35 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     dirty = true;
   }
 
-  let proxy_pools = root
+  // 逐元素容错：一个畸形池只丢它自己，不能整组消失。悬空绑定保留，
+  // 解析层 fail-closed + UI 明示，绝不静默改直连。
+  let mut proxy_pools: Vec<ProxyPool> = Vec::new();
+  if let Some(arr) = root
     .get("proxyPools")
     .or_else(|| root.get("proxy_pools"))
-    .and_then(|v| serde_json::from_value::<Vec<ProxyPool>>(v.clone()).ok())
-    .unwrap_or_default();
+    .and_then(|v| v.as_array())
+  {
+    for item in arr {
+      match serde_json::from_value::<ProxyPool>(item.clone()) {
+        Ok(pool)
+          if !pool.id.trim().is_empty()
+            && !proxy_pools.iter().any(|p: &ProxyPool| p.id == pool.id) =>
+        {
+          proxy_pools.push(pool)
+        }
+        _ => dirty = true,
+      }
+    }
+  }
+  let parse_list = |key: &str| root.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+  let proxy_node_health = parse_list("proxyNodeHealth")
+    .iter()
+    .filter_map(|i| serde_json::from_value::<ProxyNodeHealth>(i.clone()).ok())
+    .collect::<Vec<_>>();
+  let deleted_proxy_pool_tombstones = parse_list("deletedProxyPoolTombstones")
+    .iter()
+    .filter_map(|i| serde_json::from_value::<ProxyPoolTombstone>(i.clone()).ok())
+    .collect::<Vec<_>>();
 
   Ok((
     AccountsStoreFile {
@@ -1767,6 +1879,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       external_agents,
       direct_chats,
       proxy_pools,
+      proxy_node_health,
+      deleted_proxy_pool_tombstones,
       settings,
     },
     dirty,
