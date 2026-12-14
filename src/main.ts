@@ -601,6 +601,10 @@ let desktopLeftPaneAnimation: DesktopLeftPaneAnimation | null = null;
 let desktopLeftPaneAnimationSeq = 0;
 let desktopLeftPaneAnimationRaf: number | null = null;
 let pendingDesktopBackendWidth: { width: number; settle: boolean } | null = null;
+// Last clean title-bar click, for our own double-click detection. The
+// browser's ev.detail also counts two fast clicks in different spots (and
+// used to fire once per nested drag layer), so it must not drive maximize.
+let titleBarLastClick: { at: number; x: number; y: number } | null = null;
 
 function saveDesktopLeftPaneLayout(): void {
   try {
@@ -5139,7 +5143,7 @@ function renderDesktopStageArea(
     return `
       <main class="wx-stage wx-stage-webview">
         <header class="wx-stage-header${activeAcc.providerId === "hark" ? " is-hark" : ""}" data-wx-drag="1">
-          <div class="wx-stage-title-wrap" data-wx-drag="1">
+          <div class="wx-stage-title-wrap">
             ${renderDesktopPaneToggleGroup()}
             <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
             <span class="wx-stage-title">${escapeHtml(activeAcc.alias)}</span>
@@ -6796,7 +6800,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   );
 
-  // 顶栏/舞台头拖拽（data-wx-drag）：单击拖动窗口，双击最大化/还原。v0.4.0 原样。
+  // 顶栏/舞台头拖拽（data-wx-drag，只有一层）：按住移动超过阈值才进原生
+  // 拖拽，轻点什么都不做——最大化时轻点不会被原生拖拽还原成小窗，松手后
+  // 也没有迟到的拖拽请求能把窗口带走。双击自己判定：两次干净单击、间隔
+  // 短、位置基本相同才算，只 toggle 一次；快速点不同位置或点完拖动都不算。
   document.querySelectorAll<HTMLElement>("[data-wx-drag]").forEach((el) => {
     el.addEventListener("mousedown", (ev) => {
       if (isMobilePlatform(state.platform) || ev.button !== 0 || modal.kind !== "none") return;
@@ -6808,11 +6815,46 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ) {
         return;
       }
-      if (ev.detail === 2) {
+      ev.stopPropagation();
+      const startX = ev.screenX;
+      const startY = ev.screenY;
+      const startedAt = performance.now();
+      const last = titleBarLastClick;
+      titleBarLastClick = null;
+      if (
+        last &&
+        startedAt - last.at <= 400 &&
+        Math.hypot(startX - last.x, startY - last.y) <= 6
+      ) {
         void invoke("window_control", { action: "toggle_maximize" }).catch(() => {});
-      } else {
-        void invoke("window_control", { action: "start_dragging" }).catch(() => {});
+        return;
       }
+      let dragStarted = false;
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove, true);
+        window.removeEventListener("mouseup", onUp, true);
+        window.removeEventListener("blur", onUp);
+      };
+      const onMove = (mv: MouseEvent) => {
+        if ((mv.buttons & 1) === 0) {
+          cleanup();
+          return;
+        }
+        if (Math.hypot(mv.screenX - startX, mv.screenY - startY) < 5) return;
+        dragStarted = true;
+        cleanup();
+        void invoke("window_control", { action: "start_dragging" }).catch(() => {});
+      };
+      const onUp = () => {
+        cleanup();
+        // Only a short, movement-free press can be half of a double-click.
+        if (!dragStarted && performance.now() - startedAt <= 500) {
+          titleBarLastClick = { at: performance.now(), x: startX, y: startY };
+        }
+      };
+      window.addEventListener("mousemove", onMove, true);
+      window.addEventListener("mouseup", onUp, true);
+      window.addEventListener("blur", onUp);
     });
   });
 

@@ -745,13 +745,47 @@ const POPUP_TOPBAR_INIT_JS: &str = r#"(() => {
         // 挂在 html 上：body 是带 transform 的滚动盒，顶栏放进去会被裁剪/偏移。
         (document.documentElement || document.body).appendChild(bar);
         setTitle(bar);
+        // Same rules as the main title bar: a plain click does nothing
+        // (no native drag, so a maximized popup is not restored by a tap
+        // and no late drag can carry it off-screen); dragging starts only
+        // after ~5px with the button still down; double-click is two clean
+        // clicks in quick succession at basically the same spot, once.
+        var lastBarClick = null;
         bar.addEventListener('mousedown', function (e) {
+          if (e.button !== 0) return;
           if (e.target && e.target.closest && e.target.closest('button')) return;
-          if (e.button === 0) callWin('start_dragging');
-        });
-        bar.addEventListener('dblclick', function (e) {
-          if (e.target && e.target.closest && e.target.closest('button')) return;
-          callWin('toggle_maximize');
+          e.stopPropagation();
+          var startX = e.screenX, startY = e.screenY;
+          var startedAt = Date.now();
+          var last = lastBarClick;
+          lastBarClick = null;
+          if (last && startedAt - last.at <= 400 &&
+              Math.hypot(startX - last.x, startY - last.y) <= 6) {
+            callWin('toggle_maximize');
+            return;
+          }
+          var dragStarted = false;
+          var cleanup = function () {
+            window.removeEventListener('mousemove', onMove, true);
+            window.removeEventListener('mouseup', onUp, true);
+            window.removeEventListener('blur', onUp);
+          };
+          var onMove = function (mv) {
+            if ((mv.buttons & 1) === 0) { cleanup(); return; }
+            if (Math.hypot(mv.screenX - startX, mv.screenY - startY) < 5) return;
+            dragStarted = true;
+            cleanup();
+            callWin('start_dragging');
+          };
+          var onUp = function () {
+            cleanup();
+            if (!dragStarted && Date.now() - startedAt <= 500) {
+              lastBarClick = { at: Date.now(), x: startX, y: startY };
+            }
+          };
+          window.addEventListener('mousemove', onMove, true);
+          window.addEventListener('mouseup', onUp, true);
+          window.addEventListener('blur', onUp);
         });
         try {
           var titleEl = document.querySelector('title');
@@ -5852,14 +5886,16 @@ impl SessionManager {
     let Some(win) = app.get_window("main") else {
       return;
     };
+    // Minimized or (almost) off-screen counts as "needs showing", never as
+    // "hide it": visible+focused alone used to strand a window that a late
+    // native drag had carried off-screen — the tray could not bring it back.
     let visible = win.is_visible().unwrap_or(false);
     let focused = win.is_focused().unwrap_or(false);
-    if visible && focused {
+    let minimized = win.is_minimized().unwrap_or(false);
+    if visible && focused && !minimized && !crate::main_window_geometry_bad(app, &win) {
       let _ = win.hide();
     } else {
-      let _ = win.unminimize();
-      let _ = win.show();
-      let _ = win.set_focus();
+      crate::show_main_window_recovered(app, &win);
     }
   }
 

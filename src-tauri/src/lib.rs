@@ -116,44 +116,212 @@ fn window_state_now_ms() -> u64 {
     .unwrap_or(0)
 }
 
+
+/// (x, y, width, height); units are whatever the caller is consistent in
+/// (logical for the persisted record, physical for the live window).
+#[cfg(desktop)]
+type WindowRect = (f64, f64, f64, f64);
+
+#[cfg(desktop)]
+fn rect_intersection(a: WindowRect, b: WindowRect) -> (f64, f64) {
+  let w = (a.0 + a.2).min(b.0 + b.2) - a.0.max(b.0);
+  let h = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
+  (w.max(0.0), h.max(0.0))
+}
+
+#[cfg(desktop)]
+fn monitor_work_rect(m: &tauri::Monitor, logical: bool) -> Option<WindowRect> {
+  let scale = if logical { m.scale_factor() } else { 1.0 };
+  if !(scale > 0.0) || !scale.is_finite() {
+    return None;
+  }
+  let area = m.work_area();
+  Some((
+    area.position.x as f64 / scale,
+    area.position.y as f64 / scale,
+    area.size.width as f64 / scale,
+    area.size.height as f64 / scale,
+  ))
+}
+
+/// True when the live main window is not usefully on any monitor: bad
+/// coordinates (e.g. -32000 left behind by a stray drag), an implausibly
+/// small frame, or almost no overlap with any work area. Maximized and
+/// minimized windows are never "bad" here — a maximized window is on
+/// screen by construction, and a minimized one legitimately reports
+/// (-32000, -32000) until it is restored.
+#[cfg(desktop)]
+pub(crate) fn main_window_geometry_bad(app: &AppHandle, win: &tauri::Window) -> bool {
+  if win.is_maximized().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
+    return false;
+  }
+  let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
+    return false;
+  };
+  let rect = (
+    pos.x as f64,
+    pos.y as f64,
+    size.width as f64,
+    size.height as f64,
+  );
+  if rect.2 < 400.0 || rect.3 < 300.0 {
+    return true;
+  }
+  let Ok(monitors) = app.available_monitors() else {
+    return false;
+  };
+  if monitors.is_empty() {
+    return false;
+  }
+  !monitors.iter().any(|m| {
+    monitor_work_rect(m, false).is_some_and(|work| {
+      let (w, h) = rect_intersection(rect, work);
+      w >= 100.0 && h >= 40.0
+    })
+  })
+}
+
+#[cfg(desktop)]
+fn reset_main_window_geometry(app: &AppHandle, win: &tauri::Window) {
+  let monitor = app
+    .primary_monitor()
+    .ok()
+    .flatten()
+    .or_else(|| app.available_monitors().ok().and_then(|m| m.into_iter().next()));
+  let Some(monitor) = monitor else {
+    return;
+  };
+  let Some(work) = monitor_work_rect(&monitor, false) else {
+    return;
+  };
+  let scale = monitor.scale_factor();
+  let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+  // Default size, shrunk to fit a small work area, centered on it.
+  let width = (DEFAULT_WINDOW_WIDTH * scale).min(work.2).max(1.0);
+  let height = (DEFAULT_WINDOW_HEIGHT * scale).min(work.3).max(1.0);
+  let _ = win.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
+  let _ = win.set_position(tauri::PhysicalPosition::new(
+    (work.0 + (work.2 - width) / 2.0) as i32,
+    (work.1 + (work.3 - height) / 2.0) as i32,
+  ));
+}
+
+/// Tray / shortcut "show": always ends with a window the user can see and
+/// grab. Unminimize, repair bad geometry (default size centered on the
+/// primary monitor; maximized is left alone), then show and focus.
+#[cfg(desktop)]
+pub(crate) fn show_main_window_recovered(app: &AppHandle, win: &tauri::Window) {
+  let was_minimized = win.is_minimized().unwrap_or(false);
+  let _ = win.unminimize();
+  if !was_minimized && main_window_geometry_bad(app, win) {
+    reset_main_window_geometry(app, win);
+  }
+  let _ = win.show();
+  let _ = win.set_focus();
+  if was_minimized {
+    // tao applies unminimize asynchronously off the event-loop thread, so
+    // the frame still read (-32000, -32000) above and could not be judged.
+    // Recheck once it has landed; a normally restored window is untouched.
+    let app = app.clone();
+    let win = win.clone();
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+      if win.is_visible().unwrap_or(false)
+        && !win.is_minimized().unwrap_or(false)
+        && main_window_geometry_bad(&app, &win)
+      {
+        reset_main_window_geometry(&app, &win);
+        let _ = win.show();
+        let _ = win.set_focus();
+      }
+    });
+  }
+}
+
+/// A start_dragging request travels through an async invoke; if the button
+/// is already up by the time it lands, entering the native move loop is
+/// exactly how a plain click used to carry the frameless window away.
+#[cfg(all(desktop, windows))]
+fn left_mouse_button_down() -> bool {
+  extern "system" {
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+  }
+  // VK_LBUTTON; the high bit (sign) means currently down.
+  unsafe { GetAsyncKeyState(0x01) < 0 }
+}
+
 #[cfg(desktop)]
 fn load_window_state(app: &AppHandle) -> Option<WindowState> {
   let path = window_state_path(app)?;
   let raw = std::fs::read_to_string(path).ok()?;
-  let state: WindowState = serde_json::from_str(&raw).ok()?;
+  let mut state: WindowState = serde_json::from_str(&raw).ok()?;
   if !state.x.is_finite()
     || !state.y.is_finite()
     || !state.width.is_finite()
     || !state.height.is_finite()
-    || state.width < MIN_WINDOW_WIDTH
-    || state.height < MIN_WINDOW_HEIGHT
+    || state.width <= 0.0
+    || state.height <= 0.0
   {
     return None;
   }
-  // The saved top-left corner must fall inside a monitor that exists right
-  // now; if the monitor was unplugged since the state was saved, drop the
-  // whole record and fall back to the default window instead of opening
-  // off-screen.
+  // Clamp the restore rectangle into a work area that exists right now:
+  // the monitor it overlaps most, or the primary when it overlaps none
+  // (unplugged monitor, -32000 or other bad coordinates, a frame saved
+  // mid-stray-drag). Size is kept where it fits, never below the minimum;
+  // a maximized record stays maximized with a sane rectangle under it.
   let monitors = app.available_monitors().ok()?;
-  let on_screen = monitors.iter().any(|m| {
-    let scale = m.scale_factor();
-    if !(scale > 0.0) || !scale.is_finite() {
-      return false;
-    }
-    let mx = m.position().x as f64 / scale;
-    let my = m.position().y as f64 / scale;
-    let mw = m.size().width as f64 / scale;
-    let mh = m.size().height as f64 / scale;
-    state.x >= mx && state.x < mx + mw && state.y >= my && state.y < my + mh
-  });
-  if !on_screen {
-    return None;
+  let works: Vec<WindowRect> = monitors
+    .iter()
+    .filter_map(|m| monitor_work_rect(m, true))
+    .collect();
+  let primary = app
+    .primary_monitor()
+    .ok()
+    .flatten()
+    .and_then(|m| monitor_work_rect(&m, true));
+  let rect = (state.x, state.y, state.width, state.height);
+  let work = works
+    .iter()
+    .copied()
+    .max_by(|a, b| {
+      let area = |r: &WindowRect| {
+        let (w, h) = rect_intersection(rect, *r);
+        w * h
+      };
+      area(a).partial_cmp(&area(b)).unwrap_or(std::cmp::Ordering::Equal)
+    })
+    .filter(|r| {
+      let (w, h) = rect_intersection(rect, *r);
+      w > 0.0 && h > 0.0
+    })
+    .or(primary)
+    .or_else(|| works.first().copied())?;
+  state.width = state
+    .width
+    .clamp(MIN_WINDOW_WIDTH.min(work.2), work.2.max(MIN_WINDOW_WIDTH));
+  state.height = state
+    .height
+    .clamp(MIN_WINDOW_HEIGHT.min(work.3), work.3.max(MIN_WINDOW_HEIGHT));
+  let (iw, ih) = rect_intersection(rect, work);
+  if iw < 100.0 || ih < 40.0 {
+    // Almost nothing of it was on this monitor: center it instead of
+    // pinning a sliver to an edge.
+    state.x = work.0 + ((work.2 - state.width) / 2.0).max(0.0);
+    state.y = work.1 + ((work.3 - state.height) / 2.0).max(0.0);
+  } else {
+    state.x = state.x.clamp(work.0, (work.0 + work.2 - state.width).max(work.0));
+    state.y = state.y.clamp(work.1, (work.1 + work.3 - state.height).max(work.1));
   }
   Some(state)
 }
 
 #[cfg(desktop)]
 fn save_window_state(app: &AppHandle, win: &tauri::Window) {
+  // A minimized window reports (-32000, -32000); nothing it says about
+  // geometry may overwrite the stored record, on any path.
+  if win.is_minimized().unwrap_or(false) {
+    return;
+  }
   let Some(path) = window_state_path(app) else {
     return;
   };
@@ -226,10 +394,10 @@ fn save_window_state(app: &AppHandle, win: &tauri::Window) {
     }
     return;
   }
-  // Steady restored state: record the live geometry. A minimized window
-  // reports (-32000, -32000) as its position, which the load-time monitor
-  // check would reject — skip the write and keep the stored record.
-  if win.is_minimized().unwrap_or(false) {
+  // Steady restored state: record the live geometry, unless it is not
+  // usefully on any monitor (stray drag, -32000) — then keep the stored
+  // record instead of persisting a window nobody can find.
+  if main_window_geometry_bad(app, win) {
     return;
   }
   let Ok(pos) = win.outer_position() else {
@@ -245,6 +413,9 @@ fn save_window_state(app: &AppHandle, win: &tauri::Window) {
     height: size.height as f64 / scale,
     maximized: false,
   };
+  if state.width < MIN_WINDOW_WIDTH - 20.0 || state.height < MIN_WINDOW_HEIGHT - 20.0 {
+    return;
+  }
   if let Ok(json) = serde_json::to_string(&state) {
     let _ = std::fs::write(&path, json);
   }
@@ -632,6 +803,12 @@ async fn window_control(
     };
     match action.as_str() {
       "start_dragging" => {
+        // Drop late requests: the frontend only asks after real movement,
+        // but the invoke is async and the button may be up by now.
+        #[cfg(windows)]
+        if !left_mouse_button_down() {
+          return Ok(());
+        }
         win.start_dragging().map_err(|e| format!("窗口拖拽失败: {e}"))?;
       }
       "minimize" => {
