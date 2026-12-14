@@ -667,6 +667,33 @@ body,
   background: #f8fafc;
 }
 
+/* 群聊等一页多份的 MP4 头像：平台图/首字母垫底，视频就绪才盖上；
+   视频绝对定位填满容器，mini/group-mini/气泡各尺寸都按容器裁剪。 */
+.avatar.avatar-video-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.avatar.avatar-video-wrap .avatar-video {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: transparent;
+  opacity: 0;
+}
+
+.avatar.avatar-video-wrap .avatar-video.is-ready {
+  opacity: 1;
+}
+
+/* 单聊头 MP4 头像与 .direct-avatar 同尺寸（桌面圆角由下方规则统一） */
+.avatar.direct-head-avatar {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  border-radius: 10px;
+}
+
 .avatar-upload-actions {
   display: flex;
   flex-wrap: wrap;
@@ -6661,7 +6688,8 @@ body,
 }
 
 .desktop-shell .group-chat-header .direct-avatar,
-.desktop-shell .group-chat-header .direct-logo {
+.desktop-shell .group-chat-header .direct-logo,
+.desktop-shell .group-chat-header .avatar.direct-head-avatar {
   border-radius: 6px;
 }
 

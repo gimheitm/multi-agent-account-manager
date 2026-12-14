@@ -1460,16 +1460,58 @@ function videoAvatarIdentity(url: string): string {
   return `${VIDEO_AVATAR_MARKER_PREFIX}${url.length}:${(hash >>> 0).toString(16)}`;
 }
 
+// site 是出现位置的稳定上下文（左栏 account、预览 preview、群消息
+// group-msg:<群id>:<消息id> 等），与账号拼成全局唯一键：同一账号在一页
+// 出现几十次时 collect/restore 的 Map 不会互相覆盖，重渲染后各节点对回
+// 原位、不从头播。键里不要用下标/随机数（删除修剪会漂）。
+function renderVideoAvatarElement(acc: AccountRecord, site: string, autoplay = true): string {
+  const marker = videoAvatarIdentity(acc.customAvatarUrl ?? "");
+  const cacheKey = `${acc.providerId}:${acc.uuid}`;
+  const cached = videoAvatarCache.get(cacheKey);
+  const src = cached?.marker === marker ? cached.url : undefined;
+  return `<video class="avatar-video" data-avatar-video-key="${escapeHtml(site)}:${escapeHtml(cacheKey)}" data-avatar-video-marker="${escapeHtml(marker)}" data-avatar-provider-id="${escapeHtml(acc.providerId)}" data-avatar-uuid="${escapeHtml(acc.uuid)}"${src ? ` src="${escapeHtml(src)}"` : ""} muted loop${autoplay ? " autoplay" : ""} playsinline preload="auto" aria-hidden="true" draggable="false"></video>`;
+}
+
 function renderVideoAvatarHtml(
   acc: AccountRecord,
   site: "account" | "preview",
   extraClass = ""
 ): string {
-  const marker = videoAvatarIdentity(acc.customAvatarUrl ?? "");
-  const cacheKey = `${acc.providerId}:${acc.uuid}`;
-  const cached = videoAvatarCache.get(cacheKey);
-  const src = cached?.marker === marker ? cached.url : undefined;
-  return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><video class="avatar-video" data-avatar-video-key="${site}:${escapeHtml(cacheKey)}" data-avatar-video-marker="${escapeHtml(marker)}" data-avatar-provider-id="${escapeHtml(acc.providerId)}" data-avatar-uuid="${escapeHtml(acc.uuid)}"${src ? ` src="${escapeHtml(src)}"` : ""} muted loop autoplay playsinline preload="auto" aria-hidden="true" draggable="false"></video></div>`;
+  return `<div class="avatar has-photo ${escapeHtml(extraClass)}">${renderVideoAvatarElement(acc, site)}</div>`;
+}
+
+// 群聊等一页多份的位置（.avatar-video-wrap 内）由 IntersectionObserver
+// 管播放：离屏暂停、可见再播，避免几十个视频同时解码（Blob 本身只取一份，
+// 见 videoAvatarCache）。左栏/预览不在 wrap 内，行为不变。
+const avatarVideoObserver =
+  typeof IntersectionObserver !== "undefined"
+    ? new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            const video = entry.target as HTMLVideoElement;
+            video.dataset.avatarVisible = entry.isIntersecting ? "1" : "0";
+            syncAvatarVideoPlayback(video);
+          });
+        },
+        { rootMargin: "80px" }
+      )
+    : null;
+
+function isManagedAvatarVideo(video: HTMLVideoElement): boolean {
+  return Boolean(video.closest(".avatar-video-wrap"));
+}
+
+function syncAvatarVideoPlayback(video: HTMLVideoElement): void {
+  if (
+    document.hidden ||
+    (isManagedAvatarVideo(video) &&
+      avatarVideoObserver &&
+      video.dataset.avatarVisible !== "1")
+  ) {
+    video.pause();
+    return;
+  }
+  if (video.getAttribute("src")) void video.play().catch(() => {});
 }
 
 function dataUrlToBlobUrl(dataUrl: string): string {
@@ -1484,8 +1526,20 @@ function dataUrlToBlobUrl(dataUrl: string): string {
 function hydrateAvatarVideos(root: ParentNode = document): void {
   root.querySelectorAll<HTMLVideoElement>("video.avatar-video[data-avatar-video-marker]").forEach((video) => {
     video.muted = true;
+    if (isManagedAvatarVideo(video)) {
+      // 有底图/首字母垫着：视频能播了才显形，解码失败就摘掉露回退，不留空白圈。
+      if (!video.dataset.avatarWired) {
+        video.dataset.avatarWired = "1";
+        video.addEventListener("loadeddata", () => video.classList.add("is-ready"));
+        video.addEventListener("error", () => video.remove(), { once: true });
+      }
+      if (video.readyState >= 2) video.classList.add("is-ready");
+      // 重渲染换了位置也重新观察，拿一次新鲜的可见性回调。
+      avatarVideoObserver?.unobserve(video);
+      avatarVideoObserver?.observe(video);
+    }
     if (video.getAttribute("src")) {
-      if (!document.hidden) void video.play().catch(() => {});
+      syncAvatarVideoPlayback(video);
       return;
     }
     const providerId = video.dataset.avatarProviderId;
@@ -1501,7 +1555,7 @@ function hydrateAvatarVideos(root: ParentNode = document): void {
     }
     if (entry?.url) {
       video.src = entry.url;
-      if (!document.hidden) void video.play().catch(() => {});
+      syncAvatarVideoPlayback(video);
       return;
     }
     if (!entry) {
@@ -1521,10 +1575,15 @@ function hydrateAvatarVideos(root: ParentNode = document): void {
       videoAvatarCache.set(cacheKey, entry);
     }
     void entry.loading?.then((url) => {
-      if (!url || !video.isConnected) return;
+      if (!video.isConnected) return;
       if (video.dataset.avatarVideoMarker !== marker) return;
+      if (!url) {
+        // MP4 取不到：多份位置摘掉视频露底图/首字母；左栏/预览保持原样。
+        if (isManagedAvatarVideo(video)) video.remove();
+        return;
+      }
       if (!video.getAttribute("src")) video.src = url;
-      if (!document.hidden) void video.play().catch(() => {});
+      syncAvatarVideoPlayback(video);
     });
   });
 }
@@ -1547,7 +1606,7 @@ function restoreAvatarVideos(preserved: Map<string, HTMLVideoElement>): void {
     if (old && old !== placeholder) {
       placeholder.replaceWith(old);
       old.muted = true;
-      if (!document.hidden && old.paused) void old.play().catch(() => {});
+      syncAvatarVideoPlayback(old);
     }
   });
   hydrateAvatarVideos();
@@ -1558,15 +1617,26 @@ function renderMemberAvatarNode(
   acc: AccountRecord | undefined,
   fallbackName: string,
   extraClass = "",
-  externalKind?: ExternalAgentKind
+  externalKind?: ExternalAgentKind,
+  videoSite?: string
 ): string {
   if (externalKind) {
     const extCls = externalKind === "openai_api" ? "ext-api" : "ext-cli";
     const badge = externalKind === "openai_api" ? "API" : "CLI";
     return `<div class="avatar ${extCls} ${escapeHtml(extraClass)}">${badge}</div>`;
   }
-  // 群聊/成员等次要位置不重复播放视频，避免多份解码；MP4 自定义头像在此回退平台图/首字母。
   const photoUrl = resolveStillAvatarUrl(acc);
+  // 传了稳定上下文键的位置（群列表/成员选择/角色/气泡/单聊头等）用 MP4
+  // 动态头像：平台图或首字母垫底，视频就绪才盖上，取不到/解码失败露回退；
+  // 离屏由 IntersectionObserver 暂停。没传键的位置保持静态回退。
+  if (acc && videoSite && isVideoAvatarUrl(acc.customAvatarUrl)) {
+    const initial =
+      Array.from((acc.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
+    const fallback = photoUrl
+      ? `<img src="${escapeHtml(photoUrl)}" class="avatar-photo" alt="" draggable="false" />`
+      : escapeHtml(initial);
+    return `<div class="avatar ${photoUrl ? "has-photo" : acc.providerId} avatar-video-wrap ${escapeHtml(extraClass)}">${fallback}${renderVideoAvatarElement(acc, videoSite, false)}</div>`;
+  }
   if (photoUrl) {
     return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(photoUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`;
   }
@@ -3231,7 +3301,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       ${saving ? "disabled" : ""}
                     >
                       <span class="group-check-box">${checked ? "✓" : ""}</span>
-                      ${renderMemberAvatarNode(state, acc, acc.alias, "mini")}
+                      ${renderMemberAvatarNode(state, acc, acc.alias, "mini", undefined, "group-picker")}
                       <span class="group-option-meta">
                         <span class="group-option-name">${escapeHtml(acc.alias)}</span>
                         ${cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
@@ -3436,7 +3506,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           return `
             <div class="role-row">
               <div class="role-member-meta">
-                ${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind)}
+                ${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind, `group-roles:${latestGroup.id}`)}
                 <span class="role-member-name">${escapeHtml(meta.alias)}</span>
                 <span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>
               </div>
@@ -4176,7 +4246,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           meta.acc,
           meta.alias || "成员",
           "group-mini-avatar",
-          meta.ext?.kind
+          meta.ext?.kind,
+          `mobile-group-msg:${g.id}`
         );
       })
       .join("");
@@ -4241,7 +4312,9 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     if (!acc) continue;
     const pInfo = state.providers.find((p) => p.id === acc.providerId);
     const chatAvatarUrl = resolveStillAvatarUrl(acc);
-    const avatarNode = chatAvatarUrl
+    const avatarNode = isVideoAvatarUrl(acc.customAvatarUrl)
+      ? renderMemberAvatarNode(state, acc, acc.alias, "", undefined, "mobile-chat")
+      : chatAvatarUrl
       ? `<div class="avatar has-photo"><img src="${escapeHtml(chatAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
       : `<div class="avatar ${acc.autoAlias ? "pending-identity" : acc.providerId}">${escapeHtml(computeAvatarText(acc))}</div>`;
 
@@ -4338,7 +4411,8 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               meta.acc,
                               meta.alias || "成员",
                               "group-mini-avatar",
-                              meta.ext?.kind
+                              meta.ext?.kind,
+                              `mobile-group-contact:${g.id}`
                             );
                           })
                           .join("");
@@ -5150,7 +5224,16 @@ function renderNativeDirectStageCard(
   const authBadge = `<span class="direct-proto-pill ok">轻量协议模式</span>`;
 
   const headerAvatarUrl = resolveStillAvatarUrl(acc);
-  const headerAvatar = headerAvatarUrl
+  const headerAvatar = isVideoAvatarUrl(acc.customAvatarUrl)
+    ? renderMemberAvatarNode(
+        state,
+        acc,
+        acc.alias,
+        "direct-head-avatar",
+        undefined,
+        isModal ? "direct-header-modal" : "direct-header"
+      )
+    : headerAvatarUrl
     ? `<img src="${escapeHtml(headerAvatarUrl)}" alt="" class="direct-avatar" />`
     : `<div class="direct-logo">${renderProviderLogo(provider)}</div>`;
   const quotaLabel = acc.quotaDetail
@@ -6144,7 +6227,8 @@ function renderGroupMiddleContent(state: ManagerSnapshot, provider: ProviderInfo
                   meta.acc,
                   meta.alias || "成员",
                   "group-mini-avatar",
-                  meta.ext?.kind
+                  meta.ext?.kind,
+                  `group-row:${g.id}`
                 );
               })
               .join("");
@@ -6530,7 +6614,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ${timeDividerHtml}
               <div class="group-msg assistant">
                 <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? `点击编辑「${escapeHtml(senderDisplayName)}」配置` : `点击切换到「${escapeHtml(senderDisplayName)}」原生会话页`}" ${jumpAttrs}>
-                  ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind)}
+                  ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, `group-msg:${activeGroup.id}:${msg.id}`)}
                 </button>
                 <div class="group-msg-col">
                   <div class="group-msg-head">
@@ -11533,8 +11617,7 @@ async function bootstrap(): Promise<void> {
   });
   document.addEventListener("visibilitychange", () => {
     document.querySelectorAll<HTMLVideoElement>("video.avatar-video").forEach((video) => {
-      if (document.hidden) video.pause();
-      else void video.play().catch(() => {});
+      syncAvatarVideoPlayback(video);
     });
     if (document.visibilityState === "visible") {
       void maybeAutoCheckForUpdates();
