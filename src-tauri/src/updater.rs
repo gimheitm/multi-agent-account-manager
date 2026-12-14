@@ -48,6 +48,9 @@ pub struct UpdateCheckResult {
   pub filename: Option<String>,
   pub size: Option<u64>,
   pub release_page_url: String,
+  pub current_commit: Option<String>,
+  pub current_build_time: String,
+  pub latest_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,6 +90,10 @@ struct LatestManifest {
   release_page_url: Option<String>,
   #[serde(default)]
   platforms: HashMap<String, LatestPlatformAsset>,
+  /// Commit the published installer was built from. Absent in manifests
+  /// published before the workflow started recording it.
+  #[serde(default)]
+  commit: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,6 +165,45 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
     }
   }
   c.is_prerelease && !l.is_prerelease
+}
+
+const BUILD_COMMIT: &str = env!("MAAM_BUILD_COMMIT");
+const BUILD_TIME: &str = env!("MAAM_BUILD_TIME");
+
+fn valid_commit(raw: Option<&str>) -> Option<String> {
+  let clean = raw?.trim().to_ascii_lowercase();
+  if clean.len() == 40 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+    Some(clean)
+  } else {
+    None
+  }
+}
+
+fn current_commit() -> Option<String> {
+  valid_commit(Some(BUILD_COMMIT))
+}
+
+/// Every hybrid build carries the same version, so a same-version release is
+/// an update exactly when it was built from a different commit. Installing it
+/// makes the commits match, so this cannot loop; timestamps are never
+/// compared. A dev build (no embedded commit) or a manifest without a commit
+/// falls back to the version check alone.
+fn decide_has_update(
+  current_version: &str,
+  latest_version: &str,
+  current: Option<&str>,
+  latest: Option<&str>,
+) -> bool {
+  if is_newer_version(current_version, latest_version) {
+    return true;
+  }
+  if is_newer_version(latest_version, current_version) {
+    return false;
+  }
+  match (valid_commit(current), valid_commit(latest)) {
+    (Some(c), Some(l)) => c != l,
+    _ => false,
+  }
 }
 
 fn is_allowed_github_host(host: &str) -> bool {
@@ -337,7 +383,13 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
       let latest_version = clean_version(&manifest.version).to_string();
       let asset = manifest.platforms.get(platform_key);
-      let has_update = is_newer_version(&current_version, &latest_version);
+      let latest_commit = valid_commit(manifest.commit.as_deref());
+      let has_update = decide_has_update(
+        &current_version,
+        &latest_version,
+        current_commit().as_deref(),
+        latest_commit.as_deref(),
+      );
       return Ok(UpdateCheckResult {
         current_version,
         latest_version: if latest_version.is_empty() {
@@ -355,6 +407,9 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
         release_page_url: manifest
           .release_page_url
           .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+        current_commit: current_commit(),
+        current_build_time: BUILD_TIME.to_string(),
+        latest_commit,
       });
     }
   }
@@ -379,6 +434,9 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
       filename: None,
       size: None,
       release_page_url: RELEASES_PAGE_URL.to_string(),
+      current_commit: current_commit(),
+      current_build_time: BUILD_TIME.to_string(),
+      latest_commit: None,
     });
   }
 
@@ -389,6 +447,8 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   let release: GithubRelease =
     serde_json::from_str(&body).map_err(|e| format!("解析更新信息失败: {e}"))?;
   let latest_version = clean_version(&release.tag_name).to_string();
+  // No commit here on purpose: the release is re-uploaded in place, so the
+  // API target still names the first build and would mislead the comparison.
   let has_update = is_newer_version(&current_version, &latest_version);
   let asset = select_github_asset(&release.assets, platform_key);
 
@@ -409,6 +469,9 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     release_page_url: release
       .html_url
       .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+    current_commit: current_commit(),
+    current_build_time: BUILD_TIME.to_string(),
+    latest_commit: None,
   })
 }
 
@@ -931,5 +994,32 @@ pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), Str
   #[cfg(mobile)]
   {
     crate::platform::mobile::open_external_url(app, parsed.as_str()).await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+  #[test]
+  fn same_version_different_commit_is_an_update() {
+    assert!(decide_has_update("0.3.0-hybrid", "0.3.0-hybrid", Some(A), Some(B)));
+    assert!(!decide_has_update("0.3.0-hybrid", "0.3.0-hybrid", Some(A), Some(A)));
+  }
+
+  #[test]
+  fn missing_or_dev_commit_falls_back_to_version() {
+    assert!(!decide_has_update("0.3.0-hybrid", "0.3.0-hybrid", Some(A), None));
+    assert!(!decide_has_update("0.3.0-hybrid", "0.3.0-hybrid", Some("dev"), Some(B)));
+    assert!(!decide_has_update("0.3.0-hybrid", "0.3.0-hybrid", Some(A), Some("short")));
+  }
+
+  #[test]
+  fn version_still_wins_both_ways() {
+    assert!(decide_has_update("0.3.0-hybrid", "0.4.0", Some(A), Some(A)));
+    assert!(!decide_has_update("0.4.0", "0.3.0-hybrid", Some(A), Some(B)));
   }
 }

@@ -2372,25 +2372,59 @@ function currentProvider(state: ManagerSnapshot): ProviderInfo {
   );
 }
 
+function shortCommit(commit: string | null | undefined): string {
+  return commit ? commit.slice(0, 8) : "";
+}
+
+function formatBuildMoment(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
+}
+
 function renderUpdateModal(): string {
   const res = updateState.result;
   const curVer = res ? res.currentVersion : "...";
   const hasUpdate = Boolean(res?.hasUpdate);
+  // Same-version builds are told apart by commit, so name the build instead
+  // of pretending the version moved.
+  const sameVersion = Boolean(res && res.latestVersion === res.currentVersion);
   const title = hasUpdate
-    ? `发现新版本 v${escapeHtml(res!.latestVersion)}`
+    ? sameVersion
+      ? `发现新构建 ${escapeHtml(shortCommit(res!.latestCommit))}`
+      : `发现新版本 v${escapeHtml(res!.latestVersion)}`
     : "检查更新";
+  const curCommit = shortCommit(res?.currentCommit);
+  const latestCommit = shortCommit(res?.latestCommit);
+  const buildLine = res
+    ? [
+        curCommit ? `当前构建 ${curCommit}` : "当前为本地构建",
+        formatBuildMoment(res.currentBuildTime)
+          ? `构建于 ${formatBuildMoment(res.currentBuildTime)}`
+          : "",
+        hasUpdate && latestCommit ? `最新构建 ${latestCommit}` : "",
+        hasUpdate && formatBuildMoment(res.pubDate)
+          ? `发布于 ${formatBuildMoment(res.pubDate)}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
 
   const versionRow = res
     ? `
       <div class="update-version-row">
-        <span class="update-version-pill">当前 v${escapeHtml(curVer)}</span>
+        <span class="update-version-pill">当前 v${escapeHtml(curVer)}${curCommit ? ` · ${escapeHtml(curCommit)}` : ""}</span>
         ${
           hasUpdate
-            ? `<span>→</span><span class="update-version-pill latest">最新 v${escapeHtml(res.latestVersion)}</span>`
+            ? `<span>→</span><span class="update-version-pill latest">最新 v${escapeHtml(res.latestVersion)}${latestCommit ? ` · ${escapeHtml(latestCommit)}` : ""}</span>`
             : ""
         }
         ${res.size ? `<span class="update-size-label">${escapeHtml(formatBytes(res.size))}</span>` : ""}
       </div>
+      ${buildLine ? `<div class="modal-desc">${escapeHtml(buildLine)}</div>` : ""}
     `
     : `<div class="modal-desc">正在连接 GitHub Releases 检查版本信息...</div>`;
 

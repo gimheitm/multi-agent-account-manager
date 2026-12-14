@@ -353,6 +353,9 @@ export interface UpdateCheckResult {
   filename: string | null;
   size: number | null;
   releasePageUrl: string;
+  currentCommit: string | null;
+  currentBuildTime: string;
+  latestCommit: string | null;
 }
 
 export interface UpdateProgressEvent {
