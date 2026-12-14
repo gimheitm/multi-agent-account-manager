@@ -580,7 +580,12 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
       });
     }
 
-    if (typeof window.WebSocket === 'function') {
+    // Muse 是 asyncAgent 且实时通道为二进制 Noise WS：这里的文本捕获
+    // 对它无收益（wsText 永远是空的，生成判定也排除 asyncAgent），
+    // 不包 Proxy，让审批/聊天推送走原生 WebSocket。
+    const netHost = (location.hostname || '').toLowerCase();
+    const skipNetWs = netHost === 'muse.ai' || netHost.endsWith('.muse.ai');
+    if (!skipNetWs && typeof window.WebSocket === 'function') {
       const OrigWS = window.WebSocket;
       window.WebSocket = new Proxy(OrigWS, {
         construct(target, args, newTarget) {

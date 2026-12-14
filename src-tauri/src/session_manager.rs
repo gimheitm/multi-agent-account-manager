@@ -198,7 +198,13 @@ const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
       };
     }
 
-    if (typeof window.WebSocket === 'function') {
+    // Muse 实时通道是二进制 Noise WS：抓包诊断没开启时不包 Proxy、
+    // 不改 prototype.send，避免无收益地站在审批/聊天推送路径上。
+    // 诊断开启后刷新账号页，本脚本会带着 true 重新安装。
+    const captureHost = (location.hostname || '').toLowerCase();
+    const skipCaptureWs = (captureHost === 'muse.ai' || captureHost.endsWith('.muse.ai'))
+      && window.__maamProtoCapture !== true;
+    if (!skipCaptureWs && typeof window.WebSocket === 'function') {
       const PrevWS = window.WebSocket;
       const origWsSend = PrevWS.prototype.send;
       PrevWS.prototype.send = function(data) {
@@ -1097,12 +1103,12 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     window.__maamMapSub = mapSub;
     window.__maamSaveDetail = saveDetail;
 
-    const scanTpChunk = (chunk) => {
-      if (!Array.isArray(chunk)) return;
+    const scanTpChunk = (chunk, depth = 0) => {
+      if (!Array.isArray(chunk) || depth > 8) return;
       for (let i = 0; i < chunk.length; i++) {
         const item = chunk[i];
         if (Array.isArray(item)) {
-          scanTpChunk(item);
+          scanTpChunk(item, depth + 1);
           continue;
         }
         if (typeof item === 'function') {
@@ -1133,21 +1139,27 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       }
     };
 
+    // 扫描只是找额度模块，绝不能挡住 Turbopack 注册 chunk：原 push 先跑，
+    // 扫描异常（getter/深嵌套/正则）只丢这一次发现，不抛回站点代码。
+    const safeScanTpChunk = (chunk) => { try { scanTpChunk(chunk); } catch (_) {} };
+
     if ((location.hostname || '').endsWith('muse.ai')) {
       try {
         const tpArr = Array.isArray(globalThis.TURBOPACK) ? globalThis.TURBOPACK : [];
-        tpArr.forEach(scanTpChunk);
+        tpArr.forEach(safeScanTpChunk);
         const origArrPush = Array.prototype.push;
         tpArr.push = function(...items) {
-          items.forEach(scanTpChunk);
-          return origArrPush.apply(this, items);
+          const result = origArrPush.apply(this, items);
+          items.forEach(safeScanTpChunk);
+          return result;
         };
         let tpRuntime = (!Array.isArray(globalThis.TURBOPACK) && globalThis.TURBOPACK) ? globalThis.TURBOPACK : null;
         if (tpRuntime && typeof tpRuntime.push === 'function') {
           const origObjPush = tpRuntime.push.bind(tpRuntime);
           tpRuntime.push = function(...items) {
-            items.forEach(scanTpChunk);
-            return origObjPush(...items);
+            const result = origObjPush(...items);
+            items.forEach(safeScanTpChunk);
+            return result;
           };
         } else {
           Object.defineProperty(globalThis, 'TURBOPACK', {
@@ -1160,8 +1172,9 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               if (val && typeof val === 'object' && !Array.isArray(val) && typeof val.push === 'function') {
                 const origPush = val.push.bind(val);
                 val.push = function(...items) {
-                  items.forEach(scanTpChunk);
-                  return origPush(...items);
+                  const result = origPush(...items);
+                  items.forEach(safeScanTpChunk);
+                  return result;
                 };
                 tpRuntime = val;
               } else {
@@ -11023,7 +11036,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.protocol_capture_enabled = enabled;
       locked.notice = Some(if enabled {
-        "已开启协议抓包诊断：请在账号页面触发一次授权点击或文件上传，再到设置中导出抓包".to_string()
+        "已开启协议抓包诊断：Muse 账号页请先刷新一次，再触发授权点击或文件上传，最后到设置中导出抓包".to_string()
       } else {
         "已关闭协议抓包诊断".to_string()
       });
