@@ -9,7 +9,14 @@
 //!   共用 4；恢复后共用号自动拆回排他，主号不乱迁。无任何可用节点
 //!   才待分配。已知坏（冷却中）永不分配；健康优先，未知次之。
 //! - 分配节点变坏时同轮 failover 到空闲节点，次选均衡共用，不挤占。
-//! - 手工临时共用/抢占仍是逃生口；有空闲可用节点时共用自动回排他。
+//! - 备用节点平常不用：自动分配先主节点排他、再共用到同平台
+//!   2 号/主节点，再挤就要 3 号一节点时才启用已确认健康的备用
+//!   （备用内同样排他优先、再共用到 2）；备用也不够时宁可超 2
+//!   均衡挤健康节点，也不让账号不可用。主节点恢复出容量后，
+//!   备用上的自动号空闲时迁回；活动页延迟，钉住号不自动迁。
+//! - 手工共用/抢占仍是逃生口：手工共用会钉住所选节点，即使另有空闲
+//!   节点也不被自动拆分/均衡挪走，直到退回自动或节点确认不可用；
+//!   只有池自动产生的临时共用才在有空闲可用节点时自动回排他。
 //! - 模板节点（{account}/{uuid} 等）按账号展开会话，视为
 //!   会话隔离、可多号使用，但排在物理节点之后分配。
 //!
@@ -29,6 +36,8 @@ pub struct PoolNode {
   pub fingerprint: String,
   pub label: String,
   pub templated: bool,
+  /// true=备用节点；同一指纹同时出现在主/备列表时按主节点算。
+  pub backup: bool,
   /// 规范化 URL（模板未展开）。
   pub manual_url: String,
 }
@@ -116,11 +125,17 @@ pub fn redact_proxy_url(raw_url: &str) -> String {
   "代理节点".to_string()
 }
 
-/// 池内手动节点，按指纹去重。
+/// 池内手动节点（主节点在前、备用在后），按指纹去重；同节点
+/// 同时填在两边时只保留主节点身份，避免平常被当备用绕开。
 pub fn pool_nodes(pool: &ProxyPool) -> Vec<PoolNode> {
   let mut out = Vec::new();
   let mut seen = HashSet::new();
-  for raw in &pool.proxies {
+  for (raw, backup) in pool
+    .proxies
+    .iter()
+    .map(|raw| (raw, false))
+    .chain(pool.backup_proxies.iter().map(|raw| (raw, true)))
+  {
     let fp = manual_fingerprint(raw);
     if !seen.insert(fp.clone()) {
       continue;
@@ -131,6 +146,7 @@ pub fn pool_nodes(pool: &ProxyPool) -> Vec<PoolNode> {
       fingerprint: fp,
       label: redact_proxy_url(raw),
       templated: is_templated_proxy(raw),
+      backup,
       manual_url: raw.clone(),
     });
   }
@@ -220,6 +236,123 @@ pub fn exclusive_occupancy(
     map.entry(account_node_key(a, fp)).or_insert(idx);
   }
   map
+}
+
+fn current_pool_node(
+  a: &AccountRecord,
+  nodes_by_pool: &HashMap<String, Vec<PoolNode>>,
+) -> Option<PoolNode> {
+  let nodes = nodes_by_pool.get(a.proxy_pool_id.as_deref()?)?;
+  a.proxy_pool_node_id
+    .as_deref()
+    .and_then(|id| nodes.iter().find(|n| n.node_id == id))
+    .or_else(|| {
+      a.proxy_node_fingerprint
+        .as_deref()
+        .and_then(|fp| nodes.iter().find(|n| n.fingerprint == fp))
+    })
+    .cloned()
+}
+
+fn is_bound_account(a: &AccountRecord, nodes_by_pool: &HashMap<String, Vec<PoolNode>>) -> bool {
+  a.proxy_pool_id
+    .as_deref()
+    .is_some_and(|pid| nodes_by_pool.contains_key(pid))
+}
+
+fn node_load(accounts: &[AccountRecord], provider_id: &str, fingerprint: &str) -> usize {
+  node_loads(accounts)
+    .get(&node_key(provider_id, fingerprint))
+    .copied()
+    .unwrap_or(0)
+}
+
+fn current_node_load(accounts: &[AccountRecord], idx: usize) -> usize {
+  accounts[idx]
+    .proxy_node_fingerprint
+    .as_deref()
+    .map(|fp| node_load(accounts, accounts[idx].provider_id.as_str(), fp))
+    .unwrap_or(0)
+}
+
+/// 自动分配可用性：主节点健康/未知都可（既有语义）；备用必须已
+/// 探测确认健康，未知备用不抢先启用（保存/手动重探会全探，周期
+/// 任务也会探未知节点，确认后再进入分配）。
+fn automatic_node_usable(node: &PoolNode, health: &[ProxyNodeHealth], now_ms: u64) -> bool {
+  let state = health_state(health, &node.fingerprint, now_ms);
+  if node.backup {
+    state == HealthState::Healthy
+  } else {
+    state != HealthState::Cooldown
+  }
+}
+
+fn pick_free_node(
+  accounts: &[AccountRecord],
+  nodes: &[PoolNode],
+  provider_id: &str,
+  health: &[ProxyNodeHealth],
+  now_ms: u64,
+  backup: bool,
+  allow_template: bool,
+) -> Option<PoolNode> {
+  let templated_options: &[bool] = if allow_template { &[false, true] } else { &[false] };
+  templated_options.iter().find_map(|&templated| {
+    [HealthState::Healthy, HealthState::Unknown]
+      .iter()
+      .find_map(|&want| {
+        nodes
+          .iter()
+          .find(|n| {
+            n.backup == backup
+              && n.templated == templated
+              && automatic_node_usable(n, health, now_ms)
+              && health_state(health, &n.fingerprint, now_ms) == want
+              && (templated || node_load(accounts, provider_id, &n.fingerprint) == 0)
+          })
+          .cloned()
+      })
+  })
+}
+
+/// 挑共用物理节点：健康候选优先于未知，同档负载最少、再按列表顺序。
+/// `backup=None` 时主备一起看（超额收尾）；`max_load` 限制加入前负载。
+fn pick_shared_node(
+  accounts: &[AccountRecord],
+  nodes: &[PoolNode],
+  provider_id: &str,
+  health: &[ProxyNodeHealth],
+  now_ms: u64,
+  backup: Option<bool>,
+  max_load: Option<usize>,
+  exclude_fingerprint: Option<&str>,
+) -> Option<PoolNode> {
+  let candidates: Vec<(usize, &PoolNode, usize)> = nodes
+    .iter()
+    .enumerate()
+    .filter(|(_, n)| {
+      !n.templated
+        && backup.is_none_or(|want| n.backup == want)
+        && automatic_node_usable(n, health, now_ms)
+        && exclude_fingerprint != Some(n.fingerprint.as_str())
+    })
+    .map(|(i, n)| (i, n, node_load(accounts, provider_id, &n.fingerprint)))
+    .filter(|(_, _, load)| *load > 0 && max_load.is_none_or(|max| *load <= max))
+    .collect();
+  let healthy: Vec<_> = candidates
+    .iter()
+    .filter(|(_, n, _)| health_state(health, &n.fingerprint, now_ms) == HealthState::Healthy)
+    .copied()
+    .collect();
+  let pool = if healthy.is_empty() { &candidates } else { &healthy };
+  pool
+    .iter()
+    .min_by_key(|(i, _, load)| (*load, *i))
+    .map(|(_, n, _)| (*n).clone())
+}
+
+fn sort_account_indices(accounts: &[AccountRecord], indices: &mut [usize]) {
+  indices.sort_by(|&x, &y| account_sort_key(&accounts[x]).cmp(&account_sort_key(&accounts[y])));
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -369,159 +502,284 @@ pub fn rebalance_deferring(
     }
   }
 
-  // 4) 给待分配 + 共用找空闲节点（共用有空闲自动回排他）。
-  //    顺序确定性：待分配在前、共用在后，各按 (provider,uuid)。
-  let mut occupied: HashSet<NodeKey> = exclusive_occupancy(accounts, pools).into_keys().collect();
-  let mut order: Vec<usize> = (0..accounts.len())
-    .filter(|&i| {
-      let a = &accounts[i];
-      a.proxy_pool_id
-        .as_deref()
-        .and_then(|pid| pools.iter().find(|p| p.id == pid))
-        .is_some()
-        && (a.proxy_pool_node_id.is_none()
-          || (a.proxy_assignment_shared
-            && !a.proxy_assignment_pinned
-            && !busy_indices.contains(&i)))
-    })
-    .collect();
-  order.sort_by(|&x, &y| {
-    accounts[x]
-      .proxy_assignment_shared
-      .cmp(&accounts[y].proxy_assignment_shared)
-      .then_with(|| account_sort_key(&accounts[x]).cmp(&account_sort_key(&accounts[y])))
-  });
-  for idx in order {
-    let pool_id = accounts[idx].proxy_pool_id.clone().unwrap_or_default();
-    let Some(nodes) = nodes_by_pool.get(&pool_id) else {
-      continue;
-    };
-    // 物理健康 > 物理未知 > 模板（健康/未知）；已知坏永不分。
-    // 已共用的号只拆到真正空闲的物理节点，不被模板会话勾走。
-    let provider_id = accounts[idx].provider_id.as_str().to_string();
-    let templated_options: &[bool] = if accounts[idx].proxy_assignment_shared {
-      &[false]
-    } else {
-      &[false, true]
-    };
-    let pick = templated_options.iter().find_map(|&templated| {
-      [HealthState::Healthy, HealthState::Unknown]
-        .iter()
-        .find_map(|&want| {
-          nodes.iter().find(|n| {
-            n.templated == templated
-              && (templated || !occupied.contains(&node_key(&provider_id, &n.fingerprint)))
-              && health_state(health, &n.fingerprint, now_ms) == want
-          })
-        })
+  // 4) 自动分配阈值（同平台）：主节点排他 → 主节点共用到 2 号/节点
+  //    → 已确认健康的备用排他 → 备用共用到 2 → 仍不够才超 2 均衡。
+  //    钉住号一概不自动迁；活动页/群聊中的自动号只要还有节点也延迟，
+  //    空闲后的周期再平衡再处理。待分配号即使忙也要先给节点。
+  let movable_auto = |accounts: &[AccountRecord], idx: usize| {
+    is_bound_account(&accounts[idx], &nodes_by_pool)
+      && !accounts[idx].proxy_assignment_pinned
+      && !busy_indices.contains(&idx)
+      && accounts[idx].proxy_pool_node_id.is_some()
+  };
+  let is_waiting = |accounts: &[AccountRecord], idx: usize| {
+    is_bound_account(&accounts[idx], &nodes_by_pool)
+      && accounts[idx].proxy_pool_node_id.is_none()
+  };
+
+  // 4.1) 主节点空闲排他：待分配、备用上的自动号（恢复迁回）、
+  //      主节点临时共用号。共用号只拆到真正空闲的物理节点，
+  //      不被模板会话勾走（既有语义）。
+  {
+    let mut order: Vec<usize> = (0..accounts.len())
+      .filter(|&i| {
+        is_waiting(accounts, i)
+          || (movable_auto(accounts, i)
+            && current_pool_node(&accounts[i], &nodes_by_pool)
+              .is_some_and(|n| n.backup || accounts[i].proxy_assignment_shared))
+      })
+      .collect();
+    order.sort_by(|&x, &y| {
+      let rank = |i: usize| {
+        if is_waiting(accounts, i) {
+          0
+        } else if current_pool_node(&accounts[i], &nodes_by_pool).is_some_and(|n| n.backup) {
+          1
+        } else {
+          2
+        }
+      };
+      rank(x)
+        .cmp(&rank(y))
+        .then_with(|| account_sort_key(&accounts[x]).cmp(&account_sort_key(&accounts[y])))
     });
-    if let Some(node) = pick.cloned() {
-      if !node.templated {
-        occupied.insert(node_key(&provider_id, &node.fingerprint));
+    for idx in order {
+      let current = current_pool_node(&accounts[idx], &nodes_by_pool);
+      let waiting = is_waiting(accounts, idx);
+      if !waiting
+        && !(movable_auto(accounts, idx)
+          && current
+            .as_ref()
+            .is_some_and(|n| n.backup || accounts[idx].proxy_assignment_shared))
+      {
+        continue;
       }
-      set_assignment(&mut accounts[idx], &node, false, now_ms);
-    }
-    // 无空闲：共用保持共用（粘性）；待分配下一步自动均衡共用。
-  }
-
-  // 5) failover 无空闲/超额：自动临时共用负载最少的健康节点
-  //    （无健康才用未知），不让账号不可用；全池冷却才待分配报错。
-  let mut waiting: Vec<usize> = (0..accounts.len())
-    .filter(|&i| {
-      accounts[i].proxy_pool_node_id.is_none()
-        && accounts[i]
-          .proxy_pool_id
-          .as_deref()
-          .is_some_and(|pid| nodes_by_pool.contains_key(pid))
-    })
-    .collect();
-  waiting.sort_by(|&x, &y| account_sort_key(&accounts[x]).cmp(&account_sort_key(&accounts[y])));
-  for idx in waiting {
-    let pool_id = accounts[idx].proxy_pool_id.clone().unwrap_or_default();
-    let nodes = &nodes_by_pool[&pool_id];
-    let usable: Vec<&PoolNode> = nodes
-      .iter()
-      .filter(|n| {
-        !n.templated && health_state(health, &n.fingerprint, now_ms) != HealthState::Cooldown
-      })
-      .collect();
-    let healthy: Vec<&PoolNode> = usable
-      .iter()
-      .copied()
-      .filter(|n| health_state(health, &n.fingerprint, now_ms) == HealthState::Healthy)
-      .collect();
-    let candidates = if healthy.is_empty() { &usable } else { &healthy };
-    let loads = node_loads(accounts);
-    let provider_id = accounts[idx].provider_id.as_str();
-    if let Some(node) = candidates
-      .iter()
-      .enumerate()
-      .min_by_key(|(i, n)| {
-        (
-          loads
-            .get(&node_key(provider_id, &n.fingerprint))
-            .copied()
-            .unwrap_or(0),
-          *i,
-        )
-      })
-      .map(|(_, n)| (*n).clone())
-    {
-      set_assignment(&mut accounts[idx], &node, true, now_ms);
+      let Some(nodes) = accounts[idx]
+        .proxy_pool_id
+        .as_deref()
+        .and_then(|pid| nodes_by_pool.get(pid))
+      else {
+        continue;
+      };
+      let shared_main =
+        current.as_ref().is_some_and(|n| !n.backup) && accounts[idx].proxy_assignment_shared;
+      if let Some(node) = pick_free_node(
+        accounts,
+        nodes,
+        accounts[idx].provider_id.as_str(),
+        health,
+        now_ms,
+        false,
+        !shared_main,
+      ) {
+        set_assignment(&mut accounts[idx], &node, false, now_ms);
+      }
     }
   }
 
-  // 6) 均衡收尾：只在负载差 >1 时挪共用号（粘性不乱跳）。跨池绑定
-  //    约束下未必全局差 <=1，但单池内保证。
+  // 4.2) 主节点共用到 2：待分配、备用自动号（主节点还有 2 号内容量
+  //      就迁回，不继续占备用）、主节点上已超 2 的临时共用号。
+  {
+    let mut order: Vec<usize> = (0..accounts.len())
+      .filter(|&i| {
+        is_waiting(accounts, i)
+          || (movable_auto(accounts, i)
+            && current_pool_node(&accounts[i], &nodes_by_pool).is_some_and(|n| {
+              n.backup
+                || (accounts[i].proxy_assignment_shared && current_node_load(accounts, i) > 2)
+            }))
+      })
+      .collect();
+    sort_account_indices(accounts, &mut order);
+    for idx in order {
+      let current = current_pool_node(&accounts[idx], &nodes_by_pool);
+      let eligible = is_waiting(accounts, idx)
+        || (movable_auto(accounts, idx)
+          && current.as_ref().is_some_and(|n| {
+            n.backup
+              || (accounts[idx].proxy_assignment_shared && current_node_load(accounts, idx) > 2)
+          }));
+      if !eligible {
+        continue;
+      }
+      let Some(nodes) = accounts[idx]
+        .proxy_pool_id
+        .as_deref()
+        .and_then(|pid| nodes_by_pool.get(pid))
+      else {
+        continue;
+      };
+      if let Some(node) = pick_shared_node(
+        accounts,
+        nodes,
+        accounts[idx].provider_id.as_str(),
+        health,
+        now_ms,
+        Some(false),
+        Some(1),
+        current.as_ref().map(|n| n.fingerprint.as_str()),
+      ) {
+        set_assignment(&mut accounts[idx], &node, true, now_ms);
+      }
+    }
+  }
+
+  // 4.3) 到这里再挤主节点就要 3 号一节点：启用已确认健康的备用，
+  //      备用内排他优先。备用临时共用号有空闲备用也拆回排他。
+  {
+    let mut order: Vec<usize> = (0..accounts.len())
+      .filter(|&i| {
+        is_waiting(accounts, i)
+          || (movable_auto(accounts, i)
+            && accounts[i].proxy_assignment_shared
+            && current_pool_node(&accounts[i], &nodes_by_pool).is_some_and(|n| {
+              n.backup || current_node_load(accounts, i) > 2
+            }))
+      })
+      .collect();
+    sort_account_indices(accounts, &mut order);
+    for idx in order {
+      let current = current_pool_node(&accounts[idx], &nodes_by_pool);
+      let waiting = is_waiting(accounts, idx);
+      let eligible = waiting
+        || (movable_auto(accounts, idx)
+          && accounts[idx].proxy_assignment_shared
+          && current
+            .as_ref()
+            .is_some_and(|n| n.backup || current_node_load(accounts, idx) > 2));
+      if !eligible {
+        continue;
+      }
+      let Some(nodes) = accounts[idx]
+        .proxy_pool_id
+        .as_deref()
+        .and_then(|pid| nodes_by_pool.get(pid))
+      else {
+        continue;
+      };
+      let shared_backup =
+        current.as_ref().is_some_and(|n| n.backup) && accounts[idx].proxy_assignment_shared;
+      if let Some(node) = pick_free_node(
+        accounts,
+        nodes,
+        accounts[idx].provider_id.as_str(),
+        health,
+        now_ms,
+        true,
+        !shared_backup,
+      ) {
+        set_assignment(&mut accounts[idx], &node, false, now_ms);
+      }
+    }
+  }
+
+  // 4.4) 备用共用到 2：待分配与仍超 2 的临时共用号。
+  {
+    let mut order: Vec<usize> = (0..accounts.len())
+      .filter(|&i| {
+        is_waiting(accounts, i)
+          || (movable_auto(accounts, i)
+            && accounts[i].proxy_assignment_shared
+            && current_node_load(accounts, i) > 2)
+      })
+      .collect();
+    sort_account_indices(accounts, &mut order);
+    for idx in order {
+      let eligible = is_waiting(accounts, idx)
+        || (movable_auto(accounts, idx)
+          && accounts[idx].proxy_assignment_shared
+          && current_node_load(accounts, idx) > 2);
+      if !eligible {
+        continue;
+      }
+      let Some(nodes) = accounts[idx]
+        .proxy_pool_id
+        .as_deref()
+        .and_then(|pid| nodes_by_pool.get(pid))
+      else {
+        continue;
+      };
+      let current = current_pool_node(&accounts[idx], &nodes_by_pool);
+      if let Some(node) = pick_shared_node(
+        accounts,
+        nodes,
+        accounts[idx].provider_id.as_str(),
+        health,
+        now_ms,
+        Some(true),
+        Some(1),
+        current.as_ref().map(|n| n.fingerprint.as_str()),
+      ) {
+        set_assignment(&mut accounts[idx], &node, true, now_ms);
+      }
+    }
+  }
+
+  // 5) 备用也全坏/不够：待分配号宁可超 2 挤负载最少的可用节点
+  //    （主健康/未知、备用仅健康），不长期不可用；全坏才待分配报错。
+  {
+    let mut waiting: Vec<usize> =
+      (0..accounts.len()).filter(|&i| is_waiting(accounts, i)).collect();
+    sort_account_indices(accounts, &mut waiting);
+    for idx in waiting {
+      let Some(nodes) = accounts[idx]
+        .proxy_pool_id
+        .as_deref()
+        .and_then(|pid| nodes_by_pool.get(pid))
+      else {
+        continue;
+      };
+      if let Some(node) = pick_shared_node(
+        accounts,
+        nodes,
+        accounts[idx].provider_id.as_str(),
+        health,
+        now_ms,
+        None,
+        None,
+        None,
+      ) {
+        set_assignment(&mut accounts[idx], &node, true, now_ms);
+      }
+    }
+  }
+
+  // 6) 超额均衡收尾：只挪已超 2 的自动临时共用号，且负载差 >1 才挪
+  //    （例如主 4 / 备 2 挪成 3/3）；2 号内的粘性分配绝不因备用
+  //    空着就被均衡勾走。钉住与活动中的号不碰。
   for _ in 0..accounts.len().saturating_mul(2) {
-    let loads = node_loads(accounts);
-    let mut moved = false;
     let mut shared: Vec<usize> = (0..accounts.len())
       .filter(|&i| {
-        accounts[i].proxy_assignment_shared
-          && !accounts[i].proxy_assignment_pinned
-          && !busy_indices.contains(&i)
+        movable_auto(accounts, i)
+          && accounts[i].proxy_assignment_shared
+          && current_node_load(accounts, i) > 2
       })
       .collect();
-    shared.sort_by(|&x, &y| account_sort_key(&accounts[x]).cmp(&account_sort_key(&accounts[y])));
+    sort_account_indices(accounts, &mut shared);
+    let mut moved = false;
     for idx in shared {
-      let Some(pool_id) = accounts[idx].proxy_pool_id.clone() else { continue };
-      let Some(nodes) = nodes_by_pool.get(&pool_id) else { continue };
-      let provider_id = accounts[idx].provider_id.as_str().to_string();
-      let current = accounts[idx]
-        .proxy_node_fingerprint
-        .as_ref()
-        .map(|fp| {
-          loads
-            .get(&node_key(&provider_id, fp))
-            .copied()
-            .unwrap_or(0)
-        })
-        .unwrap_or(0);
-      let best = nodes
-        .iter()
-        .filter(|n| {
-          !n.templated && health_state(health, &n.fingerprint, now_ms) != HealthState::Cooldown
-        })
-        .enumerate()
-        .min_by_key(|(i, n)| {
-          (
-            loads
-              .get(&node_key(&provider_id, &n.fingerprint))
-              .copied()
-              .unwrap_or(0),
-            *i,
-          )
-        })
-        .map(|(_, n)| n.clone());
-      if let Some(node) = best {
-        let min_load = loads
-          .get(&node_key(&provider_id, &node.fingerprint))
-          .copied()
-          .unwrap_or(0);
-        if current > min_load + 1
-          && accounts[idx].proxy_node_fingerprint.as_deref() != Some(node.fingerprint.as_str())
-        {
+      let Some(nodes) = accounts[idx]
+        .proxy_pool_id
+        .as_deref()
+        .and_then(|pid| nodes_by_pool.get(pid))
+      else {
+        continue;
+      };
+      let current = current_pool_node(&accounts[idx], &nodes_by_pool);
+      let current_load = current_node_load(accounts, idx);
+      if let Some(node) = pick_shared_node(
+        accounts,
+        nodes,
+        accounts[idx].provider_id.as_str(),
+        health,
+        now_ms,
+        None,
+        None,
+        current.as_ref().map(|n| n.fingerprint.as_str()),
+      ) {
+        let target_load =
+          node_load(accounts, accounts[idx].provider_id.as_str(), &node.fingerprint);
+        if current_load > target_load + 1 {
           set_assignment(&mut accounts[idx], &node, true, now_ms);
           moved = true;
           break;
@@ -604,9 +862,13 @@ pub fn assign_specific(
   Ok(evicted)
 }
 
-/// 一键临时共用：选本池一个已被排他占用且未已知坏的节点（健康优先），
-/// 或调用方指定的节点。无可用节点时明确报错，不直连。
-pub fn share_temporarily(
+/// 手工强制共用所选节点（未指定时选健康优先的可用节点）。
+/// 与池自动产生的临时共用不同，这里必须尊重用户选择：同平台已有
+/// 排他主号时落为「钉住·共用」，同平台空闲（或模板会话）时落为
+/// 钉住的非共用分配。rebalance 的自动拆分与均衡都跳过钉住号，
+/// 所以即使池里另有空闲节点也不会把这次选择拆走；节点冷却仍拒绝，
+/// 节点之后确认不可用时仍按既有语义释放并 failover。
+pub fn share_manually(
   accounts: &mut [AccountRecord],
   pools: &[ProxyPool],
   health: &[ProxyNodeHealth],
@@ -634,13 +896,33 @@ pub fn share_temporarily(
           .cloned()
       }),
   }
-  .ok_or_else(|| "本池没有可临时共用的可用节点（全部冷却）".to_string())?;
+  .ok_or_else(|| "本池没有可共用的可用节点（全部冷却）".to_string())?;
   if health_state(health, &node.fingerprint, now_ms) == HealthState::Cooldown {
-    return Err("该节点已知不可用（冷却中），不能临时共用".to_string());
+    return Err("该节点已知不可用（冷却中），不能共用".to_string());
   }
+  let key = account_node_key(&accounts[account_idx], &node.fingerprint);
+  let shared = !node.templated
+    && exclusive_occupancy(accounts, pools)
+      .get(&key)
+      .is_some_and(|&occupant| occupant != account_idx);
   let label = node.label.clone();
-  set_assignment(&mut accounts[account_idx], &node, true, now_ms);
+  set_assignment(&mut accounts[account_idx], &node, shared, now_ms);
+  accounts[account_idx].proxy_assignment_pinned = true;
   Ok(label)
+}
+
+/// 退回自动分配：只清手工/收池钉住，不先把账号打成待分配。
+/// 调用方随后 rebalance：原钉住共用有空闲就拆回排他、无空闲按
+/// 临时共用均衡；原钉住独占则成为自动独占并保持粘性，避免无谓换出口。
+pub fn return_to_automatic(
+  accounts: &mut [AccountRecord],
+  account_idx: usize,
+) -> Result<(), String> {
+  if accounts[account_idx].proxy_pool_id.is_none() {
+    return Err("账号未绑定代理池".to_string());
+  }
+  accounts[account_idx].proxy_assignment_pinned = false;
+  Ok(())
 }
 
 /// 账号改绑池时，若目标池里有它原来的代理（独立代理或旧池分配节点，
@@ -818,6 +1100,7 @@ pub fn apply_existing_proxy_migration(
     id: pool_id,
     name,
     proxies: plan.proxies.clone(),
+    backup_proxies: Vec::new(),
     timezone: None,
     updated_at_ms: now_ms,
   };
@@ -904,9 +1187,16 @@ mod tests {
       id: id.to_string(),
       name: id.to_string(),
       proxies: proxies.iter().map(|s| s.to_string()).collect(),
+      backup_proxies: Vec::new(),
       timezone: None,
       updated_at_ms: 1,
     }
+  }
+
+  fn pool_with_backup(id: &str, proxies: &[&str], backup: &[&str]) -> ProxyPool {
+    let mut p = pool(id, proxies);
+    p.backup_proxies = backup.iter().map(|s| s.to_string()).collect();
+    p
   }
 
   fn account(uuid: &str, pool_id: &str) -> AccountRecord {
@@ -1019,14 +1309,13 @@ mod tests {
   }
 
   #[test]
-  fn temp_share_returns_to_exclusive_when_free() {
+  fn automatic_temp_share_returns_to_exclusive_when_free() {
     let pools = vec![pool("p", &[N1, N2])];
     let mut accounts = vec![account("a1", "p"), account("a2", "p")];
     let one_bad = vec![health(N1, true, 0), health(N2, false, 10_000)];
     rebalance(&mut accounts, &pools, &one_bad, 5_000, true);
     assert!(accounts[1].proxy_assignment_shared); // 自动共用
-    share_temporarily(&mut accounts, &pools, &one_bad, 1, None, 5_100).unwrap();
-    assert!(accounts[1].proxy_assignment_shared);
+    assert!(!accounts[1].proxy_assignment_pinned);
     assert_eq!(
       accounts[0].proxy_node_fingerprint,
       accounts[1].proxy_node_fingerprint
@@ -1037,6 +1326,104 @@ mod tests {
     assert_eq!(
       accounts[1].proxy_node_fingerprint.as_deref(),
       Some(manual_fingerprint(N2).as_str())
+    );
+  }
+
+  #[test]
+  fn manual_share_is_pinned_until_returned_to_automatic() {
+    let pools = vec![pool("p", &[N1, N2, N3])];
+    let good = vec![health(N1, true, 0), health(N2, true, 0), health(N3, true, 0)];
+    let mut accounts = vec![account("a1", "p"), account("a2", "p")];
+    rebalance(&mut accounts, &pools, &good, 5_000, true);
+    assert_eq!(
+      accounts[0].proxy_node_fingerprint.as_deref(),
+      Some(manual_fingerprint(N1).as_str())
+    );
+    assert_eq!(
+      accounts[1].proxy_node_fingerprint.as_deref(),
+      Some(manual_fingerprint(N2).as_str())
+    );
+
+    // N2/N3 都空闲也必须尊重手工选择：钉住共用 a1 的 N1，
+    // 紧接着的 rebalance 和之后的周期 rebalance 都不能拆走或均衡挪走。
+    share_manually(
+      &mut accounts,
+      &pools,
+      &good,
+      1,
+      Some(&manual_node_id(N1)),
+      5_100,
+    )
+    .unwrap();
+    rebalance(&mut accounts, &pools, &good, 5_200, false);
+    rebalance(&mut accounts, &pools, &good, 20_000, true);
+    assert!(accounts[1].proxy_assignment_shared);
+    assert!(accounts[1].proxy_assignment_pinned);
+    assert_eq!(
+      accounts[1].proxy_node_fingerprint.as_deref(),
+      Some(manual_fingerprint(N1).as_str())
+    );
+    assert!(!accounts[0].proxy_assignment_shared);
+
+    // 退回自动只清钉住；随后 rebalance 立即把临时共用拆到空闲节点。
+    return_to_automatic(&mut accounts, 1).unwrap();
+    rebalance(&mut accounts, &pools, &good, 21_000, true);
+    assert!(!accounts[1].proxy_assignment_shared);
+    assert!(!accounts[1].proxy_assignment_pinned);
+    assert_eq!(
+      accounts[1].proxy_node_fingerprint.as_deref(),
+      Some(manual_fingerprint(N2).as_str())
+    );
+
+    // 所选节点同平台空闲时不是假共用，而是钉住独占。
+    share_manually(
+      &mut accounts,
+      &pools,
+      &good,
+      1,
+      Some(&manual_node_id(N3)),
+      22_000,
+    )
+    .unwrap();
+    rebalance(&mut accounts, &pools, &good, 22_100, true);
+    assert!(!accounts[1].proxy_assignment_shared);
+    assert!(accounts[1].proxy_assignment_pinned);
+    assert_eq!(
+      accounts[1].proxy_node_fingerprint.as_deref(),
+      Some(manual_fingerprint(N3).as_str())
+    );
+  }
+
+  #[test]
+  fn manual_share_rejects_cooldown_without_changing_assignment() {
+    let pools = vec![pool("p", &[N1, N2])];
+    let health = vec![health(N1, true, 0), health(N2, false, 10_000)];
+    let mut accounts = vec![account("a1", "p"), account("a2", "p")];
+    rebalance(&mut accounts, &pools, &health, 5_000, true);
+    let before = (
+      accounts[1].proxy_pool_node_id.clone(),
+      accounts[1].proxy_node_fingerprint.clone(),
+      accounts[1].proxy_assignment_shared,
+      accounts[1].proxy_assignment_pinned,
+    );
+    let err = share_manually(
+      &mut accounts,
+      &pools,
+      &health,
+      1,
+      Some(&manual_node_id(N2)),
+      5_100,
+    )
+    .unwrap_err();
+    assert!(err.contains("冷却"), "{err}");
+    assert_eq!(
+      before,
+      (
+        accounts[1].proxy_pool_node_id.clone(),
+        accounts[1].proxy_node_fingerprint.clone(),
+        accounts[1].proxy_assignment_shared,
+        accounts[1].proxy_assignment_pinned,
+      )
     );
   }
 
@@ -1357,4 +1744,106 @@ mod tests {
       .iter()
       .all(|e| !e.assignment_shared && e.peer_indices.is_empty()));
   }
+  #[test]
+  fn backup_only_when_main_would_exceed_two_per_node() {
+    let pools = vec![pool_with_backup("p", &[N1], &[N2])];
+    let good = vec![health(N1, true, 0), health(N2, true, 0)];
+    let fp = |a: &AccountRecord| a.proxy_node_fingerprint.clone();
+    // 2 号：主节点共用到 2，备用平常不用。
+    let mut two = vec![account("a1", "p"), account("a2", "p")];
+    rebalance(&mut two, &pools, &good, 5_000, true);
+    assert!(two.iter().all(|a| fp(a) == Some(manual_fingerprint(N1))));
+    // 跨平台各 2 号也一样：阈值同平台算，备用仍不用。
+    let mut cross = vec![
+      account("a1", "p"),
+      account("a2", "p"),
+      account_as(ProviderId::hark(), "h1", "p"),
+      account_as(ProviderId::hark(), "h2", "p"),
+    ];
+    rebalance(&mut cross, &pools, &good, 5_000, true);
+    assert!(cross.iter().all(|a| fp(a) == Some(manual_fingerprint(N1))));
+    // 3 号再挤就要 3 号一主节点：启用健康备用，备用内排他。
+    let mut three = vec![account("a1", "p"), account("a2", "p"), account("a3", "p")];
+    rebalance(&mut three, &pools, &good, 5_000, true);
+    assert_eq!(three.iter().filter(|a| fp(a) == Some(manual_fingerprint(N1))).count(), 2);
+    assert_eq!(fp(&three[2]), Some(manual_fingerprint(N2)));
+    assert!(!three[2].proxy_assignment_shared);
+    // 4 号：备用也共用到 2。
+    let mut four = vec![
+      account("a1", "p"),
+      account("a2", "p"),
+      account("a3", "p"),
+      account("a4", "p"),
+    ];
+    rebalance(&mut four, &pools, &good, 5_000, true);
+    assert_eq!(four.iter().filter(|a| fp(a) == Some(manual_fingerprint(N1))).count(), 2);
+    assert_eq!(four.iter().filter(|a| fp(a) == Some(manual_fingerprint(N2))).count(), 2);
+    // 备用未知（未确认健康）不抢先启用；备用全坏也一样，宁可主节点超 2。
+    for health in [
+      vec![health(N1, true, 0)],
+      vec![health(N1, true, 0), health(N2, false, 10_000)],
+    ] {
+      let mut a = vec![account("a1", "p"), account("a2", "p"), account("a3", "p")];
+      let r = rebalance(&mut a, &pools, &health, 5_000, true);
+      assert_eq!((r.assigned, r.waiting), (3, 0));
+      assert!(a.iter().all(|x| fp(x) == Some(manual_fingerprint(N1))));
+    }
+    // 备用不够：5 号超 2 均衡挤（3/2），账号不不可用；全坏才待分配。
+    let mut five: Vec<_> = (1..=5).map(|i| account(&format!("a{i}"), "p")).collect();
+    let r = rebalance(&mut five, &pools, &good, 5_000, true);
+    assert_eq!((r.assigned, r.waiting), (5, 0));
+    assert_eq!(five.iter().filter(|a| fp(a) == Some(manual_fingerprint(N1))).count(), 3);
+    assert_eq!(five.iter().filter(|a| fp(a) == Some(manual_fingerprint(N2))).count(), 2);
+    let all_bad = vec![health(N1, false, 10_000), health(N2, false, 10_000)];
+    assert_eq!(rebalance(&mut five, &pools, &all_bad, 6_000, true).waiting, 5);
+  }
+
+  #[test]
+  fn backup_failover_recovers_to_main_when_idle_and_pinned_stays() {
+    let pools = vec![pool_with_backup("p", &[N1, N2], &[N3])];
+    let good = vec![health(N1, true, 0), health(N2, true, 0), health(N3, true, 0)];
+    let mut accounts: Vec<_> = (1..=4).map(|i| account(&format!("a{i}"), "p")).collect();
+    rebalance(&mut accounts, &pools, &good, 5_000, true);
+    assert!(accounts
+      .iter()
+      .all(|a| a.proxy_node_fingerprint.as_deref() != Some(manual_fingerprint(N3).as_str())));
+    // N2 坏：剩一个主节点已 2 号，掉下来的两号进备用（排他+共用）。
+    let n2_bad = vec![health(N1, true, 0), health(N2, false, 10_000), health(N3, true, 0)];
+    rebalance(&mut accounts, &pools, &n2_bad, 6_000, true);
+    let on_backup: Vec<usize> = accounts
+      .iter()
+      .enumerate()
+      .filter(|(_, a)| a.proxy_node_fingerprint.as_deref() == Some(manual_fingerprint(N3).as_str()))
+      .map(|(i, _)| i)
+      .collect();
+    assert_eq!(on_backup.len(), 2);
+    // N2 恢复但备用号正在用（busy）：不硬切；空闲后周期再平衡迁回主节点。
+    let busy: HashSet<usize> = on_backup.iter().copied().collect();
+    rebalance_deferring(&mut accounts, &pools, &good, 20_000, true, &busy);
+    assert!(on_backup.iter().all(|&i| {
+      accounts[i].proxy_node_fingerprint.as_deref() == Some(manual_fingerprint(N3).as_str())
+    }));
+    rebalance(&mut accounts, &pools, &good, 21_000, true);
+    assert!(accounts
+      .iter()
+      .all(|a| a.proxy_node_fingerprint.as_deref() != Some(manual_fingerprint(N3).as_str())));
+    assert_eq!(
+      accounts
+        .iter()
+        .filter(|a| a.proxy_node_fingerprint.as_deref() == Some(manual_fingerprint(N2).as_str()))
+        .count(),
+      2
+    );
+    // 手工钉在备用：主节点有容量也不自动迁回。
+    let mut pinned = vec![account("a1", "p"), account("a2", "p")];
+    rebalance(&mut pinned, &pools, &good, 5_000, true);
+    share_manually(&mut pinned, &pools, &good, 1, Some(&manual_node_id(N3)), 5_100).unwrap();
+    rebalance(&mut pinned, &pools, &good, 20_000, true);
+    assert!(pinned[1].proxy_assignment_pinned);
+    assert_eq!(
+      pinned[1].proxy_node_fingerprint.as_deref(),
+      Some(manual_fingerprint(N3).as_str())
+    );
+  }
+
 }

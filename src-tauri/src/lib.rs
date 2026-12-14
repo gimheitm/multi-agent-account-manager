@@ -750,7 +750,7 @@ async fn set_modal_active(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   active: bool,
-) -> Result<ManagerSnapshot, String> {
+) -> Result<(), String> {
   mgr.set_modal_active(&app, active).await
 }
 
@@ -895,6 +895,7 @@ async fn save_proxy_pool(
   id: Option<String>,
   name: String,
   raw_proxies: Vec<String>,
+  raw_backup_proxies: Vec<String>,
   timezone: Option<String>,
   account_keys: Vec<AccountKey>,
 ) -> Result<ManagerSnapshot, String> {
@@ -902,7 +903,7 @@ async fn save_proxy_pool(
     return Err("仅账号管理页可以配置代理池".to_string());
   }
   mgr
-    .save_proxy_pool(&app, id.as_deref(), &name, &raw_proxies, timezone.as_deref(), &account_keys)
+    .save_proxy_pool(&app, id.as_deref(), &name, &raw_proxies, &raw_backup_proxies, timezone.as_deref(), &account_keys)
     .await
 }
 

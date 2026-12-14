@@ -5050,6 +5050,7 @@ pub struct ProxyPoolNodeView {
   pub fingerprint: String,
   pub label: String,
   pub templated: bool,
+  pub backup: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6015,6 +6016,7 @@ impl SessionManager {
           fingerprint: n.fingerprint,
           label: n.label,
           templated: n.templated,
+          backup: n.backup,
         })
         .collect(),
       account_errors,
@@ -6263,6 +6265,17 @@ impl SessionManager {
             continue;
           }
           for node in crate::proxy_pool::pool_nodes(pool) {
+            // 未启用的健康备用低频探测（30 分钟），不给备用出口制造
+            // 日常流量；未知/冷却到期照常探，保存与手动重探全探，
+            // 自动启用只认已确认健康。已在用的备用按主节点 5 分钟。
+            let in_use = locked.store.accounts.iter().any(|a| {
+              a.proxy_node_fingerprint.as_deref() == Some(node.fingerprint.as_str())
+            });
+            let healthy_interval = if node.backup && !in_use {
+              30 * 60_000
+            } else {
+              5 * 60_000
+            };
             let due = match locked
               .store
               .proxy_node_health
@@ -6271,7 +6284,7 @@ impl SessionManager {
             {
               None => true,
               Some(h) if !h.ok => h.cooldown_until_ms <= now,
-              Some(h) => now.saturating_sub(h.checked_at_ms) >= 5 * 60_000,
+              Some(h) => now.saturating_sub(h.checked_at_ms) >= healthy_interval,
             };
             if due {
               set.insert(node.fingerprint);
@@ -7755,6 +7768,7 @@ impl SessionManager {
     pool_id: Option<&str>,
     raw_name: &str,
     raw_proxies: &[String],
+    raw_backup_proxies: &[String],
     raw_timezone: Option<&str>,
     account_keys: &[AccountKey],
   ) -> Result<ManagerSnapshot, String> {
@@ -7766,6 +7780,16 @@ impl SessionManager {
     if proxies.is_empty() {
       return Err("请至少输入一条有效代理地址".to_string());
     }
+    // 备用与主节点同一套格式（端口区间/模板/容错）；同一指纹两边
+    // 都填时只留主节点，免得平常被当备用绕开。
+    let main_fingerprints: HashSet<String> = proxies
+      .iter()
+      .map(|raw| crate::proxy_pool::manual_fingerprint(raw))
+      .collect();
+    let backup_proxies: Vec<String> = Self::expand_proxy_pool_entries(raw_backup_proxies)?
+      .into_iter()
+      .filter(|raw| !main_fingerprints.contains(&crate::proxy_pool::manual_fingerprint(raw)))
+      .collect();
     let timezone = raw_timezone
       .map(platform::parse_account_timezone)
       .transpose()?
@@ -7812,25 +7836,11 @@ impl SessionManager {
           Some(((acc.provider_id.clone(), acc.uuid.clone()), original))
         })
         .collect();
-      let old_fingerprints: Option<HashSet<String>> = locked
-        .store
-        .proxy_pools
-        .iter()
-        .find(|p| p.id == resolved_id)
-        .map(|p| {
-          crate::proxy_pool::pool_nodes(p)
-            .into_iter()
-            .map(|n| n.fingerprint)
-            .collect()
-        });
-      let new_fingerprints: HashSet<String> = proxies
-        .iter()
-        .map(|raw| crate::proxy_pool::manual_fingerprint(raw))
-        .collect();
       let pool = ProxyPool {
         id: resolved_id.clone(),
         name: name.to_string(),
         proxies,
+        backup_proxies,
         timezone: timezone.clone(),
         updated_at_ms: now_ms(),
       };
@@ -7843,17 +7853,8 @@ impl SessionManager {
         .store
         .deleted_proxy_pool_tombstones
         .retain(|t| t.pool_id != resolved_id);
-      // 用户明确改了节点集合（加/删节点）时，旧的钉住共用解除钉住，
-      // 让新增空闲节点能把共用号拆回排他；节点没变则原出口继续钉住。
-      if old_fingerprints.is_some_and(|old| old != new_fingerprints) {
-        for acc in &mut locked.store.accounts {
-          if acc.proxy_pool_id.as_deref() == Some(resolved_id.as_str())
-            && acc.proxy_assignment_shared
-          {
-            acc.proxy_assignment_pinned = false;
-          }
-        }
-      }
+      // 节点集合变化不解除钉住：手工共用/收池原出口要退回自动，
+      // 由分配行「自动」明确操作；新增备用更不该顺手打乱现有出口。
       let mut newly_bound = Vec::new();
       let mut unbound_keys = Vec::new();
       for (idx, acc) in locked.store.accounts.iter_mut().enumerate() {
@@ -8018,7 +8019,7 @@ impl SessionManager {
     Ok(results)
   }
 
-  /// 分配动作：recheck / share_temp / assign_node（force=确认抢占）。
+  /// 分配动作：recheck / share_node（手工钉住共用）/ return_auto / assign_node（force=确认抢占）。
   pub async fn proxy_assignment_action(
     &self,
     app: &AppHandle,
@@ -8046,8 +8047,8 @@ impl SessionManager {
     let pools = locked.store.proxy_pools.clone();
     let health = locked.store.proxy_node_health.clone();
     let notice = match action {
-      "share_temp" => {
-        let label = crate::proxy_pool::share_temporarily(
+      "share_node" => {
+        let label = crate::proxy_pool::share_manually(
           &mut locked.store.accounts,
           &pools,
           &health,
@@ -8055,7 +8056,11 @@ impl SessionManager {
           node_id,
           now_ms(),
         )?;
-        Some(format!("临时共用 {label} 已应用（若已有空闲健康节点会直接排他，之后恢复也会自动拆回）"))
+        Some(format!("已手工钉住 {label}；不会被自动拆分或均衡挪走，点「自动」可退回池分配"))
+      }
+      "return_auto" => {
+        crate::proxy_pool::return_to_automatic(&mut locked.store.accounts, idx)?;
+        Some("已退回自动分配".to_string())
       }
       "assign_node" => {
         let node_id = node_id.ok_or_else(|| "请选择节点".to_string())?;
@@ -8143,7 +8148,7 @@ impl SessionManager {
                     } else if peers.is_empty() {
                       "排他节点"
                     } else if acc.proxy_assignment_pinned {
-                      "原出口共用节点"
+                      "钉住共用节点"
                     } else {
                       "临时共用节点"
                     },
@@ -13381,14 +13386,16 @@ impl SessionManager {
     &self,
     app: &AppHandle,
     active: bool,
-  ) -> Result<ManagerSnapshot, String> {
+  ) -> Result<(), String> {
     let mut locked = self.inner.lock().await;
     locked.modal_active = active;
     #[cfg(desktop)]
     Self::apply_desktop_layout_locked(app, &locked);
     #[cfg(not(desktop))]
     let _ = app;
-    Ok(Self::snapshot_from_locked(&locked))
+    // 只切换原生 webview 显隐：前端已有当前快照，不再克隆+序列化
+    // 全量 ManagerSnapshot（群聊/单聊/媒体都在里面）挡在开窗路径上。
+    Ok(())
   }
 
   pub async fn set_desktop_drawer_open(

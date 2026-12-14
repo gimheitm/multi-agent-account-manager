@@ -96,6 +96,7 @@ export interface ProxyPool {
   id: string;
   name: string;
   proxies: string[];
+  backupProxies?: string[];
   timezone: string | null;
   updatedAtMs?: number;
 }
@@ -115,6 +116,7 @@ export interface ProxyPoolNodeView {
   fingerprint: string;
   label: string;
   templated: boolean;
+  backup?: boolean;
 }
 
 export interface ExistingProxyMigrationRow {

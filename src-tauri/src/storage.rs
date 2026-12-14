@@ -269,6 +269,10 @@ pub struct ProxyPool {
   pub name: String,
   #[serde(default)]
   pub proxies: Vec<String>,
+  /// 备用节点：平常不参与自动分配；同平台主节点再挤就要超过
+  /// 2 号/节点时才启用健康备用。旧数据/旧同步包无此字段时为空。
+  #[serde(default)]
+  pub backup_proxies: Vec<String>,
   #[serde(default)]
   pub timezone: Option<String>,
   #[serde(default)]

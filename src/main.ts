@@ -154,14 +154,14 @@ function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord
     (n) => n.poolId === pool.id && n.nodeId === acc.proxyPoolNodeId
   );
   if (!node) return "无可用节点";
-  if (node.templated) return "模板会话";
+  if (node.templated) return node.backup ? "备用·模板会话" : "模板会话";
   const peers = state.accounts.filter(
     (a) =>
       a.providerId === acc.providerId &&
       a.uuid !== acc.uuid &&
       a.proxyNodeFingerprint === node.fingerprint
   );
-  // 钉住 = 收池时的原节点或手工改派：不参与自动拆分/均衡，冲突裁决优先；
+  // 钉住 = 收池时的原节点、手工改派或手工共用：不参与自动拆分/均衡，冲突裁决优先；
   // 节点确认坏了仍会切换，恢复后不保证回原节点。自动 = 池分配的，同样粘性。
   const kind = peers.length === 0
     ? acc.proxyAssignmentPinned
@@ -174,7 +174,8 @@ function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord
       : acc.proxyAssignmentPinned
         ? "钉住·主号"
         : "自动·主号";
-  return peers.length > 0 ? `${kind} · 与 ${peers.map((a) => a.alias).join("、")} 共用` : kind;
+  const label = node.backup ? `备用·${kind}` : kind;
+  return peers.length > 0 ? `${label} · 与 ${peers.map((a) => a.alias).join("、")} 共用` : label;
 }
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
@@ -189,6 +190,7 @@ type ModalMode =
       poolId: string | null;
       nameDraft: string;
       proxiesDraft: string;
+      backupProxiesDraft: string;
       timezoneDraft: string;
       selectedAccounts: AccountKey[];
       testing?: boolean;
@@ -2234,18 +2236,20 @@ async function setModal(next: ModalMode): Promise<void> {
     modalCardScrollTop = 0;
   }
   modal = next;
-  if (wasActive !== isActive) {
-    try {
-      snapshot = await invoke<ManagerSnapshot>("set_modal_active", {
-        active: isActive,
-      });
-    } catch (err) {
-      if (snapshot) {
-        snapshot = { ...snapshot, notice: String(err) };
-      }
-    }
-  }
+  // 先发原生 webview 显隐 IPC、立刻用现有快照渲染弹窗，两边并行；
+  // 以前等后端回全量快照才 render，开设置/代理池要串行付两份耗时。
+  // 弹窗 DOM 在原生页底下先建好，隐藏完成即露出；关闭同理。
+  const layoutPromise =
+    wasActive !== isActive
+      ? invoke("set_modal_active", { active: isActive }).catch((err) => {
+          if (snapshot) {
+            snapshot = { ...snapshot, notice: String(err) };
+            render();
+          }
+        })
+      : null;
   render();
+  if (layoutPromise) await layoutPromise;
   if (next.kind === "add" || next.kind === "rename") {
     const input = document.querySelector<HTMLInputElement>("#modal-alias-input");
     if (input) {
@@ -2841,7 +2845,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="setting-field">
             <div class="setting-field-head">
               <span class="modal-desc">Chrome 浏览器伴侣</span>
-              <span class="shortcut-status-pill ${bridgeStatus?.running ? "ok" : bridgeStatus?.lastError ? "err" : ""}" title="${escapeHtml(bridgeStatus?.lastError ?? bridgeStatusText)}">${escapeHtml(bridgeStatusText)}</span>
+              <span id="modal-bridge-status-pill" class="shortcut-status-pill ${bridgeStatus?.running ? "ok" : bridgeStatus?.lastError ? "err" : ""}" title="${escapeHtml(bridgeStatus?.lastError ?? bridgeStatusText)}">${escapeHtml(bridgeStatusText)}</span>
             </div>
             <label class="setting-row" for="modal-bridge-enabled-checkbox">
               <span class="setting-label">启用桌面端本地桥接服务（仅限 127.0.0.1 扩展连接）</span>
@@ -3545,7 +3549,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           ${
             ppModal.pendingForce
-              ? `<div class="update-error-box" role="alert">${escapeHtml(ppModal.pendingForce.message)} <button id="pool-force-assign-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>确认抢占</button></div>`
+              ? `<div class="update-error-box" role="alert">${escapeHtml(ppModal.pendingForce.message)} <button id="pool-share-pending-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>共用这个节点</button> <button id="pool-force-assign-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>确认抢占</button></div>`
               : ""
           }
           <div class="pool-assignment-list">
@@ -3562,18 +3566,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           ${savedNodes
                             .map(
                               (node) =>
-                                `<option value="${escapeHtml(node.nodeId)}" ${acc.proxyPoolNodeId === node.nodeId ? "selected" : ""}>${escapeHtml(node.label)}${node.templated ? "（模板）" : ""} · ${escapeHtml(proxyNodeHealthText(state, node.fingerprint))}</option>`
+                                `<option value="${escapeHtml(node.nodeId)}" ${acc.proxyPoolNodeId === node.nodeId ? "selected" : ""}>${node.backup ? "备用 · " : ""}${escapeHtml(node.label)}${node.templated ? "（模板）" : ""} · ${escapeHtml(proxyNodeHealthText(state, node.fingerprint))}</option>`
                             )
                             .join("")}
                         </select>
                         <button class="mini-btn" data-assignment-action="assign_node" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""}>改派</button>
-                        <button class="mini-btn" data-assignment-action="share_temp" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""} title="临时共用所选节点">共用</button>
+                        <button class="mini-btn" data-assignment-action="share_node" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""} title="手工强制共用所选节点并钉住；有空闲节点也不会被自动拆走">共用</button>
+                        <button class="mini-btn" data-assignment-action="return_auto" type="button" ${saving || !acc.proxyAssignmentPinned ? "disabled" : ""} title="清掉钉住，退回池自动分配">自动</button>
                       </div>`
                     )
                     .join("")
             }
           </div>
-          <div class="modal-hint">钉住 = 收池原节点或手工改派，不参与自动拆分/均衡；自动 = 池分配的。两者节点坏了都会切换，恢复不保证回原节点。同平台无空闲才临时共用，全池都坏才报错，永不直连。</div>
+          <div class="modal-hint">钉住 = 收池原节点、手工改派或手工共用，不参与自动拆分/均衡；点「自动」退回池分配。两者节点坏了都会切换，恢复不保证回原节点。自动分配先主节点排他、共用到 2 号/节点，再挤才启用健康备用；主节点恢复后备用自动号空闲时迁回，全坏才报错，永不直连。</div>
         </div>`
       : `<div class="pool-assignment-panel pool-assignment-main pool-assignment-empty">
           <div class="modal-desc">实际分配</div>
@@ -3590,7 +3595,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${pools
               .map(
                 (p) =>
-                  `<button class="pool-tab-btn ${ppModal.poolId === p.id ? "active" : ""}" data-select-pool="${escapeHtml(p.id)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.name)} <span>(${p.proxies.length})</span></button>`
+                  `<button class="pool-tab-btn ${ppModal.poolId === p.id ? "active" : ""}" data-select-pool="${escapeHtml(p.id)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.name)} <span>(${p.proxies.length}${p.backupProxies?.length ? `+${p.backupProxies.length}备` : ""})</span></button>`
               )
               .join("")}
             <button id="pool-new-tab-btn" class="pool-tab-btn ${!ppModal.poolId ? "active" : ""}" type="button" ${saving ? "disabled" : ""}>+ 新建池</button>
@@ -3625,6 +3630,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     </div>`
                   : ""
               }
+              <label class="modal-desc" for="pool-backup-proxies-input">备用节点（可选，平常不用；同平台主节点再挤就要超过 2 号/节点时才启用健康备用）</label>
+              <textarea id="pool-backup-proxies-input" class="modal-input pool-textarea pool-backup-textarea" rows="3" placeholder="格式同主节点，支持端口区间与模板；一行一条" spellcheck="false" ${saving ? "disabled" : ""}>${escapeHtml(ppModal.backupProxiesDraft)}</textarea>
               <label class="modal-desc" for="pool-timezone-input">联动默认时区（可选）</label>
               <input id="pool-timezone-input" class="modal-input" maxlength="64" placeholder="如 America/Los_Angeles（新绑定账号自动应用）" value="${escapeHtml(ppModal.timezoneDraft)}" ${saving ? "disabled" : ""} />
               <div class="preset-chips">
@@ -7790,7 +7797,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const status = await invoke<BrowserBridgeStatus>("get_browser_bridge_status");
       if ((modal as ModalMode) === settingsModal) {
         settingsModal.bridgeStatus = status;
-        render();
+        // 只补丁状态药丸，不为一行状态再全量渲染整个应用；
+        // 有错误详情要多出一行提示时才走完整渲染。
+        const pill = document.querySelector<HTMLElement>("#modal-bridge-status-pill");
+        if (pill && !status.lastError) {
+          pill.textContent = status.running
+            ? `监听中 · ${status.connectedClients} 个扩展已连接`
+            : "未启用";
+          pill.className = `shortcut-status-pill ${status.running ? "ok" : ""}`;
+          pill.title = pill.textContent;
+        } else {
+          render();
+        }
       }
     } catch {
       // 状态读不到也不影响设置本身
@@ -8404,6 +8422,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       poolId: firstPool ? firstPool.id : null,
       nameDraft: firstPool ? firstPool.name : "默认代理池",
       proxiesDraft: firstPool ? firstPool.proxies.join("\n") : "",
+      backupProxiesDraft: firstPool ? (firstPool.backupProxies ?? []).join("\n") : "",
       timezoneDraft: firstPool?.timezone ?? "",
       selectedAccounts,
     });
@@ -8443,6 +8462,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           poolId: found.id,
           nameDraft: found.name,
           proxiesDraft: found.proxies.join("\n"),
+          backupProxiesDraft: (found.backupProxies ?? []).join("\n"),
           timezoneDraft: found.timezone ?? "",
           selectedAccounts: state.accounts
             .filter((a) => a.proxyPoolId === found.id)
@@ -8459,6 +8479,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         poolId: null,
         nameDraft: `代理池 ${(state.proxyPools ?? []).length + 1}`,
         proxiesDraft: "",
+        backupProxiesDraft: "",
         timezoneDraft: "",
         selectedAccounts: [],
       };
@@ -8473,6 +8494,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector<HTMLTextAreaElement>("#pool-proxies-input")?.addEventListener("input", (e) => {
       if (modal.kind === "proxy-pool") {
         modal.proxiesDraft = (e.currentTarget as HTMLTextAreaElement).value;
+        modal.testResults = undefined;
+      }
+    });
+    document.querySelector<HTMLTextAreaElement>("#pool-backup-proxies-input")?.addEventListener("input", (e) => {
+      if (modal.kind === "proxy-pool") {
+        modal.backupProxiesDraft = (e.currentTarget as HTMLTextAreaElement).value;
         modal.testResults = undefined;
       }
     });
@@ -8531,7 +8558,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#pool-test-btn")?.addEventListener("click", async () => {
       if (modal.kind !== "proxy-pool" || modal.testing) return;
-      const lines = ppModal.proxiesDraft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const lines = `${ppModal.proxiesDraft}\n${ppModal.backupProxiesDraft}`.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       modal.testing = true;
       modal.error = undefined;
       render();
@@ -8601,6 +8628,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           modal.poolId = created.id;
           modal.nameDraft = created.name;
           modal.proxiesDraft = created.proxies.join("\n");
+          modal.backupProxiesDraft = (created.backupProxies ?? []).join("\n");
           modal.timezoneDraft = created.timezone ?? "";
           modal.selectedAccounts = snapshot.accounts
             .filter((a) => a.proxyPoolId === created.id)
@@ -8671,6 +8699,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           false
         );
       });
+    });
+    document.querySelector("#pool-share-pending-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "proxy-pool" || !modal.pendingForce) return;
+      const pending = modal.pendingForce;
+      await runProxyAssignment(
+        "share_node",
+        pending.providerId,
+        pending.uuid,
+        pending.nodeId,
+        false
+      );
     });
     document.querySelector("#pool-force-assign-btn")?.addEventListener("click", async () => {
       if (modal.kind !== "proxy-pool" || !modal.pendingForce) return;
@@ -10709,6 +10748,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const backupLines = currentModal.backupProxiesDraft
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       currentModal.error = undefined;
       currentModal.saving = true;
       render();
@@ -10718,6 +10761,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           id: currentModal.poolId,
           name: currentModal.nameDraft.trim(),
           rawProxies: lines,
+          rawBackupProxies: backupLines,
           timezone: currentModal.timezoneDraft.trim() || null,
           accountKeys: currentModal.selectedAccounts,
         });
