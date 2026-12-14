@@ -6845,7 +6845,8 @@ impl SessionManager {
       let mut closed_any = false;
       if isolate_same_proxy {
         let mut duplicate_victims: Vec<AccountKey> = Vec::new();
-        let mut group_counts: HashMap<(ProviderId, String), usize> = HashMap::new();
+        // proxy_group_for_key 的字符串已含平台前缀（"{pid}|node|..."）。
+        let mut group_counts: HashMap<String, usize> = HashMap::new();
         for k in locked.warm_pool.keys() {
           *group_counts
             .entry(Self::proxy_group_for_key(&locked, k))
