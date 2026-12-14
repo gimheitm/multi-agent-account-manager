@@ -7062,7 +7062,7 @@ body.wx-col-resizing * {
   box-shadow: 0 18px 48px rgba(15, 23, 42, 0.18);
 }
 
-.desktop-shell .inline-modal .modal-card:not(.settings-modal-card):not(.direct-modal) > * {
+.desktop-shell .inline-modal .modal-card:not(.settings-modal-card):not(.direct-modal):not(.proxy-pool-modal) > * {
   flex-shrink: 0;
 }
 
@@ -7108,11 +7108,41 @@ body.wx-col-resizing * {
   flex-shrink: 0;
 }
 
-/* 代理池编辑器单独加宽：左配置、右实际分配；其它桌面弹窗尺寸不变。 */
+/* 代理池编辑器单独加宽：左配置、右实际分配；其它桌面弹窗尺寸不变。
+   注意它已从上面「> * flex-shrink: 0」规则里排除——那条选择器权重更高，
+   曾把工作区的 flex: 1 1 auto 压成不收缩，内容撑出弹窗、底栏被挤没、
+   列表滚不动。这里明确：头/页签/底栏不收缩，只有工作区收缩并滚动。 */
 .desktop-shell .inline-modal .proxy-pool-modal {
   width: min(1180px, calc(100vw - 48px));
   height: min(820px, calc(100vh - 48px));
+  max-height: calc(100vh - 48px);
   overflow: hidden;
+}
+
+.desktop-shell .proxy-pool-modal > :not(.proxy-pool-workspace) {
+  flex-shrink: 0;
+}
+
+.pool-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pool-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 2px 1px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-sub);
+}
+
+.pool-group-head span {
+  font-weight: 500;
+  color: var(--text-muted);
 }
 
 .desktop-shell .proxy-pool-modal > .proxy-pool-workspace {
@@ -7173,18 +7203,24 @@ body.wx-col-resizing * {
   .desktop-shell .proxy-pool-modal > .proxy-pool-workspace {
     display: grid;
     grid-template-columns: minmax(350px, 5fr) minmax(540px, 6fr);
+    grid-template-rows: minmax(0, 1fr);
     gap: 14px;
     overflow: hidden;
     padding-right: 0;
   }
 
+  /* 左右两栏各自滚动：滚轮落在栏里任何位置都能滚，不靠内层列表
+     的高度算计；内层列表自然高度，避免双层滚动条互相吃滚轮。 */
   .desktop-shell .proxy-pool-config,
   .desktop-shell .proxy-pool-results {
     min-height: 0;
-    overflow: hidden;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    padding-right: 2px;
   }
 
-  .desktop-shell .proxy-pool-nodes {
+  .desktop-shell .proxy-pool-config > *,
+  .desktop-shell .proxy-pool-results > * {
     flex-shrink: 0;
   }
 
@@ -7193,37 +7229,15 @@ body.wx-col-resizing * {
     min-height: 96px;
   }
 
-  .desktop-shell .proxy-pool-bindings {
-    flex: 1 1 auto;
-    min-height: 0;
-  }
-
-  .desktop-shell .proxy-pool-bindings .pool-account-list {
-    flex: 1 1 auto;
-    min-height: 110px;
+  .desktop-shell .proxy-pool-modal .pool-account-list,
+  .desktop-shell .proxy-pool-modal .pool-assignment-list {
     max-height: none;
-    scrollbar-gutter: stable;
-  }
-
-  .desktop-shell .proxy-pool-results .pool-migration-panel {
-    flex: 0 1 auto;
-    min-height: 0;
+    overflow: visible;
   }
 
   .desktop-shell .proxy-pool-results .pool-migration-panel .pool-assignment-list {
-    max-height: 168px;
-  }
-
-  .desktop-shell .proxy-pool-results .pool-assignment-main {
-    flex: 1 1 auto;
-    min-height: 0;
-  }
-
-  .desktop-shell .proxy-pool-results .pool-assignment-main .pool-assignment-list {
-    flex: 1 1 auto;
-    min-height: 0;
-    max-height: none;
-    scrollbar-gutter: stable;
+    max-height: 220px;
+    overflow-y: auto;
   }
 }
 
@@ -7240,4 +7254,40 @@ body.wx-col-resizing * {
     width: 168px;
     max-width: 168px;
   }
+}
+
+.pool-platform-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  align-self: flex-start;
+}
+
+.pool-platform-tab {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 14px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.pool-platform-tab span {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.pool-platform-tab.active {
+  background: var(--list-bg);
+  color: var(--text-main);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
 }

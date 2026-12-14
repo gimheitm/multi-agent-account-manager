@@ -161,15 +161,19 @@ function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord
       a.uuid !== acc.uuid &&
       a.proxyNodeFingerprint === node.fingerprint
   );
+  // 钉住 = 收池时的原节点或手工改派：不参与自动拆分/均衡，冲突裁决优先；
+  // 节点确认坏了仍会切换，恢复后不保证回原节点。自动 = 池分配的，同样粘性。
   const kind = peers.length === 0
     ? acc.proxyAssignmentPinned
-      ? "原出口排他（钉住）"
-      : "排他"
+      ? "钉住·独占"
+      : "自动·独占"
     : acc.proxyAssignmentShared
       ? acc.proxyAssignmentPinned
-        ? "原出口共用（钉住）"
+        ? "钉住·共用"
         : "临时共用"
-      : "排他主号";
+      : acc.proxyAssignmentPinned
+        ? "钉住·主号"
+        : "自动·主号";
   return peers.length > 0 ? `${kind} · 与 ${peers.map((a) => a.alias).join("、")} 共用` : kind;
 }
 
@@ -194,6 +198,7 @@ type ModalMode =
       migrationPreview?: ExistingProxyMigrationPreview | null;
       migrationNameDraft?: string;
       pendingForce?: { providerId: ProviderId; uuid: string; nodeId: string; message: string } | null;
+      platformTab?: string;
     }
   | {
       kind: "group";
@@ -3458,6 +3463,36 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const editing = Boolean(ppModal.poolId);
     const poolAccounts = state.accounts;
     const providerMap = new Map(state.providers.map((p) => [p.id, p.shortName]));
+    // 列表按平台分组（Muse / Hark / Today 顺序），组内保持账号原顺序。
+    const groupAccounts = (accounts: AccountRecord[]) => {
+      const groups = state.providers
+        .map((p) => ({
+          id: p.id as string,
+          name: p.shortName,
+          accounts: accounts.filter((a) => a.providerId === p.id),
+        }))
+        .filter((g) => g.accounts.length > 0);
+      const known = new Set(groups.map((g) => g.id));
+      for (const acc of accounts) {
+        if (!known.has(acc.providerId)) {
+          known.add(acc.providerId);
+          groups.push({
+            id: acc.providerId,
+            name: providerMap.get(acc.providerId) ?? acc.providerId,
+            accounts: accounts.filter((a) => a.providerId === acc.providerId),
+          });
+        }
+      }
+      return groups;
+    };
+    // 平台标签页：绑定与实际分配共用同一个切换，一次只看一个平台。
+    const platformTabs = groupAccounts(poolAccounts);
+    const activePlatform =
+      platformTabs.find((g) => g.id === ppModal.platformTab)?.id ??
+      platformTabs.find((g) => g.id === state.selectedProviderId)?.id ??
+      platformTabs[0]?.id ??
+      "";
+    const tabPoolAccounts = poolAccounts.filter((a) => a.providerId === activePlatform);
     const migration = ppModal.migrationPreview;
     const hasIndependent = state.accounts.some((a) => !a.proxyPoolId && a.proxyUrl);
     const migrationHtml =
@@ -3481,7 +3516,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         (row) => `<div class="pool-assignment-row pool-migration-row">
                           <span class="pool-acc-tag">${escapeHtml(providerMap.get(row.providerId) ?? row.providerId)}</span>
                           <span class="pool-assignment-name">${escapeHtml(row.alias)}</span>
-                          <span class="pool-assignment-status">${escapeHtml(row.nodeLabel)}${row.templated ? " · 模板会话" : row.sharedWith.length > 0 ? ` · 原出口共用（钉住）· 与 ${escapeHtml(row.sharedWith.join("、"))} 共用` : " · 原出口排他（钉住）"}${row.timezone ? ` · 时区 ${escapeHtml(row.timezone)}` : ""}</span>
+                          <span class="pool-assignment-status">${escapeHtml(row.nodeLabel)}${row.templated ? " · 模板会话" : row.sharedWith.length > 0 ? ` · 钉住·共用 · 与 ${escapeHtml(row.sharedWith.join("、"))} 共用` : " · 钉住·独占"}${row.timezone ? ` · 时区 ${escapeHtml(row.timezone)}` : ""}</span>
                         </div>`
                       )
                       .join("")}
@@ -3501,6 +3536,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const boundAccounts = savedPool
       ? state.accounts.filter((a) => a.proxyPoolId === savedPool.id)
       : [];
+    const tabBoundAccounts = boundAccounts.filter((a) => a.providerId === activePlatform);
     const assignmentHtml = savedPool
       ? `<div class="pool-assignment-panel pool-assignment-main">
           <div class="pool-label-row">
@@ -3514,9 +3550,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           }
           <div class="pool-assignment-list">
             ${
-              boundAccounts.length === 0
-                ? `<div class="modal-hint">暂无已绑定账号；保存绑定后再看实际分配。</div>`
-                : boundAccounts
+              tabBoundAccounts.length === 0
+                ? `<div class="modal-hint">这个平台暂无已绑定账号；保存绑定后再看实际分配。</div>`
+                : tabBoundAccounts
                     .map(
                       (acc) => `<div class="pool-assignment-row" data-assignment-provider="${escapeHtml(acc.providerId)}" data-assignment-uuid="${escapeHtml(acc.uuid)}">
                         <span class="pool-acc-tag">${escapeHtml(providerMap.get(acc.providerId) ?? acc.providerId)}</span>
@@ -3537,7 +3573,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     .join("")
             }
           </div>
-          <div class="modal-hint">同平台无空闲时才临时共用负载最少的健康节点；活动页不中途迁走，全池都坏才报错，永不直连。</div>
+          <div class="modal-hint">钉住 = 收池原节点或手工改派，不参与自动拆分/均衡；自动 = 池分配的。两者节点坏了都会切换，恢复不保证回原节点。同平台无空闲才临时共用，全池都坏才报错，永不直连。</div>
         </div>`
       : `<div class="pool-assignment-panel pool-assignment-main pool-assignment-empty">
           <div class="modal-desc">实际分配</div>
@@ -3546,7 +3582,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card proxy-pool-modal">
-          <div class="modal-title">手动代理池（排他优先）</div>
+          <div class="pool-modal-head">
+            <div class="modal-title">手动代理池（排他优先）</div>
+            <button id="pool-close-btn" class="ghost-icon-btn" type="button" aria-label="关闭" ${saving ? "disabled" : ""}>✕</button>
+          </div>
           <div class="pool-tabs-row">
             ${pools
               .map(
@@ -3555,6 +3594,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               )
               .join("")}
             <button id="pool-new-tab-btn" class="pool-tab-btn ${!ppModal.poolId ? "active" : ""}" type="button" ${saving ? "disabled" : ""}>+ 新建池</button>
+          </div>
+          <div class="pool-platform-tabs" role="tablist">
+            ${platformTabs
+              .map((g) => {
+                const bound = boundAccounts.filter((a) => a.providerId === g.id).length;
+                return `<button class="pool-platform-tab ${g.id === activePlatform ? "active" : ""}" data-pool-platform="${escapeHtml(g.id)}" type="button" role="tab" aria-selected="${g.id === activePlatform}" ${saving ? "disabled" : ""}>${escapeHtml(g.name)}<span>已绑 ${bound} / ${g.accounts.length}</span></button>`;
+              })
+              .join("")}
           </div>
           <div class="proxy-pool-workspace">
             <div class="proxy-pool-config">
@@ -3598,9 +3645,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
               <div class="pool-account-list">
                 ${
-                  poolAccounts.length === 0
+                  tabPoolAccounts.length === 0
                     ? `<div class="modal-hint">暂无可绑定账号</div>`
-                    : poolAccounts
+                    : tabPoolAccounts
                         .map((acc) => {
                           const checked = ppModal.selectedAccounts.some((k) => isSameKey(k, acc));
                           const pShort = providerMap.get(acc.providerId) ?? acc.providerId;
@@ -8367,6 +8414,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   if (modal.kind === "proxy-pool") {
     const ppModal = modal;
+    const closePoolModal = async () => {
+      if (modal.kind !== "proxy-pool" || modal.saving) return;
+      await setModal({ kind: "none" });
+    };
+    document.querySelector("#pool-close-btn")?.addEventListener("click", closePoolModal);
+    document.querySelectorAll<HTMLButtonElement>("[data-pool-platform]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal.kind !== "proxy-pool" || modal.saving) return;
+        modal.platformTab = btn.dataset.poolPlatform;
+        render();
+      });
+    });
+    // 点遮罩（弹窗卡片之外）关闭；其它弹窗没有这个约定，只给代理池加。
+    document
+      .querySelector<HTMLElement>(".inline-modal")
+      ?.addEventListener("mousedown", (ev) => {
+        if (ev.target === ev.currentTarget) void closePoolModal();
+      });
     document.querySelectorAll<HTMLButtonElement>("[data-select-pool]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (modal.kind !== "proxy-pool" || modal.saving) return;
@@ -10856,6 +10921,7 @@ async function bootstrap(): Promise<void> {
         !(modal.kind === "group-knowledge" && modal.saving) &&
         !(modal.kind === "external-agents" && modal.saving) &&
         !(modal.kind === "settings" && modal.saving) &&
+        !(modal.kind === "proxy-pool" && modal.saving) &&
         !(
           modal.kind === "sync" &&
           (modal.lanShareBusy ||
