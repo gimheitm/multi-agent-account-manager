@@ -46,6 +46,7 @@ const APP_COMMANDS: &[&str] = &[
   "update_group_chat",
   "delete_group_chat",
   "send_group_message",
+  "get_group_attachment_thumbnail",
   "retry_group_message",
   "sync_group_message_reply",
   "clear_group_messages",

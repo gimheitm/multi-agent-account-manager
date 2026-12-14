@@ -271,6 +271,37 @@ export interface DirectUploadAttachment {
   size: number;
 }
 
+export interface GroupReplyQuote {
+  sender?: AccountKey | null;
+  senderName: string;
+  role: string;
+  text: string;
+  /** 被引消息的附件名；引用只带文字，文件未随引用附上。 */
+  attachmentNames?: string[];
+}
+
+/** 群附件元数据（本体只在本机 media_cache，快照/同步都只有这一份）。 */
+export interface GroupUserAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+}
+
+/** 前端上传传输结构；base64 只活在这一跳。 */
+export interface GroupUploadAttachment {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  size: number;
+  thumbnailBase64?: string | null;
+}
+
+export interface GroupMemberDelivery {
+  member: AccountKey;
+  messageIds: string[];
+}
+
 export interface GroupChatMessage {
   id: string;
   role: "user" | "assistant" | string;
@@ -286,6 +317,9 @@ export interface GroupChatMessage {
   autoRoutedChannel?: string | null;
   media?: GroupMediaAttachment[];
   pendingApproval?: DirectApprovalRequest | null;
+  replyToId?: string | null;
+  replyQuote?: GroupReplyQuote | null;
+  attachments?: GroupUserAttachment[];
 }
 
 export interface GroupChatRecord {
@@ -300,6 +334,8 @@ export interface GroupChatRecord {
   workflowMode?: GroupWorkflowMode;
   maxRelayHops?: number;
   threadBindings?: GroupThreadBinding[];
+  mutualViewEnabled?: boolean;
+  memberDeliveries?: GroupMemberDelivery[];
 }
 
 export interface DirectChatRecord {
@@ -342,6 +378,8 @@ export interface ManagerSnapshot {
   harkBrowserWaitingUuid?: string | null;
   officialRelayUrl?: string | null;
   protocolCaptureEnabled?: boolean;
+  /** 本体在本机的群附件 id；缩略图按需懒加载，不进快照。 */
+  groupAttachmentLocalIds?: string[];
 }
 
 export interface UpdateCheckResult {

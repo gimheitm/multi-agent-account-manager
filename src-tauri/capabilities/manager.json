@@ -47,6 +47,7 @@
     "allow-update-group-chat",
     "allow-delete-group-chat",
     "allow-send-group-message",
+    "allow-get-group-attachment-thumbnail",
     "allow-retry-group-message",
     "allow-sync-group-message-reply",
     "allow-clear-group-messages",

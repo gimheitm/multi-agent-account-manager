@@ -1,5 +1,7 @@
 #[cfg(desktop)]
 mod browser_bridge;
+mod group_attachments;
+mod group_context;
 mod group_transport;
 mod platform;
 mod protocol_client;
@@ -1442,13 +1444,35 @@ async fn send_group_message(
   content: String,
   target_members: Option<Vec<AccountKey>>,
   auto_channels: Option<Vec<String>>,
+  reply_to_id: Option<String>,
+  attachments: Option<Vec<crate::group_attachments::GroupUploadAttachment>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发送群聊消息".to_string());
   }
   mgr
-    .send_group_message(&app, group_id, content, target_members, auto_channels)
+    .send_group_message(
+      &app,
+      group_id,
+      content,
+      target_members,
+      auto_channels,
+      reply_to_id,
+      attachments,
+    )
     .await
+}
+
+#[tauri::command]
+async fn get_group_attachment_thumbnail(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  attachment_id: String,
+) -> Result<Option<String>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取群附件缩略图".to_string());
+  }
+  Ok(mgr.get_group_attachment_thumbnail(&attachment_id).await)
 }
 
 #[tauri::command]
@@ -1576,12 +1600,13 @@ async fn update_group_workflow(
   group_id: String,
   workflow_mode: GroupWorkflowMode,
   max_relay_hops: u8,
+  mutual_view_enabled: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改协作模式".to_string());
   }
   mgr
-    .update_group_workflow(group_id, workflow_mode, max_relay_hops)
+    .update_group_workflow(group_id, workflow_mode, max_relay_hops, mutual_view_enabled)
     .await
 }
 
@@ -1970,6 +1995,7 @@ pub fn run() {
       update_group_chat,
       delete_group_chat,
       send_group_message,
+      get_group_attachment_thumbnail,
       retry_group_message,
       sync_group_message_reply,
       clear_group_messages,

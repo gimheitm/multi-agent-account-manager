@@ -115,8 +115,9 @@ fn message_status_rank(status: GroupReplyStatus) -> u8 {
 /// 正文与媒体多少。元组字典序即裁决顺序，两台机器算出的结果一致。
 fn message_completeness(
   msg: &GroupChatMessage,
-) -> (bool, bool, u8, usize, usize, usize, bool, bool) {
-  let has_payload = !msg.content.trim().is_empty() || !msg.media.is_empty();
+) -> (bool, bool, u8, usize, usize, usize, usize, bool, bool) {
+  let has_payload =
+    !msg.content.trim().is_empty() || !msg.media.is_empty() || !msg.attachments.is_empty();
   (
     msg.status == GroupReplyStatus::Done && has_payload,
     has_payload,
@@ -124,6 +125,7 @@ fn message_completeness(
     msg.content.len(),
     msg.media.len(),
     msg.media.iter().map(|att| att.url.len()).sum(),
+    msg.attachments.len(),
     msg.pending_approval.is_some(),
     msg.error.is_some(),
   )
@@ -159,9 +161,18 @@ pub fn merge_chat_messages(
       continue;
     }
     if let Some(local) = existing.iter_mut().find(|m| m.id == msg.id) {
+      // 附件元数据不参与整条二选一：发送当下定版、之后不可变，
+      // 旧版丢字段的空列表或更新戳更晚的无附件版都不能把它抹掉。
+      // 本体不随同步走，元数据在、气泡显示「本体不在本机」。
+      let attachments = if local.role == "user" || msg.role == "user" {
+        crate::group_attachments::union_attachment_metadata(&local.attachments, &msg.attachments)
+      } else {
+        Vec::new()
+      };
       if incoming_message_wins(local, &msg) {
         *local = msg;
       }
+      local.attachments = if local.role == "user" { attachments } else { Vec::new() };
     } else {
       existing.push(msg);
     }
@@ -210,6 +221,10 @@ pub fn merge_group_chat(existing: &mut GroupChatRecord, mut incoming: GroupChatR
     existing.member_roles = roles;
     existing.workflow_mode = incoming.workflow_mode;
     existing.max_relay_hops = incoming.max_relay_hops.clamp(1, 3);
+    // 互看开关是用户编辑，随元数据整组取新。旧版包无此字段、反序列化
+    // 默认开：混版本期间旧机编辑元数据可能把关掉的开关带回来，
+    // 两台都升级后即稳定（同其它新元数据字段的口径）。
+    existing.mutual_view_enabled = incoming.mutual_view_enabled;
     existing.metadata_updated_at_ms = incoming.metadata_updated_at_ms;
   } else if incoming.metadata_updated_at_ms == 0 && existing.metadata_updated_at_ms == 0 {
     // 两边都是旧版数据、无从判断谁新：保持旧的保守并集（不删成员/技能、
@@ -243,6 +258,8 @@ pub fn merge_group_chat(existing: &mut GroupChatRecord, mut incoming: GroupChatR
     .max(incoming.messages_cleared_at_ms);
   for msg in &mut incoming.messages {
     msg.media = sanitize_group_media(std::mem::take(&mut msg.media));
+    sanitize_message_reply(msg);
+    crate::group_attachments::sanitize_message_attachments(msg);
   }
   merge_chat_messages(
     &mut existing.messages,
@@ -250,6 +267,27 @@ pub fn merge_group_chat(existing: &mut GroupChatRecord, mut incoming: GroupChatR
     existing.messages_cleared_at_ms,
     120,
   );
+  // 投递集合独立于元数据 LWW：不管谁的元数据新，都按成员取并集
+  // （Muse/Hark 主聊天在服务端，两台投递过的是同一会话），再按
+  // 定版的成员/消息修剪。清空水位删掉的消息不会在集合里留悬空。
+  crate::group_context::union_member_deliveries(existing, incoming.member_deliveries);
+}
+
+/// 导入消息的引用清洗：快照套字数上限，空快照连 id 一起丢。
+pub fn sanitize_message_reply(msg: &mut GroupChatMessage) {
+  msg.reply_quote = msg
+    .reply_quote
+    .take()
+    .and_then(crate::group_context::sanitize_reply_quote);
+  if msg.reply_quote.is_none() {
+    msg.reply_to_id = None;
+  } else {
+    msg.reply_to_id = msg
+      .reply_to_id
+      .take()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty() && s.chars().count() <= 80);
+  }
 }
 
 /// 墓碑并集：同 id 取最晚删除时间并清洗过期/无效条目。
@@ -1537,8 +1575,8 @@ mod tests {
   use super::*;
   use crate::providers::ProviderId;
   use crate::storage::{
-    AccountKey, AccountRecord, AuthState, GroupMediaAttachment, GroupMemberRole,
-    GroupThreadBinding, GroupWorkflowMode,
+    AccountKey, AccountRecord, AuthState, GroupMediaAttachment, GroupMemberDelivery,
+    GroupMemberRole, GroupReplyQuote, GroupThreadBinding, GroupWorkflowMode,
   };
 
   fn test_key(n: u32) -> AccountKey {
@@ -1571,6 +1609,9 @@ mod tests {
       media: Vec::new(),
       pending_approval: None,
       updated_at_ms,
+      reply_to_id: None,
+      reply_quote: None,
+      attachments: Vec::new(),
     }
   }
 
@@ -1589,6 +1630,8 @@ mod tests {
       thread_bindings: Vec::new(),
       metadata_updated_at_ms,
       messages_cleared_at_ms: 0,
+      mutual_view_enabled: true,
+      member_deliveries: Vec::new(),
     }
   }
 
@@ -1775,6 +1818,30 @@ mod tests {
     let mut local = vec![test_msg("m1", 100, GroupReplyStatus::Done, "图", 200)];
     merge_chat_messages(&mut local, vec![with_media], 0, 120);
     assert_eq!(local[0].media.len(), 1);
+
+    // 附件元数据并集：更新戳更晚的旧版无附件消息赢了正文，
+    // 也抹不掉元数据；反方向同样收敛。本体不进同步包。
+    let meta = crate::storage::GroupUserAttachment {
+      id: "00000000-0000-4000-8000-0000000000aa".to_string(),
+      name: "数据.xlsx".to_string(),
+      mime_type: "application/octet-stream".to_string(),
+      size: 1234,
+    };
+    let mut with_att = test_msg("u1", 100, GroupReplyStatus::Done, "看附件", 200);
+    with_att.role = "user".to_string();
+    with_att.attachments = vec![meta.clone()];
+    let mut legacy_newer = test_msg("u1", 100, GroupReplyStatus::Done, "看附件", 300);
+    legacy_newer.role = "user".to_string();
+    let mut local = vec![with_att.clone()];
+    merge_chat_messages(&mut local, vec![legacy_newer.clone()], 0, 120);
+    assert_eq!(local[0].updated_at_ms, 300);
+    assert_eq!(local[0].attachments, vec![meta.clone()]);
+    let mut local = vec![legacy_newer];
+    merge_chat_messages(&mut local, vec![with_att], 0, 120);
+    assert_eq!(local[0].attachments, vec![meta]);
+    // 序列化只有元数据，没有 base64/路径字段。
+    let json = serde_json::to_string(&local[0]).unwrap();
+    assert!(json.contains("数据.xlsx") && !json.contains("base64") && !json.contains("media_cache"));
   }
 
   #[test]
@@ -1858,6 +1925,61 @@ mod tests {
     assert_eq!(legacy_local.name, "本机名");
     assert_eq!(legacy_local.members.len(), 2);
     assert_eq!(legacy_local.shared_context, "对方上下文");
+  }
+
+  #[test]
+  fn merge_group_deliveries_union_independent_of_metadata_and_quote_sanitized() {
+    // 本机改名更新（元数据 300），对方元数据旧但投递过更多：
+    // 群名不被盖，投递集合照样并集——这正是它独立于 LWW 的原因。
+    let mut local = test_group("g1", 300);
+    local.name = "新名".to_string();
+    local.messages = vec![
+      test_msg("m1", 100, GroupReplyStatus::Done, "一", 100),
+      test_msg("m2", 200, GroupReplyStatus::Done, "二", 200),
+    ];
+    local.member_deliveries = vec![GroupMemberDelivery {
+      member: test_key(1),
+      message_ids: vec!["m1".to_string()],
+    }];
+
+    let mut incoming = test_group("g1", 100);
+    incoming.name = "旧名".to_string();
+    incoming.mutual_view_enabled = false;
+    let mut quoted = test_msg("m3", 250, GroupReplyStatus::Done, "引用提问", 250);
+    quoted.role = "user".to_string();
+    quoted.reply_to_id = Some("m2".to_string());
+    quoted.reply_quote = Some(GroupReplyQuote {
+      sender: None,
+      sender_name: "成员".to_string(),
+      role: "assistant".to_string(),
+      text: "长".repeat(9000),
+      attachment_names: Vec::new(),
+    });
+    incoming.messages = vec![quoted];
+    incoming.member_deliveries = vec![GroupMemberDelivery {
+      member: test_key(1),
+      message_ids: vec!["m2".to_string(), "gone".to_string()],
+    }];
+    merge_group_chat(&mut local, incoming);
+    assert_eq!(local.name, "新名");
+    // 旧元数据里的开关不生效；投递并集且悬空 id 被修剪。
+    assert!(local.mutual_view_enabled);
+    assert_eq!(local.member_deliveries.len(), 1);
+    assert_eq!(local.member_deliveries[0].message_ids, vec!["m1", "m2"]);
+    let m3 = local.messages.iter().find(|m| m.id == "m3").unwrap();
+    assert_eq!(m3.reply_to_id.as_deref(), Some("m2"));
+    assert_eq!(
+      m3.reply_quote.as_ref().unwrap().text.chars().count(),
+      crate::group_context::QUOTE_CHAR_LIMIT
+    );
+
+    // 更新的元数据把开关带过来。
+    let mut newer = test_group("g1", 400);
+    newer.mutual_view_enabled = false;
+    merge_group_chat(&mut local, newer);
+    assert!(!local.mutual_view_enabled);
+    // 对方没带集合（旧版/子集）不会把本机集合清掉。
+    assert_eq!(local.member_deliveries[0].message_ids, vec!["m1", "m2"]);
   }
 
   #[test]

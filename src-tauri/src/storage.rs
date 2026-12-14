@@ -500,6 +500,57 @@ pub struct DirectApprovalRequest {
   pub options: Vec<DirectApprovalOption>,
 }
 
+/// 引用回复在发送当下留下的快照（正文已按头尾保留裁到提示词预算）。
+/// 只存 reply_to_id 的话，被引消息一被 120 条上限挤掉——甚至可能就是
+/// 这一次发送自己挤掉的——提示词与气泡就同时失联；快照让引用自包含。
+/// 清空/新话题会连用户消息一起删，快照不会让已清内容复活。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupReplyQuote {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sender: Option<AccountKey>,
+  #[serde(default)]
+  pub sender_name: String,
+  #[serde(default)]
+  pub role: String,
+  #[serde(default)]
+  pub text: String,
+  /// 被引消息的附件文件名（引用只带文字、不带附件本体；记下名字是
+  /// 为了气泡与提示词能明说「文件未随引用附上」，不假装带了）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub attachment_names: Vec<String>,
+}
+
+/// 群聊用户附件的元数据。本体只在本机 `media_cache/` 独立文件里
+/// （见 group_attachments），这里永远没有 base64 或本机路径；同步
+/// 也只带这一份元数据，另一台显示「本体不在本机」。故意独立于
+/// `media`：那条是成员回复的 data URL/远程链接，有体积预算会丢
+/// 条目，附件元数据不能被它剔掉。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupUserAttachment {
+  pub id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub mime_type: String,
+  #[serde(default)]
+  pub size: u64,
+}
+
+/// 一位成员已确实收到过的群消息 id 集合（成员互看的持久状态）。
+/// 用集合不用时间游标：跳轮、失败重试、两台机器交替发都会让游标
+/// 漏投或重投，集合并集则天然收敛。只记 Muse / Hark（主聊天在
+/// 服务端，两台机器看到同一会话）；Today 线程各机独立、API/CLI 无
+/// 会话，都不参与持久投递。随 120 条上限修剪，见 group_context。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMemberDelivery {
+  pub member: AccountKey,
+  #[serde(default)]
+  pub message_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatMessage {
@@ -533,6 +584,18 @@ pub struct GroupChatMessage {
   /// 合并时视为最旧；两边同为 0 时按终态/完整度确定性裁决。旧版读到此字段会忽略。
   #[serde(default, skip_serializing_if = "is_zero_u64")]
   pub updated_at_ms: u64,
+  /// 用户消息引用的消息 id（成员回复不引用，恒为 None）。被引消息可能
+  /// 已不在记录里，展示与提示词以 reply_quote 快照为准、id 只作溯源。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reply_to_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reply_quote: Option<GroupReplyQuote>,
+  /// 用户消息的附件元数据（最多 3 个，发送当下定版；成员回复恒空）。
+  /// 旧版无此字段默认空，旧版读到会忽略——混版本期间旧机回写可能
+  /// 丢掉它，同步合并按并集保元数据（见 sync_bundle），两台都升级
+  /// 后稳定。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub attachments: Vec<GroupUserAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,6 +630,16 @@ pub struct GroupChatRecord {
   /// 清空之后仍有更新（如在途回复完成）的消息保留。0 = 从未清空（或旧版数据）。
   #[serde(default, skip_serializing_if = "is_zero_u64")]
   pub messages_cleared_at_ms: u64,
+  /// 成员互看开关（默认开）。是用户编辑，属元数据：改它打元数据戳、
+  /// 同步随元数据 LWW 走。关掉只停泛互看与点名摘录；引用是用户当次
+  /// 明确动作、评审前稿与 A2A 触发消息是模式语义，都不受它影响。
+  #[serde(default = "default_true")]
+  pub mutual_view_enabled: bool,
+  /// 按成员的已投递消息 id 集合。故意独立于元数据：每轮成功发送都会
+  /// 写它，塞进元数据 LWW 会让自动打戳盖掉另一台的改名/改成员；
+  /// 同步时按成员取并集（见 sync_bundle::merge_group_chat）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub member_deliveries: Vec<GroupMemberDelivery>,
 }
 
 /// 已删除群聊的墓碑：同步时只删活动时间不晚于删除时间的群，
@@ -1549,6 +1622,45 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .or_else(|| msg_obj.get("updated_at_ms"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+          // 引用快照同媒体一样要正常读回（存盘侧整表序列化，硬编码
+          // None 会重启即丢并在下一次落盘抹掉文件里的）。快照清洗后
+          // 为空则连 id 一起丢，不留指着空气的引用。
+          let reply_quote = msg_obj
+            .get("replyQuote")
+            .or_else(|| msg_obj.get("reply_quote"))
+            .and_then(|v| serde_json::from_value::<GroupReplyQuote>(v.clone()).ok())
+            .and_then(crate::group_context::sanitize_reply_quote);
+          let reply_to_id = if reply_quote.is_some() {
+            msg_obj
+              .get("replyToId")
+              .or_else(|| msg_obj.get("reply_to_id"))
+              .and_then(|v| v.as_str())
+              .map(|s| s.trim().to_string())
+              .filter(|s| !s.is_empty() && s.chars().count() <= 80)
+          } else {
+            None
+          };
+          // 附件元数据同样要正常读回（本体在 media_cache，这里只有
+          // 元数据）；逐条容错 + 同步导入共用的清洗，媒体体积预算
+          // 不碰它。缺字段的旧数据默认为空。
+          let mut raw_attachments = Vec::new();
+          if let Some(a_arr) = msg_obj.get("attachments").and_then(|v| v.as_array()) {
+            for a_val in a_arr {
+              match serde_json::from_value::<GroupUserAttachment>(a_val.clone()) {
+                Ok(att) => raw_attachments.push(att),
+                Err(_) => dirty = true,
+              }
+            }
+          }
+          let raw_attachments_len = raw_attachments.len();
+          let attachments = if role == "user" {
+            crate::group_attachments::sanitize_group_user_attachments(raw_attachments)
+          } else {
+            Vec::new()
+          };
+          if attachments.len() != raw_attachments_len {
+            dirty = true;
+          }
           let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none() {
             dirty = true;
             error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
@@ -1572,6 +1684,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             media,
             pending_approval,
             updated_at_ms: msg_updated,
+            reply_to_id,
+            reply_quote,
+            attachments,
           });
         }
       }
@@ -1762,6 +1877,47 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("messages_cleared_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+      let mutual_view_enabled = item_obj
+        .get("mutualViewEnabled")
+        .or_else(|| item_obj.get("mutual_view_enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+      // 投递集合先粗读，群组装完后统一修剪（成员/消息口径以定版为准）。
+      let mut member_deliveries = Vec::new();
+      if let Some(d_arr) = item_obj
+        .get("memberDeliveries")
+        .or_else(|| item_obj.get("member_deliveries"))
+        .and_then(|v| v.as_array())
+      {
+        for d_val in d_arr {
+          let Some(d_obj) = d_val.as_object() else {
+            dirty = true;
+            continue;
+          };
+          let Some(m_key) = d_obj.get("member").and_then(parse_key_or_legacy_muse) else {
+            dirty = true;
+            continue;
+          };
+          let message_ids = d_obj
+            .get("messageIds")
+            .or_else(|| d_obj.get("message_ids"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+              arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s.chars().count() <= 80)
+                .take(240)
+                .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+          member_deliveries.push(GroupMemberDelivery {
+            member: m_key,
+            message_ids,
+          });
+        }
+      }
 
       group_chats.push(GroupChatRecord {
         id,
@@ -1777,10 +1933,19 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         thread_bindings,
         metadata_updated_at_ms,
         messages_cleared_at_ms,
+        mutual_view_enabled,
+        member_deliveries,
       });
     }
   }
 
+  for group in &mut group_chats {
+    let before = group.member_deliveries.clone();
+    crate::group_context::prune_member_deliveries(group);
+    if group.member_deliveries != before {
+      dirty = true;
+    }
+  }
   if enforce_group_media_budget(&mut group_chats) {
     dirty = true;
   }
@@ -1819,6 +1984,12 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
   });
   for chat in &mut direct_chats {
     for msg in &mut chat.messages {
+      // attachments 是群聊字段；单聊里出现只可能是外来数据，不让它
+      // 引用群附件缓存。
+      if !msg.attachments.is_empty() {
+        msg.attachments.clear();
+        dirty = true;
+      }
       if matches!(
         msg.status,
         GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
@@ -2553,5 +2724,57 @@ mod tests {
     assert_eq!(cleaned.len(), 1);
     assert_eq!(cleaned[0].id, "g1");
     assert_eq!(cleaned[0].deleted_at_ms, now - day);
+  }
+  #[test]
+  fn mutual_view_fields_default_on_legacy_and_survive_reload() {
+    let uuid = "00000000-0000-4000-8000-000000000031";
+    // 旧数据没有新字段：互看默认开、集合与引用为空。
+    let legacy = json!({
+      "version": 2,
+      "accounts": [{"providerId": "muse", "uuid": uuid, "alias": "m1"}],
+      "groupChats": [{
+        "id": "g1", "name": "旧群",
+        "members": [{"providerId": "muse", "uuid": uuid}],
+        "messages": [{"id": "m1", "role": "user", "content": "问", "status": "done"}]
+      }]
+    });
+    let (store, _) = migrate_from_value(legacy).expect("legacy store");
+    assert!(store.group_chats[0].mutual_view_enabled);
+    assert!(store.group_chats[0].member_deliveries.is_empty());
+    assert!(store.group_chats[0].messages[0].reply_quote.is_none());
+
+    // 新字段手动解析路径要正常读回（同媒体的老坑：硬编码空值会
+    // 重启即丢），悬空投递 id 在加载时修剪。
+    let raw = json!({
+      "version": 2,
+      "accounts": [{"providerId": "muse", "uuid": uuid, "alias": "m1"}],
+      "groupChats": [{
+        "id": "g1", "name": "新群",
+        "members": [{"providerId": "muse", "uuid": uuid}],
+        "mutualViewEnabled": false,
+        "memberDeliveries": [{
+          "member": {"providerId": "muse", "uuid": uuid},
+          "messageIds": ["m1", "gone"]
+        }],
+        "messages": [
+          {"id": "m1", "role": "assistant", "content": "答", "status": "done"},
+          {"id": "m2", "role": "user", "content": "追问", "status": "done",
+           "replyToId": "m1",
+           "replyQuote": {"senderName": "m1", "role": "assistant", "text": "答"}}
+        ]
+      }]
+    });
+    let (store, _) = migrate_from_value(raw).expect("new store");
+    let g = &store.group_chats[0];
+    assert!(!g.mutual_view_enabled);
+    assert_eq!(g.member_deliveries[0].message_ids, vec!["m1"]);
+    assert_eq!(g.messages[1].reply_to_id.as_deref(), Some("m1"));
+    assert_eq!(g.messages[1].reply_quote.as_ref().unwrap().text, "答");
+
+    let saved = serde_json::to_value(&store).expect("serialize");
+    let (reloaded, _) = migrate_from_value(saved).expect("reload");
+    assert!(!reloaded.group_chats[0].mutual_view_enabled);
+    assert_eq!(reloaded.group_chats[0].member_deliveries[0].message_ids, vec!["m1"]);
+    assert!(reloaded.group_chats[0].messages[1].reply_quote.is_some());
   }
 }

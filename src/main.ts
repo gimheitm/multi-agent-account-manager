@@ -17,6 +17,8 @@ import type {
   GroupChatRecord,
   GroupMemberRole,
   GroupSharedSkill,
+  GroupUploadAttachment,
+  GroupUserAttachment,
   GroupWorkflowMode,
   ImportSyncBundleResponse,
   InstallUpdateOutcome,
@@ -324,6 +326,110 @@ type DirectDraftAttachment = {
 const directDrafts: Record<string, string> = {};
 const directAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 
+// 单聊/群聊共用的附件限额与读取。群聊文本文件也走本体上传，
+// 绝不内联进 4000 字正文（与单聊小文本内联不同）。
+const ATTACHMENT_MAX_FILES = 3;
+const ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024;
+
+type GroupDraftAttachment = {
+  name: string;
+  mimeType: string;
+  size: number;
+  dataBase64: string;
+  thumbnailBase64?: string;
+  previewDataUrl?: string;
+};
+
+function readFileAsBase64(file: File): Promise<{ dataUrl: string; base64: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      const comma = dataUrl.indexOf(",");
+      resolve({ dataUrl, base64: comma >= 0 ? dataUrl.slice(comma + 1) : "" });
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("read_failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** 图片小缩略图（最长边 240 的 JPEG）；后端独立落盘、懒加载，不进快照。 */
+async function makeImageThumbnailBase64(file: File, mime: string): Promise<string | undefined> {
+  if (!mime.startsWith("image/") || mime === "image/svg+xml") return undefined;
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("image_decode_failed"));
+      img.src = url;
+    });
+    if (!img.naturalWidth || !img.naturalHeight) return undefined;
+    const scale = Math.min(1, 240 / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return undefined;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+    const comma = dataUrl.indexOf(",");
+    const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : "";
+    return base64 && base64.length <= 90 * 1024 ? base64 : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function formatAttachmentSize(size: number): string {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// 群附件缩略图前端缓存（id → data URL / null=没有），渲染后懒加载。
+const groupAttachmentThumbCache = new Map<string, string | null>();
+const groupAttachmentThumbLoading = new Set<string>();
+
+function hydrateGroupAttachmentThumbs(): void {
+  document
+    .querySelectorAll<HTMLImageElement>("img[data-group-attachment-thumb]")
+    .forEach((img) => {
+      const id = img.dataset.groupAttachmentThumb;
+      if (!id || img.getAttribute("src")) return;
+      const cached = groupAttachmentThumbCache.get(id);
+      if (cached) {
+        img.src = cached;
+        img.hidden = false;
+        return;
+      }
+      if (cached === null || groupAttachmentThumbLoading.has(id)) return;
+      groupAttachmentThumbLoading.add(id);
+      void invoke<string | null>("get_group_attachment_thumbnail", { attachmentId: id })
+        .then((dataUrl) => {
+          const ok =
+            dataUrl && dataUrl.startsWith("data:image/jpeg;base64,") ? dataUrl : null;
+          groupAttachmentThumbCache.set(id, ok);
+          if (ok) {
+            document
+              .querySelectorAll<HTMLImageElement>(
+                `img[data-group-attachment-thumb="${CSS.escape(id)}"]`
+              )
+              .forEach((el) => {
+                el.src = ok;
+                el.hidden = false;
+              });
+          }
+        })
+        .catch(() => groupAttachmentThumbCache.set(id, null))
+        .finally(() => groupAttachmentThumbLoading.delete(id));
+    });
+}
+
 type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
 
 const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
@@ -423,6 +529,7 @@ const ICON_PIN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" st
 const ICON_SYNC = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`;
 const ICON_QR_SCAN = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" x2="17" y1="12" y2="12"/></svg>`;
 const ICON_COPY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+const ICON_QUOTE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>`;
 const ICON_SEARCH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
 const ICON_EXPORT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
 const ICON_CONTACTS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
@@ -1010,6 +1117,10 @@ function modalOverlayClass(): string {
 const groupDrafts: Record<string, string> = {};
 const groupTargets: Record<string, AccountKey[]> = {};
 const groupAutoChannels: Record<string, string[]> = {};
+// 每群待引用的消息 id（输入框上方引用条）；发送时交给后端定版快照。
+const groupReplyTo: Record<string, string> = {};
+const groupAttachedFiles: Record<string, GroupDraftAttachment[]> = {};
+const groupAttachErrors: Record<string, string> = {};
 let newTopicConfirmGroupId: string | null = null;
 type ChatScrollState = {
   scrollTop: number;
@@ -1286,6 +1397,27 @@ function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMes
   }
   const acc = findAccountRecord(state, msg.sender);
   return acc?.alias || msg.senderName;
+}
+
+// 引用摘要：压成一行再靠 CSS 截断，长回复/多行代码都不会撑爆气泡与引用条。
+function groupQuoteSummaryText(text: string): string {
+  return text.replace(/\s+/g, " ").trim().slice(0, 240);
+}
+
+function groupQuoteDisplayName(
+  state: ManagerSnapshot,
+  quote: { sender?: AccountKey | null; senderName: string; role: string }
+): string {
+  if (quote.role === "user") return "我";
+  if (quote.sender) {
+    return (
+      resolveGroupMessageSenderName(state, {
+        sender: quote.sender,
+        senderName: quote.senderName,
+      } as GroupChatMessage) || quote.senderName
+    );
+  }
+  return quote.senderName || "成员";
 }
 
 // 头像优先级：用户自定义 > 平台同步来的 > 无（显示首字母）
@@ -4650,8 +4782,21 @@ function formatConversationMarkdown(title: string, messages: GroupChatMessage[])
     const timeStr = new Date(m.createdAtMs).toLocaleString("zh-CN");
     const who = m.role === "user" ? "我" : m.senderName || "助手";
     lines.push(`### ${who}（${timeStr}）`, "");
+    if (m.replyQuote) {
+      const quotedWho = m.replyQuote.role === "user" ? "我" : m.replyQuote.senderName || "成员";
+      lines.push(`> 引用 ${quotedWho}：${groupQuoteSummaryText(m.replyQuote.text)}`, "");
+    }
     if (m.content.trim()) {
       lines.push(m.content.trim(), "");
+    }
+    if ((m.attachments ?? []).length > 0) {
+      const localIds = new Set(snapshot?.groupAttachmentLocalIds ?? []);
+      for (const att of m.attachments ?? []) {
+        lines.push(
+          `- 群附件：${att.name}（${formatAttachmentSize(att.size)}，${att.mimeType}${localIds.has(att.id) ? "" : "，本体不在本机"}）`
+        );
+      }
+      lines.push("");
     }
     if ((m.media ?? []).length > 0) {
       for (const att of m.media ?? []) {
@@ -5867,6 +6012,92 @@ function formatComposerHintText(
   return "向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）";
 }
 
+/**
+ * 带附件发送前明说谁真收到、谁只看文字。目标口径与后端一致到
+ * 前端能知的程度：正文 @ 优先于芯片、@全体 全员、自动选号只知
+ * 渠道。Muse / Hark 协议真送（协议未开且没开轻量单聊的会整回合
+ * 报错，不降级网页）；Today / API / CLI 只收文字，提示词里也会
+ * 明说没看到文件。API 无统一文件协议且模型视觉能力未知、CLI 无
+ * 标准附件参数，最小版都不假装能送。
+ */
+function formatGroupAttachmentWarning(
+  state: ManagerSnapshot,
+  group: GroupChatRecord,
+  draft: string,
+  selectedTargets: AccountKey[],
+  selectedAutoChannels: Array<{ id: string; label: string }>,
+  workflowMode: GroupWorkflowMode
+): string {
+  const entries = group.members.map((key) => ({ key, meta: resolveMemberMeta(state, key) }));
+  const eligible = entries.filter((e) => !e.meta.loggedOut && !e.meta.pageError);
+  const composerMembers = entries.map((e) => ({
+    key: e.key,
+    alias: e.meta.alias,
+    providerShort: memberProviderTag(e.key.providerId),
+    categoryId: resolveMemberCategory(state, e.key).id,
+  }));
+  const inline = extractComposerAtMentions(draft, composerMembers);
+  let targets: typeof eligible;
+  let autoChannels = selectedAutoChannels;
+  if (inline.isAll) {
+    targets = eligible;
+    autoChannels = [];
+  } else if (inline.hasMention) {
+    targets = eligible.filter((e) => inline.targets.some((t) => sameAccountKey(t, e.key)));
+    const conflictCats = new Set(
+      inline.targets.map((t) => resolveMemberCategory(state, t).id)
+    );
+    autoChannels = autoChannels.filter((c) => !conflictCats.has(c.id));
+  } else if (selectedTargets.length > 0 || autoChannels.length > 0) {
+    targets = eligible.filter((e) => selectedTargets.some((t) => sameAccountKey(t, e.key)));
+  } else {
+    targets = eligible;
+  }
+
+  const protocolEnabled = state.settings.enableProtocolTransport ?? true;
+  const textOnly: string[] = [];
+  const protocolOff: string[] = [];
+  for (const { key, meta } of targets) {
+    if (key.providerId === "muse" || key.providerId === "hark") {
+      if (!protocolEnabled && !meta.acc?.lightweightChat) protocolOff.push(meta.alias);
+    } else {
+      textOnly.push(`${meta.alias}(${meta.providerShort})`);
+    }
+  }
+  for (const channel of autoChannels) {
+    if (channel.id === "muse" || channel.id === "hark") {
+      if (!protocolEnabled) protocolOff.push(`${channel.label}(自动)`);
+    } else {
+      textOnly.push(`${channel.label}(自动)`);
+    }
+  }
+
+  const parts = ["附件只真送给 Muse / Hark 协议成员，协议失败时该成员整回合报错、不降级纯文字"];
+  if (textOnly.length > 0) parts.push(`收不到附件（只看文字）：${textOnly.join("、")}`);
+  if (protocolOff.length > 0) parts.push(`协议未开将报错：${protocolOff.join("、")}`);
+  if (workflowMode === "a2a_relay") parts.push("A2A 接力跳不重传附件，只在提示词里说明");
+  if (workflowMode === "review") parts.push("评审每一棒的协议成员都会带原附件");
+  return parts.join("；");
+}
+
+/** 用户气泡的附件清单：名/大小/类型，本机图片可缩略，缺失明说。 */
+function renderGroupUserAttachments(state: ManagerSnapshot, msg: GroupChatMessage): string {
+  const attachments = msg.attachments ?? [];
+  if (attachments.length === 0) return "";
+  const localIds = new Set(state.groupAttachmentLocalIds ?? []);
+  return `<div class="group-user-attachments">${attachments
+    .map((att: GroupUserAttachment) => {
+      const present = localIds.has(att.id);
+      const cached = groupAttachmentThumbCache.get(att.id);
+      const thumbHtml =
+        present && att.mimeType.startsWith("image/")
+          ? `<img class="group-user-attachment-thumb" data-group-attachment-thumb="${escapeHtml(att.id)}" alt="" ${cached ? `src="${escapeHtml(cached)}"` : "hidden"} />`
+          : "";
+      return `<span class="group-user-attachment${present ? "" : " missing"}" title="${escapeHtml(present ? att.name : `${att.name}（本体不在本机：可能来自另一台设备或已被缓存淘汰）`)}">${thumbHtml}<span class="group-user-attachment-name">${escapeHtml(att.name)}</span><span class="group-user-attachment-meta">${escapeHtml(formatAttachmentSize(att.size))} · ${escapeHtml(att.mimeType)}${present ? "" : " · 本体不在本机"}</span></span>`;
+    })
+    .join("")}</div>`;
+}
+
 function renderGroupMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): string {
   const noticeHtml = renderNoticeBarHtml(state);
 
@@ -6083,6 +6314,29 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     maxRelayHops,
     selectedAutoChannels
   );
+  // 待引用消息可能已被清空/同步挤掉：渲染时失联就静默放下引用条，
+  // 不让发送带着指着空气的 id（后端还有一层降级）。
+  const pendingReplyMsg = groupReplyTo[activeGroup.id]
+    ? activeGroup.messages.find(
+        (m) => m.id === groupReplyTo[activeGroup.id] && m.content.trim()
+      )
+    : undefined;
+  if (groupReplyTo[activeGroup.id] && !pendingReplyMsg) {
+    delete groupReplyTo[activeGroup.id];
+  }
+  const groupAttached = groupAttachedFiles[activeGroup.id] ?? [];
+  const groupAttachError = groupAttachErrors[activeGroup.id] ?? "";
+  const groupAttachmentWarning =
+    groupAttached.length > 0
+      ? formatGroupAttachmentWarning(
+          state,
+          activeGroup,
+          draftVal,
+          selectedTargets,
+          selectedAutoChannels,
+          workflowMode
+        )
+      : "";
   const knowledgeCount =
     (activeGroup.sharedContext?.trim() ? 1 : 0) +
     (activeGroup.sharedSkills ?? []).filter((s) => s.enabled).length;
@@ -6093,7 +6347,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     ? activeGroup.messages.filter(
         (m) =>
           m.content.toLowerCase().includes(groupQ) ||
-          (m.senderName ?? "").toLowerCase().includes(groupQ)
+          (m.senderName ?? "").toLowerCase().includes(groupQ) ||
+          (m.attachments ?? []).some((a) => a.name.toLowerCase().includes(groupQ))
       )
     : activeGroup.messages;
 
@@ -6149,8 +6404,11 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   <div class="group-msg-user-col">
                     <div class="group-bubble user">
                       ${targetSummary}
+                      ${msg.replyQuote ? `<div class="group-quote-block"><span class="group-quote-name">${escapeHtml(groupQuoteDisplayName(state, msg.replyQuote))}</span><span class="group-quote-text">${escapeHtml(groupQuoteSummaryText(msg.replyQuote.text))}</span>${(msg.replyQuote.attachmentNames ?? []).length > 0 ? `<span class="group-quote-attachments">原消息附有 ${(msg.replyQuote.attachmentNames ?? []).map(escapeHtml).join("、")}（引用只带文字）</span>` : ""}</div>` : ""}
                       <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>
+                      ${renderGroupUserAttachments(state, msg)}
                       <div class="group-save-ctx-wrap">
+                        <button class="group-pin-icon-btn" data-quote-msg-id="${escapeHtml(msg.id)}" data-tooltip="引用回复" aria-label="引用回复" type="button">${ICON_QUOTE}</button>
                         <button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="复制消息" aria-label="复制消息" type="button">${ICON_COPY}</button>
                         <button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="沉淀到共享上下文" aria-label="沉淀到共享上下文" type="button">${ICON_PIN}</button>
                       </div>
@@ -6231,9 +6489,16 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             const copyBtnHtml = msg.content.trim()
               ? `<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="复制消息" aria-label="复制消息" type="button">${ICON_COPY}</button>`
               : "";
+            const quoteBtnHtml =
+              msg.content.trim() &&
+              msg.status !== "queued" &&
+              msg.status !== "sending" &&
+              msg.status !== "streaming"
+                ? `<button class="group-pin-icon-btn" data-quote-msg-id="${escapeHtml(msg.id)}" data-tooltip="引用回复" aria-label="引用回复" type="button">${ICON_QUOTE}</button>`
+                : "";
             const pinHoverAction =
-              syncBtnHtml || pinBtnHtml || copyBtnHtml
-                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
+              quoteBtnHtml || syncBtnHtml || pinBtnHtml || copyBtnHtml
+                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${quoteBtnHtml}${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
                 : "";
 
             const authCard =
@@ -6379,6 +6644,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">评审流</button>
             <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">A2A接力</button>
           </div>
+          <div class="workflow-hops-group">
+            <button id="group-mutual-view-btn" class="workflow-hop-btn ${activeGroup.mutualViewEnabled !== false ? "active" : ""}" type="button" title="开启时，成员每轮会收到此前提问与他人回复的摘录（Muse / Hark 只补没看过的，Today / API / CLI 每轮带最近几条）；本轮同时生成的回复互相看不到。引用内容与评审前稿、A2A 触发消息不受此开关影响">成员互看</button>
+          </div>
           ${workflowMode === "a2a_relay" ? `
             <div class="workflow-hops-group">
               <span class="workflow-label">接力上限</span>
@@ -6443,9 +6711,21 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             .join("")}
         </div>
         <div id="group-target-hint" class="group-composer-hint">${escapeHtml(targetHint)}</div>
+        ${pendingReplyMsg ? `
+        <div class="group-reply-bar">
+          <span class="group-reply-bar-label">引用</span>
+          <span class="group-quote-name">${escapeHtml(pendingReplyMsg.role === "user" ? "我" : resolveGroupMessageSenderName(state, pendingReplyMsg))}</span>
+          <span class="group-reply-bar-text">${escapeHtml(groupQuoteSummaryText(pendingReplyMsg.content))}${(pendingReplyMsg.attachments ?? []).length > 0 ? `（原消息附有 ${(pendingReplyMsg.attachments ?? []).map((a) => escapeHtml(a.name)).join("、")}，引用只带文字）` : ""}</span>
+          <button id="group-reply-cancel-btn" class="group-reply-cancel-btn" type="button" title="取消引用" aria-label="取消引用">×</button>
+        </div>` : ""}
+        ${groupAttached.length > 0 ? `<div class="direct-attach-row group-attach-row">${groupAttached.map((f, idx) => `<span class="direct-attach-chip" title="${escapeHtml(f.name)}">${f.previewDataUrl ? `<img class="direct-attach-thumb" src="${escapeHtml(f.previewDataUrl)}" alt="" />` : ""}<span class="group-attach-name">${escapeHtml(f.name)}</span><span class="group-attach-size">${escapeHtml(formatAttachmentSize(f.size))}</span><button class="direct-attach-remove" data-remove-group-attach-idx="${idx}" type="button" aria-label="移除附件">×</button></span>`).join("")}</div>` : ""}
+        ${groupAttachmentWarning ? `<div id="group-attachment-warning" class="group-attachment-warning" role="note">${escapeHtml(groupAttachmentWarning)}</div>` : ""}
+        ${groupAttachError ? `<div class="group-attach-error" role="alert">${escapeHtml(groupAttachError)}</div>` : ""}
+        <input id="group-file-input" type="file" multiple hidden />
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div class="group-input-row">
+            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="附加文件（最多 3 个，单文件 ≤ 8MB；只真送给 Muse / Hark 协议成员）" ${groupSending ? "disabled" : ""}>+</button>
             <textarea
               id="group-chat-input"
               class="group-chat-input"
@@ -6630,6 +6910,7 @@ function render(): void {
   }
 
   restoreAvatarVideos(preservedAvatarVideos);
+  hydrateGroupAttachmentThumbs();
   bindEvents(snapshot, provider);
   if (accountInputSelection) {
     const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
@@ -7188,6 +7469,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#group-clear-msgs-btn")?.addEventListener("click", async () => {
     if (!state.activeGroupId) return;
+    delete groupReplyTo[state.activeGroupId];
+    delete groupAttachedFiles[state.activeGroupId];
+    delete groupAttachErrors[state.activeGroupId];
     await callCommand("clear_group_messages", { groupId: state.activeGroupId });
   });
 
@@ -7238,6 +7522,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-quote-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = state.activeGroupId;
+      const mid = btn.dataset.quoteMsgId;
+      if (!gid || !mid) return;
+      groupReplyTo[gid] = mid;
+      rerenderPreservingScroll();
+      document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
+    });
+  });
+
+  document.querySelector("#group-reply-cancel-btn")?.addEventListener("click", () => {
+    if (!state.activeGroupId) return;
+    delete groupReplyTo[state.activeGroupId];
+    rerenderPreservingScroll();
+    document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
+  });
+
+  document.querySelector("#group-mutual-view-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none" || !state.activeGroupId) return;
+    const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+    if (!activeGroup) return;
+    await callCommand("update_group_workflow", {
+      groupId: activeGroup.id,
+      workflowMode: activeGroup.workflowMode ?? "parallel",
+      maxRelayHops: activeGroup.maxRelayHops ?? 2,
+      mutualViewEnabled: activeGroup.mutualViewEnabled === false,
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>(".md-copy-code-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const codeEl = btn.closest(".md-code-block")?.querySelector("code");
@@ -7265,6 +7579,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     groupDrafts[gid] = "";
     groupTargets[gid] = [];
     groupAutoChannels[gid] = [];
+    delete groupReplyTo[gid];
+    delete groupAttachedFiles[gid];
+    delete groupAttachErrors[gid];
     await callCommand("start_group_new_topic", { groupId: gid, keepSharedContext });
   };
 
@@ -7305,6 +7622,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupId: activeGroup.id,
         workflowMode: mode,
         maxRelayHops: activeGroup.maxRelayHops ?? 2,
+        mutualViewEnabled: null,
       });
     });
   });
@@ -7321,6 +7639,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupId: activeGroup.id,
         workflowMode: activeGroup.workflowMode ?? "a2a_relay",
         maxRelayHops: hops,
+        mutualViewEnabled: null,
       });
     });
   });
@@ -7436,7 +7755,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const gid = state.activeGroupId;
     if (!gid || groupSending) return;
     const raw = (groupDrafts[gid] ?? "").trim();
-    if (!raw) return;
+    const pendingFiles = [...(groupAttachedFiles[gid] ?? [])];
+    if (!raw && pendingFiles.length === 0) return;
     const group = state.groupChats.find((g) => g.id === gid);
     const chosen = (groupTargets[gid] ?? []).filter((t) =>
       group?.members.some((m) => sameAccountKey(m, t))
@@ -7463,9 +7783,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       );
       groupAutoChannels[gid] = chosenAutoChannels;
     }
+    const replyToId =
+      groupReplyTo[gid] &&
+      group?.messages.some((m) => m.id === groupReplyTo[gid] && m.content.trim())
+        ? groupReplyTo[gid]
+        : null;
     groupSending = true;
     forceChatScrollBottomKeys.add(`group:${gid}`);
     groupDrafts[gid] = "";
+    delete groupReplyTo[gid];
+    delete groupAttachedFiles[gid];
+    delete groupAttachErrors[gid];
     render();
     restoreScrollPosition();
     let ok = false;
@@ -7475,14 +7803,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         content: raw,
         targetMembers: chosen.length > 0 ? chosen : null,
         autoChannels: chosenAutoChannels.length > 0 ? chosenAutoChannels : null,
+        replyToId,
+        attachments:
+          pendingFiles.length > 0
+            ? pendingFiles.map(
+                (f): GroupUploadAttachment => ({
+                  name: f.name,
+                  mimeType: f.mimeType,
+                  dataBase64: f.dataBase64,
+                  size: f.size,
+                  thumbnailBase64: f.thumbnailBase64 ?? null,
+                })
+              )
+            : null,
       });
       if (ok) {
         forceChatScrollBottomKeys.add(`group:${gid}`);
       }
     } finally {
       groupSending = false;
-      if (!ok && !groupDrafts[gid]) {
-        groupDrafts[gid] = raw;
+      if (!ok) {
+        if (!groupDrafts[gid]) {
+          groupDrafts[gid] = raw;
+          if (replyToId && !groupReplyTo[gid]) {
+            groupReplyTo[gid] = replyToId;
+          }
+        }
+        if (pendingFiles.length > 0 && !(groupAttachedFiles[gid]?.length)) {
+          groupAttachedFiles[gid] = pendingFiles;
+        }
       }
       render();
       restoreScrollPosition();
@@ -7640,6 +7989,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         activeRelayHops,
         validAutoLabels
       );
+      const warningEl = document.querySelector<HTMLElement>("#group-attachment-warning");
+      if (warningEl) {
+        warningEl.textContent = formatGroupAttachmentWarning(
+          state,
+          activeGroup,
+          groupInputEl.value,
+          validSelected,
+          validAutoLabels,
+          activeWorkflowMode
+        );
+      }
     };
 
     const hideMentionMenu = () => {
@@ -7782,6 +8142,95 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (ev.key === "Enter" && !isImeComposingKeyEvent(ev) && (!ev.shiftKey || ev.metaKey || ev.ctrlKey)) {
         ev.preventDefault();
         void submitGroupMessage();
+      }
+    });
+
+    // 群附件托盘：与单聊同一套选择/拖拽/粘贴与限额，但所有文件
+    // 都按本体上传，文本不内联正文。错误可见，不只写控制台。
+    const appendGroupFiles = async (files: FileList | File[] | null) => {
+      if (!files || files.length === 0) return;
+      delete groupAttachErrors[activeGid];
+      const current = [...(groupAttachedFiles[activeGid] ?? [])];
+      for (const file of Array.from(files)) {
+        if (current.length >= ATTACHMENT_MAX_FILES) {
+          groupAttachErrors[activeGid] = "单次最多附加 3 个文件";
+          break;
+        }
+        if (file.size > ATTACHMENT_MAX_BYTES) {
+          groupAttachErrors[activeGid] = `文件「${file.name}」超过 8MB 限制`;
+          continue;
+        }
+        const mime = (file.type || "application/octet-stream").trim();
+        try {
+          const { base64 } = await readFileAsBase64(file);
+          if (!base64 && file.size > 0) throw new Error("empty_read");
+          const thumbnailBase64 = await makeImageThumbnailBase64(file, mime);
+          current.push({
+            name: file.name || `file-${Date.now()}.bin`,
+            mimeType: mime,
+            size: file.size,
+            dataBase64: base64,
+            thumbnailBase64,
+            previewDataUrl: thumbnailBase64
+              ? `data:image/jpeg;base64,${thumbnailBase64}`
+              : undefined,
+          });
+        } catch {
+          groupAttachErrors[activeGid] = `读取文件「${file.name}」失败`;
+        }
+      }
+      groupAttachedFiles[activeGid] = current;
+      rerenderPreservingScroll();
+      document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
+    };
+    document.querySelector("#group-attach-btn")?.addEventListener("click", () => {
+      document.querySelector<HTMLInputElement>("#group-file-input")?.click();
+    });
+    document.querySelector<HTMLInputElement>("#group-file-input")?.addEventListener("change", (ev) => {
+      const input = ev.currentTarget as HTMLInputElement;
+      void appendGroupFiles(input.files);
+      input.value = "";
+    });
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-remove-group-attach-idx]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.removeGroupAttachIdx ?? "-1");
+          const arr = groupAttachedFiles[activeGid] ?? [];
+          if (idx >= 0 && idx < arr.length) {
+            arr.splice(idx, 1);
+            groupAttachedFiles[activeGid] = arr;
+            delete groupAttachErrors[activeGid];
+            rerenderPreservingScroll();
+          }
+        });
+      });
+    groupInputEl.addEventListener("dragover", (e) => {
+      e.preventDefault();
+    });
+    groupInputEl.addEventListener("drop", (e) => {
+      if (e.dataTransfer?.files?.length) {
+        e.preventDefault();
+        void appendGroupFiles(e.dataTransfer.files);
+      }
+    });
+    groupInputEl.addEventListener("paste", (e) => {
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const pasted: File[] = [];
+      if (cd.files?.length) {
+        pasted.push(...Array.from(cd.files));
+      } else if (cd.items?.length) {
+        for (const item of Array.from(cd.items)) {
+          if (item.kind === "file") {
+            const f = item.getAsFile();
+            if (f) pasted.push(f);
+          }
+        }
+      }
+      if (pasted.length > 0) {
+        e.preventDefault();
+        void appendGroupFiles(pasted);
       }
     });
   }
@@ -8982,20 +9431,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
 
-    const readFileBase64 = (file: File): Promise<{ dataUrl: string; base64: string }> =>
-      new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const dataUrl = typeof reader.result === "string" ? reader.result : "";
-          const comma = dataUrl.indexOf(",");
-          resolve({
-            dataUrl,
-            base64: comma >= 0 ? dataUrl.slice(comma + 1) : "",
-          });
-        };
-        reader.onerror = () => reject(reader.error ?? new Error("read_failed"));
-        reader.readAsDataURL(file);
-      });
+    const readFileBase64 = readFileAsBase64;
 
     const appendDirectFiles = async (files: FileList | File[] | null) => {
       if (!files || files.length === 0) return;

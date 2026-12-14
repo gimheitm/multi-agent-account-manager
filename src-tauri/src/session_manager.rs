@@ -2723,6 +2723,20 @@ fn build_new_chat_click_js(adapter: &SiteAdapterConfig) -> String {
     .replace("__ADAPTER__", &adapter_json)
 }
 
+/// 本回合对当轮用户附件的处置。Deliver：并行、评审每一棒、A2A 首轮、
+/// 单成员重试——Muse/Hark 必须协议真送（失败整回合报错，不降级纯文字
+/// 网页、不自动换号、不记投递），Today/API/CLI 只收文字且提示词明说
+/// 没看到文件。RelayNoteOnly：A2A 接力跳不重传本体（每跳重传最多
+/// 24MiB、额度与时延都不划算，且接力目标常已在首轮收到过），触发
+/// 提示词明说原问题有附件、本跳未附上，不许假装看过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupAttachmentMode {
+  Deliver,
+  RelayNoteOnly,
+}
+
+/// 评审前稿的系统生成文件（与用户附件是两回事：这个只在网页路径
+/// 注入 DOM、协议路径内联进阶段要求）。
 #[derive(Debug, Clone)]
 #[cfg_attr(not(desktop), allow(dead_code))]
 struct GroupAttachment {
@@ -5082,6 +5096,10 @@ pub struct ManagerSnapshot {
   pub official_relay_url: Option<String>,
   #[serde(default)]
   pub protocol_capture_enabled: bool,
+  /// 本体在本机的群附件 id（已排序）。气泡据此区分「可看缩略图」
+  /// 与「本体不在本机」；本体与缩略图都不进快照。
+  #[serde(default)]
+  pub group_attachment_local_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5384,6 +5402,9 @@ struct InnerState {
   active_relay_drop: Option<crate::sync_bundle::ActiveRelayDrop>,
   pending_open_urls: HashMap<AccountKey, String>,
   protocol_capture_enabled: bool,
+  /// 本体仍在本机 media_cache 的群附件 id（启动/发送/清理/同步后
+  /// 维护时刷新；快照只带这个集合，不带本体或缩略图）。
+  group_attachment_local_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5861,6 +5882,23 @@ impl SessionManager {
       })
       .unwrap_or_else(ProviderId::muse);
 
+    // 群附件缓存启动维护：崩溃残留的无引用本体清掉、超限淘汰最旧，
+    // 本机存在集供气泡显示缺失态。淘汰了已引用的要说一声，不悄悄删。
+    let attachment_maintenance = crate::group_attachments::maintain_cache(
+      &crate::group_attachments::media_cache_dir(&app_data_dir),
+      &loaded.store.group_chats,
+      &HashSet::new(),
+    );
+    if attachment_maintenance.evicted_referenced > 0 {
+      let note = format!(
+        "群附件缓存已淘汰 {} 个最旧的本体（记录与文件名还在，气泡会显示本体不在本机）",
+        attachment_maintenance.evicted_referenced
+      );
+      loaded.startup_notice = Some(match loaded.startup_notice.take() {
+        Some(prev) => format!("{prev}；{note}"),
+        None => note,
+      });
+    }
     let initial_bridge_cfg = loaded.store.settings.browser_bridge.clone();
     Self {
       current_seq: Arc::new(AtomicU64::new(1)),
@@ -5932,6 +5970,7 @@ impl SessionManager {
         active_relay_drop: None,
         pending_open_urls: HashMap::new(),
         protocol_capture_enabled: false,
+        group_attachment_local_ids: attachment_maintenance.present_ids,
       }),
     }
   }
@@ -6065,7 +6104,25 @@ impl SessionManager {
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
+      group_attachment_local_ids: {
+        let mut ids: Vec<String> = locked.group_attachment_local_ids.iter().cloned().collect();
+        ids.sort();
+        ids
+      },
     }
+  }
+
+  /// 群附件缓存维护（调用方持 inner 锁）：清无引用、超限淘汰最旧、
+  /// 刷新本机存在集。返回报告给发送路径拼 notice 用。
+  fn maintain_group_attachment_cache_locked(
+    locked: &mut InnerState,
+    protected: &HashSet<String>,
+  ) -> crate::group_attachments::CacheMaintenance {
+    let dir = crate::group_attachments::media_cache_dir(&locked.app_data_dir);
+    let maintenance =
+      crate::group_attachments::maintain_cache(&dir, &locked.store.group_chats, protected);
+    locked.group_attachment_local_ids = maintenance.present_ids.clone();
+    maintenance
   }
 
   fn account_route_key(account: &AccountRecord) -> String {
@@ -6465,6 +6522,28 @@ impl SessionManager {
   pub async fn get_snapshot(&self) -> ManagerSnapshot {
     let locked = self.inner.lock().await;
     Self::snapshot_from_locked(&locked)
+  }
+
+  /// 群附件图片缩略图懒加载：只认仍被群消息引用、且本体在本机的
+  /// UUID，返回小 JPEG data URL。快照不带缩略图，前端按 id 缓存。
+  pub async fn get_group_attachment_thumbnail(&self, attachment_id: &str) -> Option<String> {
+    let id = crate::group_attachments::canonical_attachment_id(attachment_id)?;
+    let locked = self.inner.lock().await;
+    if !locked.group_attachment_local_ids.contains(&id) {
+      return None;
+    }
+    let referenced = locked.store.group_chats.iter().any(|g| {
+      g.messages
+        .iter()
+        .any(|m| m.attachments.iter().any(|a| a.id == id))
+    });
+    if !referenced {
+      return None;
+    }
+    crate::group_attachments::read_thumbnail_data_url(
+      &crate::group_attachments::media_cache_dir(&locked.app_data_dir),
+      &id,
+    )
   }
 
   pub async fn run_startup_tasks(self: &Arc<Self>, app: &AppHandle) {
@@ -9987,6 +10066,9 @@ impl SessionManager {
         media: user_media,
         pending_approval: None,
         updated_at_ms: now,
+        reply_to_id: None,
+        reply_quote: None,
+        attachments: Vec::new(),
       };
       let assistant_id = Uuid::new_v4().hyphenated().to_string();
       let assistant_msg = GroupChatMessage {
@@ -10005,6 +10087,9 @@ impl SessionManager {
         media: Vec::new(),
         pending_approval: None,
         updated_at_ms: now.saturating_add(1),
+        reply_to_id: None,
+        reply_quote: None,
+        attachments: Vec::new(),
       };
 
       let pos = locked
@@ -12018,6 +12103,9 @@ impl SessionManager {
             grp.members.retain(&member_kept);
             grp.member_roles.retain(|r| member_kept(&r.member));
             grp.thread_bindings.retain(|tb| member_kept(&tb.member));
+            // 子集包只带选中账号的投递集合：没选中的成员不该因为
+            // 一次分享就被接收方记成「已看过」。
+            grp.member_deliveries.retain(|d| member_kept(&d.member));
             // 子集包的成员名单被裁过，不是用户编辑：清掉元数据戳，
             // 免得合并时按新戳整组替换、把接收方没选中的成员删掉。
             grp.metadata_updated_at_ms = 0;
@@ -12423,8 +12511,12 @@ impl SessionManager {
         grp.members.retain(&member_valid);
         grp.member_roles.retain(|r| member_valid(&r.member));
         grp.thread_bindings.retain(|tb| member_valid(&tb.member));
+        grp.member_deliveries.retain(|d| member_valid(&d.member));
         for msg in &mut grp.messages {
           msg.media = crate::storage::sanitize_group_media(std::mem::take(&mut msg.media));
+          crate::sync_bundle::sanitize_message_reply(msg);
+          // 附件只同步元数据；清洗与媒体体积预算独立，不会剔掉它。
+          crate::group_attachments::sanitize_message_attachments(msg);
         }
         if let Some(existing) = locked.store.group_chats.iter_mut().find(|g| g.id == grp.id) {
           // 元数据按编辑戳取新、消息逐条按更新戳/完整度更新，不再只做并集。
@@ -12444,6 +12536,7 @@ impl SessionManager {
             120,
           );
           grp.messages = messages;
+          crate::group_context::prune_member_deliveries(&mut grp);
           locked.store.group_chats.push(grp);
           merged_groups += 1;
         }
@@ -12503,6 +12596,7 @@ impl SessionManager {
         // 在途状态转终态展示，但不打新戳：这不是一次真实编辑，
         // 不能盖掉对方随后同步过来的真正完成版本。
         for m in &mut dc.messages {
+          m.attachments.clear();
           if matches!(
             m.status,
             GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
@@ -12617,6 +12711,9 @@ impl SessionManager {
         }
         let _ = Self::rebalance_locked(app, &mut locked, false);
       }
+      // 同步可能删群/挤出旧消息，也可能带来只有元数据的附件：
+      // 维护一遍缓存（清无引用、刷新存在集），本体不随同步来。
+      Self::maintain_group_attachment_cache_locked(&mut locked, &HashSet::new());
       save_store_atomic(&locked.store_path, &locked.store)?;
     }
 
@@ -17981,6 +18078,8 @@ impl SessionManager {
         thread_bindings: Vec::new(),
         metadata_updated_at_ms: created_at_ms,
         messages_cleared_at_ms: 0,
+        mutual_view_enabled: true,
+        member_deliveries: Vec::new(),
       };
       let new_id = record.id.clone();
       locked.store.group_chats.push(record);
@@ -18041,7 +18140,10 @@ impl SessionManager {
       locked.store.group_chats[idx]
         .thread_bindings
         .retain(|tb| valid_members.contains(&tb.member));
+      let prev_deliveries = locked.store.group_chats[idx].member_deliveries.clone();
+      crate::group_context::prune_member_deliveries(&mut locked.store.group_chats[idx]);
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        locked.store.group_chats[idx].member_deliveries = prev_deliveries;
         locked.store.group_chats[idx].name = prev_name;
         locked.store.group_chats[idx].members = existing_members;
         locked.store.group_chats[idx].member_roles = prev_roles;
@@ -18240,6 +18342,7 @@ impl SessionManager {
         locked.store.deleted_group_tombstones = prev_tombstones;
         return Err(err);
       }
+      Self::maintain_group_attachment_cache_locked(&mut locked, &HashSet::new());
       #[cfg(desktop)]
       locked
         .group_context_synced
@@ -18383,6 +18486,7 @@ impl SessionManager {
     group_id: String,
     workflow_mode: GroupWorkflowMode,
     max_relay_hops: u8,
+    mutual_view_enabled: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
     let clamped_hops = max_relay_hops.clamp(1, 3);
     let mut locked = self.inner.lock().await;
@@ -18394,14 +18498,21 @@ impl SessionManager {
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev_mode = locked.store.group_chats[idx].workflow_mode;
     let prev_hops = locked.store.group_chats[idx].max_relay_hops;
+    let prev_mutual = locked.store.group_chats[idx].mutual_view_enabled;
     let prev_metadata_stamp = locked.store.group_chats[idx].metadata_updated_at_ms;
     locked.store.group_chats[idx].metadata_updated_at_ms = now_ms();
     locked.store.group_chats[idx].workflow_mode = workflow_mode;
     locked.store.group_chats[idx].max_relay_hops = clamped_hops;
+    // 互看开关是用户编辑，随元数据戳传播；None = 调用方没动它。
+    // 关掉不清投递集合：再打开时按集合增量补，不会整段重灌。
+    if let Some(enabled) = mutual_view_enabled {
+      locked.store.group_chats[idx].mutual_view_enabled = enabled;
+    }
 
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].workflow_mode = prev_mode;
       locked.store.group_chats[idx].max_relay_hops = prev_hops;
+      locked.store.group_chats[idx].mutual_view_enabled = prev_mutual;
       locked.store.group_chats[idx].metadata_updated_at_ms = prev_metadata_stamp;
       return Err(err);
     }
@@ -18480,13 +18591,16 @@ impl SessionManager {
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
+    let prev_deliveries = std::mem::take(&mut locked.store.group_chats[idx].member_deliveries);
     let prev_cleared = locked.store.group_chats[idx].messages_cleared_at_ms;
     locked.store.group_chats[idx].messages_cleared_at_ms = now_ms();
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].messages = prev;
+      locked.store.group_chats[idx].member_deliveries = prev_deliveries;
       locked.store.group_chats[idx].messages_cleared_at_ms = prev_cleared;
       return Err(err);
     }
+    Self::maintain_group_attachment_cache_locked(&mut locked, &HashSet::new());
     #[cfg(desktop)]
     locked
       .group_context_synced
@@ -18515,6 +18629,7 @@ impl SessionManager {
       return Err("有成员正在回复，请等待完成后再开启新话题".to_string());
     }
     let prev_msgs = std::mem::take(&mut locked.store.group_chats[idx].messages);
+    let prev_deliveries = std::mem::take(&mut locked.store.group_chats[idx].member_deliveries);
     let prev_bindings = std::mem::take(&mut locked.store.group_chats[idx].thread_bindings);
     let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
     let prev_cleared = locked.store.group_chats[idx].messages_cleared_at_ms;
@@ -18528,12 +18643,14 @@ impl SessionManager {
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       let g = &mut locked.store.group_chats[idx];
       g.messages = prev_msgs;
+      g.member_deliveries = prev_deliveries;
       g.thread_bindings = prev_bindings;
       g.shared_context = prev_ctx;
       g.messages_cleared_at_ms = prev_cleared;
       g.metadata_updated_at_ms = prev_metadata_stamp;
       return Err(err);
     }
+    Self::maintain_group_attachment_cache_locked(&mut locked, &HashSet::new());
     #[cfg(desktop)]
     locked
       .group_context_synced
@@ -18913,8 +19030,19 @@ impl SessionManager {
     content: String,
     target_members: Option<Vec<AccountKey>>,
     auto_channels: Option<Vec<String>>,
+    reply_to_id: Option<String>,
+    attachments: Option<Vec<crate::group_attachments::GroupUploadAttachment>>,
   ) -> Result<ManagerSnapshot, String> {
-      let trimmed = content.trim().to_string();
+      // 附件先在锁外解码校验（个数/8MiB 后端重新量，文本文件也走
+      // 本体、绝不内联进 4000 字正文）；落盘在锁内与消息入记录同段。
+      let prepared_attachments =
+        crate::group_attachments::prepare_uploads(attachments.unwrap_or_default())?;
+      let mut trimmed = content.trim().to_string();
+      if trimmed.is_empty() && !prepared_attachments.is_empty() {
+        // 纯附件补一句可见正文：历史摘录、重试定位、提示词都以非空
+        // 用户消息为前提，空正文会让这条在各处悄悄消失。
+        trimmed = "请查看附件。".to_string();
+      }
       if trimmed.is_empty() {
         return Err("发送内容不能为空".to_string());
       }
@@ -18951,6 +19079,39 @@ impl SessionManager {
         )?;
 
         let workflow_mode = locked.store.group_chats[g_idx].workflow_mode;
+        // 引用在发送当下定版成快照：被引消息之后被 120 条上限挤掉
+        // （甚至就是这次发送挤掉的）也不失联。引用已不在记录里或
+        // 正文为空时降级成普通消息并明说，不整条报错拦下发送。
+        let (reply_to_id, reply_quote) = match reply_to_id
+          .map(|id| id.trim().to_string())
+          .filter(|id| !id.is_empty())
+        {
+          Some(id) => match locked.store.group_chats[g_idx]
+            .messages
+            .iter()
+            .find(|m| m.id == id && !m.content.trim().is_empty())
+            .map(crate::group_context::make_reply_quote)
+          {
+            Some(quote) => (Some(id), Some(quote)),
+            None => {
+              let note = "引用的消息已不在记录中，已按普通消息发送";
+              locked.notice = Some(match locked.notice.take() {
+                Some(prev) => format!("{prev}；{note}"),
+                None => note.to_string(),
+              });
+              (None, None)
+            }
+          },
+          None => (None, None),
+        };
+        // 目标定版后才落本体：目标解析报错不留孤儿文件；本体写失败
+        // 整条不入记录。持锁写最多 24MiB，换来维护/清理与写入互斥。
+        crate::group_attachments::write_prepared(
+          &crate::group_attachments::media_cache_dir(&locked.app_data_dir),
+          &prepared_attachments,
+        )?;
+        let attachment_metadata: Vec<crate::storage::GroupUserAttachment> =
+          prepared_attachments.iter().map(|a| a.metadata.clone()).collect();
         let user_id = Uuid::new_v4().hyphenated().to_string();
         let target_keys: Vec<AccountKey> =
           target_accounts.iter().map(|(k, _, _)| k.clone()).collect();
@@ -18970,6 +19131,9 @@ impl SessionManager {
           media: Vec::new(),
           pending_approval: None,
           updated_at_ms: ts,
+          reply_to_id,
+          reply_quote,
+          attachments: attachment_metadata.clone(),
         });
 
         let total_targets = target_accounts.len();
@@ -19003,6 +19167,9 @@ impl SessionManager {
             media: Vec::new(),
             pending_approval: None,
             updated_at_ms: ts + (offset as u64) + 1,
+            reply_to_id: None,
+            reply_quote: None,
+            attachments: Vec::new(),
           });
           jobs.push((offset, member_key, reply_msg_id, stage_label, auto_ch));
         }
@@ -19011,6 +19178,21 @@ impl SessionManager {
         if msgs.len() > 120 {
           let excess = msgs.len() - 120;
           msgs.drain(..excess);
+        }
+        crate::group_context::prune_member_deliveries(&mut locked.store.group_chats[g_idx]);
+        // 120 条挤出的无引用本体清掉、超限淘汰最旧；本轮附件受保护。
+        let protected: HashSet<String> =
+          attachment_metadata.iter().map(|a| a.id.clone()).collect();
+        let maintenance = Self::maintain_group_attachment_cache_locked(&mut locked, &protected);
+        if maintenance.evicted_referenced > 0 {
+          let note = format!(
+            "群附件缓存已淘汰 {} 个最旧的本体（记录与文件名还在）",
+            maintenance.evicted_referenced
+          );
+          locked.notice = Some(match locked.notice.take() {
+            Some(prev) => format!("{prev}；{note}"),
+            None => note,
+          });
         }
 
         save_store_atomic(&locked.store_path, &locked.store)?;
@@ -19093,6 +19275,7 @@ impl SessionManager {
                   None,
                   None,
                   0,
+                  GroupAttachmentMode::Deliver,
                   auto_ch.as_ref(),
                 )
                 .await;
@@ -19117,6 +19300,7 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
+    attachment_mode: GroupAttachmentMode,
     auto_channel: Option<&ProviderId>,
   ) -> Option<(AccountKey, String)> {
     let first_outcome = self
@@ -19131,6 +19315,7 @@ impl SessionManager {
         fallback_stage_instruction,
         attachment,
         hop_depth,
+        attachment_mode,
       )
       .await;
     if let GroupMemberTurnOutcome::Reply(reply) = first_outcome {
@@ -19152,6 +19337,19 @@ impl SessionManager {
       // 提问可能/已经到达服务端（已发送待确认或等授权）时绝不换号重发，
       // 哪怕正文还是空的；消息上已有明确状态，等用户同步或手动决定。
       if !first_outcome.allows_auto_failover() {
+        return None;
+      }
+      // 带附件的回合不自动换号：协议失败要留在原成员气泡上可见、
+      // 由用户手动重试（重试会重新带原附件），换号会把失败藏起来，
+      // 也可能把文件发给用户没选的账号。
+      if attachment_mode == GroupAttachmentMode::Deliver
+        && locked.store.group_chats.iter().any(|g| {
+          g.id == group_id
+            && g.messages
+              .iter()
+              .any(|m| m.id == user_msg_id && !m.attachments.is_empty())
+        })
+      {
         return None;
       }
       if let Some(channel_pid) = auto_channel {
@@ -19230,6 +19428,7 @@ impl SessionManager {
           fallback_stage_instruction,
           attachment,
           hop_depth,
+          attachment_mode,
         )
         .await
       {
@@ -19313,12 +19512,29 @@ impl SessionManager {
           return Err("该成员当前未登录或配置不可用，请先检查成员状态".to_string());
         }
 
-        let (user_msg_id, raw_content) = locked.store.group_chats[g_idx].messages[..msg_idx]
-          .iter()
-          .rev()
-          .find(|m| m.role == "user" && !m.content.trim().is_empty())
-          .map(|m| (m.id.clone(), m.content.clone()))
-          .ok_or_else(|| "找不到对应的原始提问消息，请重新发送".to_string())?;
+        let (user_msg_id, raw_content, original_attachments) =
+          locked.store.group_chats[g_idx].messages[..msg_idx]
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && !m.content.trim().is_empty())
+            .map(|m| (m.id.clone(), m.content.clone(), m.attachments.clone()))
+            .ok_or_else(|| "找不到对应的原始提问消息，请重新发送".to_string())?;
+        // 重试带原附件（不看投递集合）；协议成员的本体不在本机就
+        // 当场报错，不把消息打成排队再悄悄纯文字发。Today/API/CLI
+        // 本来就只收文字，不受本体缺失拦。
+        if member_key.provider_id.is_muse() || member_key.provider_id.is_hark() {
+          let missing: Vec<String> = original_attachments
+            .iter()
+            .filter(|a| !locked.group_attachment_local_ids.contains(&a.id))
+            .map(|a| a.name.clone())
+            .collect();
+          if !missing.is_empty() {
+            return Err(format!(
+              "附件本体不在本机（{}；可能来自另一台设备或已被缓存淘汰），无法带附件重试；请在原设备重试，或重新发送该文件",
+              missing.join("、")
+            ));
+          }
+        }
 
         let msg_mut = &mut locked.store.group_chats[g_idx].messages[msg_idx];
         let prev_status = msg_mut.status;
@@ -19366,6 +19582,7 @@ impl SessionManager {
             None,
             None,
             hop_depth,
+            GroupAttachmentMode::Deliver,
             auto_ch.as_ref(),
           )
           .await;
@@ -19886,7 +20103,15 @@ impl SessionManager {
     Ok(ResolvedMemberTransport::WebView { key: key.clone() })
   }
 
+  #[cfg(test)]
   fn sanitize_history_assistant_text(raw: &str) -> Option<String> {
+    Self::clean_history_assistant_text(raw).map(|s| s.chars().take(240).collect())
+  }
+
+  /// 历史回复清洗（不截断）：剥掉「我不和其他账号协作」类开场白，
+  /// 纯状态词/任务列表残文整条不要。截断由调用方按场景预算做
+  /// 头尾保留（泛互看/点名/引用各有上限）。
+  fn clean_history_assistant_text(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     if s.is_empty() {
       return None;
@@ -19946,7 +20171,7 @@ impl SessionManager {
         return None;
       }
     }
-    Some(s.chars().take(240).collect())
+    Some(s.to_string())
   }
 
   /// 把共享上下文裁到 `max_chars` 字（按 char 计，不切坏多字节字符），
@@ -20168,6 +20393,9 @@ impl SessionManager {
     )
   }
 
+  /// 测试旧签名：默认 Deliver 模式。
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
   async fn build_turn_prompt_for_member(
     &self,
     group_id: &str,
@@ -20178,7 +20406,57 @@ impl SessionManager {
     raw_user_content: &str,
     stage_instruction: Option<&str>,
     hop_depth: u8,
-  ) -> Option<(String, String, String, u64)> {
+  ) -> Option<(String, String, String, u64, Vec<String>)> {
+    self
+      .build_turn_prompt_for_member_with_mode(
+        group_id,
+        member_key,
+        view_instance_id,
+        msg_id,
+        user_msg_id,
+        raw_user_content,
+        stage_instruction,
+        hop_depth,
+        GroupAttachmentMode::Deliver,
+      )
+      .await
+  }
+
+  /// 拼一轮回合的提示词，返回 (系统段, 用户段, 全文, 知识指纹,
+  /// 成功后要记入投递集合的消息 id)。最后一项只许在回合真正成功
+  /// 后交给 record_group_delivery：失败/未发送/已发送待确认都不
+  /// 记，下一轮会原样再带（宁可重复一小段，也不漏）。
+  ///
+  /// 成员互看口径（纯逻辑在 group_context）：
+  /// - Muse/Hark 按持久已投递集合增量带未看过的提问与他人回复，
+  ///   最近 6 条、更旧的明确跳过并注明；Today/API/CLI 无跨机共享
+  ///   会话，每轮重灌最近 6 条（API/CLI 连自己的也带）。
+  /// - 并行（及 A2A 首轮）截止点钉在当轮用户消息：同轮其他成员
+  ///   就算先答完也不会漏进来，同轮互看不存在是预期；重试也一样，
+  ///   同轮回复留到下一轮按时序补。评审截止点同旧版（用户消息），
+  ///   前稿在阶段要求/附件里，不经投递集合，永远不会被吞；A2A
+  ///   接力跳截止点在本条消息，触发消息在接力正文里，同样不经集合。
+  /// - 引用存在时：有会话成员整轮推迟泛互看（不标记、下一轮按
+  ///   时序整段补，避免引用轮把积压切得时序错乱；引用 2000 字 +
+  ///   点名摘录 + 共享上下文 + 自己会话，不算全盲），无会话成员
+  ///   缩到最近 3 条（他们没有自己的记忆，完全抑制就只剩引用）。
+  /// - Hark 匿名口径不变：不出现其他成员名字、不提群聊/协作，
+  ///   摘录一律「已知参考/相关参考」；名字带 @ 的成员对所有人匿名。
+  #[allow(clippy::too_many_arguments)]
+  async fn build_turn_prompt_for_member_with_mode(
+    &self,
+    group_id: &str,
+    member_key: &AccountKey,
+    view_instance_id: u64,
+    msg_id: &str,
+    user_msg_id: &str,
+    raw_user_content: &str,
+    stage_instruction: Option<&str>,
+    hop_depth: u8,
+    attachment_mode: GroupAttachmentMode,
+  ) -> Option<(String, String, String, u64, Vec<String>)> {
+    use crate::group_context as gc;
+
     let locked = self.inner.lock().await;
     let group = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
 
@@ -20198,7 +20476,7 @@ impl SessionManager {
     let clean_question = if is_hark {
       Self::adapt_question_for_hark(&stripped_question)
     } else {
-      stripped_question
+      stripped_question.clone()
     };
 
     let my_role = group
@@ -20211,7 +20489,12 @@ impl SessionManager {
     let enabled_skills: Vec<&GroupSharedSkill> =
       group.shared_skills.iter().filter(|s| s.enabled).collect();
     let has_shared_ctx = !group.shared_context.trim().is_empty();
-    let stage_clean = stage_instruction.map(str::trim).filter(|s| !s.is_empty());
+    // Hark 不看模式标记：接力跳的阶段提示与重试时带回的阶段标签
+    // 都不进它的提示词（触发内容本身在正文里，不受影响）。
+    let stage_clean = stage_instruction
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .filter(|s| !(is_hark && s.starts_with("A2A 接力")));
 
     let format_skill_lines = |max_chars: usize| -> Vec<String> {
       let mut skill_lines = Vec::new();
@@ -20227,6 +20510,225 @@ impl SessionManager {
       }
       skill_lines
     };
+
+    // ---- 互看 / 点名 / 引用（三条发送路径共用同一份上下文）----
+    let msg_cutoff = group
+      .messages
+      .iter()
+      .position(|m| m.id == msg_id)
+      .unwrap_or(group.messages.len());
+    let user_pos = group.messages.iter().position(|m| m.id == user_msg_id);
+    let cutoff = match user_pos {
+      Some(up)
+        if (hop_depth == 0 && stage_clean.is_none())
+          || (group.workflow_mode == GroupWorkflowMode::Review && stage_clean.is_some()) =>
+      {
+        up.min(msg_cutoff)
+      }
+      _ => msg_cutoff,
+    };
+    let visible = &group.messages[..cutoff];
+    let user_msg = user_pos.map(|pos| &group.messages[pos]);
+    let quote = user_msg.and_then(|m| m.reply_quote.as_ref());
+    let persistent = gc::has_persistent_delivery(member_key);
+
+    let speaker_name = |m: &GroupChatMessage| -> String {
+      m.sender
+        .as_ref()
+        .and_then(|sk| Self::resolve_member_alias_locked(&locked, sk))
+        .unwrap_or_else(|| m.sender_name.clone())
+    };
+    let anonymous = |name: &str| is_hark || name.contains('@') || name.trim().is_empty();
+
+    // 点名：正文 @（路由剥掉之前解析）+ 剥完仍裸写着的别名
+    // （至少 2 字，免得单字别名满篇误命中），最多 2 人。接力跳的
+    // 正文是系统拼的接力提示、触发消息已在里面，不再点名摘录。
+    let mut mentioned_keys: Vec<AccountKey> = Vec::new();
+    if group.mutual_view_enabled && hop_depth == 0 {
+      let (_, at_keys) = Self::parse_at_mentions(raw_user_content, &member_pairs);
+      for k in at_keys {
+        if &k != member_key && !mentioned_keys.contains(&k) {
+          mentioned_keys.push(k);
+        }
+      }
+      let hay = stripped_question.to_lowercase();
+      let mut bare: Vec<(usize, AccountKey)> = member_pairs
+        .iter()
+        .filter(|(k, _)| k != member_key)
+        .filter_map(|(k, alias)| {
+          let alias = alias.trim();
+          if alias.chars().count() < 2 {
+            return None;
+          }
+          hay.find(&alias.to_lowercase()).map(|pos| (pos, k.clone()))
+        })
+        .collect();
+      bare.sort_by_key(|(pos, _)| *pos);
+      for (_, k) in bare {
+        if !mentioned_keys.contains(&k) {
+          mentioned_keys.push(k);
+        }
+      }
+    }
+    let mention_msgs: Vec<&GroupChatMessage> = mentioned_keys
+      .iter()
+      .filter_map(|k| gc::latest_reply_of(visible, k))
+      .take(gc::MENTION_MAX_MEMBERS)
+      .collect();
+
+    let delivered = persistent.then(|| gc::delivered_ids_for(group, member_key));
+    let history_max = if !group.mutual_view_enabled {
+      0
+    } else if quote.is_some() && persistent {
+      0
+    } else if quote.is_some() {
+      gc::MUTUAL_QUOTE_STATELESS_MAX_MESSAGES
+    } else {
+      gc::MUTUAL_MAX_MESSAGES
+    };
+    let selection = gc::select_history(
+      visible,
+      member_key,
+      delivered.as_ref(),
+      member_key.provider_id.is_external(),
+      history_max,
+    );
+
+    // 成功后才记：本轮注入的 + 明确跳过的 + 点名摘录（已给过细节，
+    // 不必再在泛互看里重复）+ 当轮用户消息（Deliver 回合确实看过
+    // 正文、协议成员连附件一起；接力跳看的是接力提示，原问题留着
+    // 以后按未投递补）。附件记账与文本同一口：协议带附件失败整回合
+    // 报错、根本走不到记账，所以不会出现「文本记了、附件永久丢」；
+    // 手动重试不看集合，永远重新带原附件。
+    let mut record_ids: Vec<String> = Vec::new();
+    if persistent {
+      record_ids.extend(selection.selected_ids.iter().cloned());
+      record_ids.extend(selection.skipped_ids.iter().cloned());
+      record_ids.extend(mention_msgs.iter().map(|m| m.id.clone()));
+      if attachment_mode == GroupAttachmentMode::Deliver && user_msg.is_some() {
+        record_ids.push(user_msg_id.to_string());
+      }
+    }
+
+    let history_lines: Vec<String> = selection
+      .selected_ids
+      .iter()
+      .filter(|id| !mention_msgs.iter().any(|m| &m.id == *id))
+      .filter_map(|id| visible.iter().find(|m| &m.id == id))
+      .filter_map(|m| {
+        if m.role == "user" {
+          let q = Self::strip_routing_mentions(&m.content, &member_pairs);
+          let snip = gc::truncate_head_tail(q.trim(), gc::MUTUAL_USER_CHAR_LIMIT);
+          if snip.is_empty() {
+            None
+          } else if m.attachments.is_empty() {
+            Some(format!("- 提问: {snip}"))
+          } else {
+            // 摘录只有文字，明说文件内容不在里面，不让成员假装看过。
+            Some(format!(
+              "- 提问: {snip}（附有文件：{}；此摘录未含文件内容）",
+              crate::group_attachments::attachment_name_list(&m.attachments)
+            ))
+          }
+        } else {
+          let clean = Self::clean_history_assistant_text(&m.content)?;
+          let snip = gc::truncate_head_tail(&clean, gc::MUTUAL_ASSISTANT_CHAR_LIMIT);
+          let name = speaker_name(m);
+          let label = if anonymous(&name) {
+            "已知参考".to_string()
+          } else {
+            format!("参考（{name}）")
+          };
+          Some(format!("- {label}: {snip}"))
+        }
+      })
+      .collect();
+    let history_body = if history_lines.is_empty() {
+      None
+    } else {
+      let mut body = history_lines.join("\n");
+      if persistent && !selection.skipped_ids.is_empty() {
+        body = format!(
+          "（另有 {} 条更早的提问/回复已省略）\n{body}",
+          selection.skipped_ids.len()
+        );
+      }
+      Some(body)
+    };
+
+    let mention_bodies: Vec<String> = mention_msgs
+      .iter()
+      .filter_map(|m| {
+        let clean = Self::clean_history_assistant_text(&m.content)?;
+        let text = gc::truncate_head_tail(&clean, gc::MENTION_EXCERPT_CHAR_LIMIT);
+        let name = speaker_name(m);
+        let label = if anonymous(&name) {
+          "相关参考摘录".to_string()
+        } else {
+          format!("「{name}」最近的回复摘录")
+        };
+        Some(format!("{label}：\n{text}"))
+      })
+      .collect();
+
+    // 引用以发送当下的快照为准：被引消息被 120 条上限挤掉也照常
+    // 注入；快照不存在（旧数据/引用时已失联）就当普通消息。
+    let quote_body = quote.map(|q| {
+      let text = if q.role == "user" {
+        Self::strip_routing_mentions(&q.text, &member_pairs)
+      } else {
+        Self::clean_history_assistant_text(&q.text).unwrap_or_else(|| q.text.trim().to_string())
+      };
+      let text = gc::truncate_head_tail(text.trim(), gc::QUOTE_CHAR_LIMIT);
+      let who = if q.role == "user" {
+        "我此前的问题".to_string()
+      } else {
+        let name = q
+          .sender
+          .as_ref()
+          .and_then(|sk| Self::resolve_member_alias_locked(&locked, sk))
+          .unwrap_or_else(|| q.sender_name.clone());
+        if anonymous(&name) {
+          "此前的一段回复".to_string()
+        } else {
+          format!("「{name}」此前的一段回复")
+        }
+      };
+      let mut body = format!("以下是我这次引用的一段内容（{who}）：\n{text}");
+      if !q.attachment_names.is_empty() {
+        body.push_str(&format!(
+          "\n（被引用的消息还附有文件：{}；引用本身只带文字，文件未随引用附上。）",
+          q.attachment_names
+            .iter()
+            .map(|n| format!("「{n}」"))
+            .collect::<Vec<_>>()
+            .join("、")
+        ));
+      }
+      body
+    });
+
+    // 当轮附件说明（只有文件名，永不含本机路径）。协议成员 Deliver
+    // 时文件确实随消息上传；Today/API/CLI 与接力跳明说没看到本体。
+    let attachment_body = user_msg
+      .map(|m| m.attachments.as_slice())
+      .filter(|a| !a.is_empty())
+      .map(|attachments| {
+        let names = crate::group_attachments::attachment_name_list(attachments);
+        match attachment_mode {
+          GroupAttachmentMode::Deliver
+            if member_key.provider_id.is_muse() || member_key.provider_id.is_hark() =>
+          {
+            format!("我随这条消息附了文件：{names}。请结合文件内容回答。")
+          }
+          GroupAttachmentMode::Deliver => format!(
+            "我这次还附了文件：{names}，但当前发送方式无法把文件本体发给你，你没有看到文件内容。请不要假装看过文件；只能依据下面文字回答，需要文件内容时直接说明。"
+          ),
+          GroupAttachmentMode::RelayNoteOnly => format!(
+            "原问题附有文件：{names}。这条消息没有重新附上文件本体；如果你此前没有收到过这些文件，请不要假装看过其内容，只能依据下面文字回答，需要时直接说明。"
+          ),
+        }
+      });
 
     let is_webview_parallel = !member_key.provider_id.is_external()
       && group.workflow_mode == GroupWorkflowMode::Parallel
@@ -20254,64 +20756,47 @@ impl SessionManager {
         }
       }
 
-      if sys_sections.is_empty() {
+      // 并行网页/协议保持旧版无方括号的素面格式（Hark 尤其），
+      // 上下文只是多几段素面摘录，不提群聊与协作。
+      let mut context_sections: Vec<String> = Vec::new();
+      if let Some(body) = &history_body {
+        context_sections.push(format!("上文纪要：\n{body}"));
+      }
+      context_sections.extend(mention_bodies.iter().cloned());
+      if let Some(body) = &quote_body {
+        context_sections.push(body.clone());
+      }
+      if let Some(body) = &attachment_body {
+        context_sections.push(body.clone());
+      }
+
+      if sys_sections.is_empty() && context_sections.is_empty() {
         return Some((
           String::new(),
           clean_question.clone(),
           clean_question,
           fingerprint,
+          record_ids,
         ));
       }
 
       let system_section = sys_sections.join("\n\n");
-      let user_section = format!("问题：\n{clean_question}");
-      let full_prompt = format!("{system_section}\n\n{user_section}");
-      return Some((system_section, user_section, full_prompt, fingerprint));
+      let mut user_sections = context_sections;
+      user_sections.push(format!("问题：\n{clean_question}"));
+      let user_section = user_sections.join("\n\n");
+      let full_prompt = if system_section.is_empty() {
+        user_section.clone()
+      } else {
+        format!("{system_section}\n\n{user_section}")
+      };
+      return Some((
+        system_section,
+        user_section,
+        full_prompt,
+        fingerprint,
+        record_ids,
+      ));
     }
-
-    let mut cutoff = group
-      .messages
-      .iter()
-      .position(|m| m.id == msg_id)
-      .unwrap_or(group.messages.len());
-    if group.workflow_mode == GroupWorkflowMode::Review && stage_clean.is_some() {
-      if let Some(user_pos) = group.messages.iter().position(|m| m.id == user_msg_id) {
-        cutoff = cutoff.min(user_pos);
-      }
-    }
-    let history_lines = group.messages[..cutoff]
-      .iter()
-      .rev()
-      .filter(|m| m.id != user_msg_id && m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
-      .filter_map(|m| {
-        if m.role == "user" {
-          let q = Self::strip_routing_mentions(&m.content, &member_pairs);
-          let snip: String = q.trim().chars().take(200).collect();
-          if snip.is_empty() {
-            None
-          } else {
-            Some(format!("- 提问: {snip}"))
-          }
-        } else {
-          let snip = Self::sanitize_history_assistant_text(&m.content)?;
-          let raw_speaker = m
-            .sender
-            .as_ref()
-            .and_then(|sk| Self::resolve_member_alias_locked(&locked, sk))
-            .unwrap_or_else(|| m.sender_name.clone());
-          let label = if is_hark || raw_speaker.contains('@') {
-            "已知参考".to_string()
-          } else {
-            format!("参考（{raw_speaker}）")
-          };
-          Some(format!("- {label}: {snip}"))
-        }
-      })
-      .take(6)
-      .collect::<Vec<_>>()
-      .into_iter()
-      .rev()
-      .collect::<Vec<_>>();
 
     let is_a2a_active =
       !is_hark && group.workflow_mode == GroupWorkflowMode::A2aRelay && hop_depth < group.max_relay_hops;
@@ -20346,8 +20831,17 @@ impl SessionManager {
     }
 
     let mut user_sections: Vec<String> = Vec::new();
-    if !history_lines.is_empty() {
-      user_sections.push(format!("[上文纪要]\n{}", history_lines.join("\n")));
+    if let Some(body) = &history_body {
+      user_sections.push(format!("[上文纪要]\n{body}"));
+    }
+    if !mention_bodies.is_empty() {
+      user_sections.push(format!("[相关参考]\n{}", mention_bodies.join("\n\n")));
+    }
+    if let Some(body) = &quote_body {
+      user_sections.push(format!("[引用内容]\n{body}"));
+    }
+    if let Some(body) = &attachment_body {
+      user_sections.push(format!("[附件说明]\n{body}"));
     }
 
     if is_a2a_active {
@@ -20371,6 +20865,7 @@ impl SessionManager {
         clean_question.clone(),
         clean_question,
         fingerprint,
+        record_ids,
       ));
     }
 
@@ -20386,7 +20881,29 @@ impl SessionManager {
     } else {
       format!("{system_section}\n\n{user_section}")
     };
-    Some((system_section, user_section, full_prompt, fingerprint))
+    Some((
+      system_section,
+      user_section,
+      full_prompt,
+      fingerprint,
+      record_ids,
+    ))
+  }
+
+  /// 回合真正成功后把本轮投递记入持久集合并落盘。不打元数据戳、
+  /// 不发快照（紧接着的 Done 状态更新会带上）；无会话成员的
+  /// record_ids 恒为空，这里自然无操作。
+  async fn record_group_delivery(&self, group_id: &str, member_key: &AccountKey, ids: &[String]) {
+    if ids.is_empty() {
+      return;
+    }
+    let mut locked = self.inner.lock().await;
+    let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
+      return;
+    };
+    if crate::group_context::record_delivery(g, member_key, ids) {
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+    }
   }
 
   async fn update_group_message_media(
@@ -20417,6 +20934,33 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
   }
 
+  /// 带附件协议回合的明确失败：错误留在该成员气泡上，整回合不算
+  /// 成功、不记投递、不降级纯文字网页、不自动换号（换号在
+  /// run_group_member_turn_with_failover 拦），用户手动重试会重新
+  /// 带原附件。
+  async fn fail_group_attachment_turn(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    reason: &str,
+  ) -> Option<GroupMemberTurnOutcome> {
+    self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Error,
+        None,
+        Some(Some(format!(
+          "带附件的协议发送失败：{reason}。未自动降级为纯文字网页发送，也未记投递；修正后可点重试重新带附件。"
+        ))),
+        true,
+      )
+      .await;
+    Some(GroupMemberTurnOutcome::Failed)
+  }
+
   #[allow(clippy::too_many_arguments)]
   async fn try_protocol_member_turn(
     self: &Arc<Self>,
@@ -20430,42 +20974,91 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
+    attachment_mode: GroupAttachmentMode,
   ) -> Option<GroupMemberTurnOutcome> {
     // None = 确认提问没发出去，调用方回退网页；Some(..) = 本轮已定局。
-    let (enabled, proxy_url, timezone, bound_thread_url) = {
+    // 例外定死：Deliver 回合带用户附件时绝不回 None——协议未开、
+    // 代理/Cookie/上传任何一关明确失败都整回合报错，不降级纯文字
+    // 网页（那会假成功，且文本记了投递后附件永久补不回来）。
+    let (user_attachments, app_data_dir) = {
       let locked = self.inner.lock().await;
-      let Some(acc) = locked
+      let metadata = if attachment_mode == GroupAttachmentMode::Deliver {
+        locked
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == group_id)
+          .and_then(|g| g.messages.iter().find(|m| m.id == user_msg_id))
+          .map(|m| m.attachments.clone())
+          .unwrap_or_default()
+      } else {
+        Vec::new()
+      };
+      (metadata, locked.app_data_dir.clone())
+    };
+    let must_deliver_attachments = !user_attachments.is_empty();
+    let upload_attachments = if must_deliver_attachments {
+      match crate::group_attachments::load_upload_attachments(
+        &crate::group_attachments::media_cache_dir(&app_data_dir),
+        &user_attachments,
+      ) {
+        Ok(list) => list,
+        Err(err) => {
+          return self
+            .fail_group_attachment_turn(app, group_id, msg_id, &err)
+            .await
+        }
+      }
+    } else {
+      Vec::new()
+    };
+
+    let protocol_config = {
+      let locked = self.inner.lock().await;
+      let acc = locked
         .store
         .accounts
         .iter()
-        .find(|a| &a.provider_id == &member_key.provider_id && a.uuid == member_key.uuid)
-      else {
-        return None;
-      };
-      if !locked.store.settings.enable_protocol_transport && !acc.lightweight_chat {
-        return None;
+        .find(|a| &a.provider_id == &member_key.provider_id && a.uuid == member_key.uuid);
+      match acc {
+        None => Err("账号记录不存在".to_string()),
+        Some(acc) if !locked.store.settings.enable_protocol_transport && !acc.lightweight_chat => {
+          Err("协议直连未开启（可在设置里开启协议直连，或给该账号开轻量单聊）".to_string())
+        }
+        Some(_) if resolve_provider(&member_key.provider_id).is_none() => {
+          Err("未找到对应的服务配置".to_string())
+        }
+        Some(acc) => {
+          // 代理解析失败绝不能当「无代理」直连协议（旧 .ok().flatten() 会绕过
+          // 账号代理裸连）；无附件时回退网页，网页建页时按同一配置报错/处理。
+          // [协调标记] 代理半边的 fail-closed 若也改此处，以此语义为准合并。
+          match Self::resolve_account_effective_proxy(&locked.store, acc) {
+            Ok(proxy) => {
+              let bound = locked
+                .store
+                .group_chats
+                .iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
+                .map(|tb| tb.thread_url.clone());
+              Ok((proxy, acc.timezone.clone(), bound))
+            }
+            Err(err) => Err(err),
+          }
+        }
       }
-      if resolve_provider(&member_key.provider_id).is_none() {
-        return None;
-      }
-      // 代理解析失败绝不能当「无代理」直连协议（旧 .ok().flatten() 会绕过
-      // 账号代理裸连）；返回 None 回退网页，网页建页时按同一配置报错/处理。
-      // [协调标记] 代理半边的 fail-closed 若也改此处，以此语义为准合并。
-      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
-        return None;
-      };
-      let bound = locked
-        .store
-        .group_chats
-        .iter()
-        .find(|g| g.id == group_id)
-        .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
-        .map(|tb| tb.thread_url.clone());
-      (true, proxy, acc.timezone.clone(), bound)
     };
-    if !enabled {
-      return None;
-    }
+    let (proxy_url, timezone, bound_thread_url) = match protocol_config {
+      Ok(config) => config,
+      Err(err) => {
+        if must_deliver_attachments {
+          return self
+            .fail_group_attachment_turn(app, group_id, msg_id, &err)
+            .await;
+        }
+        return None;
+      }
+    };
 
     let inlined_stage = match attachment {
       Some(att) => {
@@ -20480,8 +21073,8 @@ impl SessionManager {
       None => stage_instruction.map(ToString::to_string),
     };
 
-    let Some((_, _, prompt, fingerprint)) = self
-      .build_turn_prompt_for_member(
+    let Some((_, _, prompt, fingerprint, delivery_ids)) = self
+      .build_turn_prompt_for_member_with_mode(
         group_id,
         member_key,
         0,
@@ -20490,25 +21083,50 @@ impl SessionManager {
         raw_user_content,
         inlined_stage.as_deref(),
         hop_depth,
+        attachment_mode,
       )
       .await
     else {
+      if must_deliver_attachments {
+        return self
+          .fail_group_attachment_turn(app, group_id, msg_id, "群聊或消息已不存在")
+          .await;
+      }
       return None;
     };
     if prompt.trim().is_empty() {
+      if must_deliver_attachments {
+        return self
+          .fail_group_attachment_turn(app, group_id, msg_id, "提示词为空")
+          .await;
+      }
       return None;
     }
 
     // 走已有 read_protocol_cookie_header_for_key：Windows 五分钟协议 Cookie
-    // 缓存（不在 warm pool 时）、macOS/移动端同原内联版；读不到回退网页。
-    let Ok(cookie_header) = self
+    // 缓存（不在 warm pool 时）、macOS/移动端同原内联版；读不到回退网页
+    // （带附件时不回退，整回合报错）。
+    let cookie_header = match self
       .read_protocol_cookie_header_for_key(app, member_key)
       .await
-    else {
-      return None;
+    {
+      Ok(header) => header,
+      Err(err) => {
+        if must_deliver_attachments {
+          return self
+            .fail_group_attachment_turn(app, group_id, msg_id, &err)
+            .await;
+        }
+        return None;
+      }
     };
 
     if cookie_header.trim().is_empty() {
+      if must_deliver_attachments {
+        return self
+          .fail_group_attachment_turn(app, group_id, msg_id, "缺少登录 Cookie，请先打开该账号确认登录")
+          .await;
+      }
       return None;
     }
 
@@ -20551,7 +21169,7 @@ impl SessionManager {
         &cookie_header,
         timezone.as_deref(),
         &prompt,
-        &[],
+        &upload_attachments,
         bound_thread_url.as_deref(),
         Some(prog_tx.clone()),
       )
@@ -20561,7 +21179,7 @@ impl SessionManager {
         proxy_url.as_ref(),
         &cookie_header,
         &prompt,
-        &[],
+        &upload_attachments,
         Some(prog_tx.clone()),
       )
       .await
@@ -20605,6 +21223,12 @@ impl SessionManager {
             .update_group_message_media(app, group_id, msg_id, reply.media)
             .await;
         }
+        // 只有协议 Ok 才记投递：NeedsApproval/SentUnconfirmed 虽然
+        // 提问可能已到服务端，也一律不记，下一轮重复一小段好过漏看；
+        // FallbackWebView 由网页路径用自己重拼的计划记。
+        self
+          .record_group_delivery(group_id, member_key, &delivery_ids)
+          .await;
         self
           .update_group_message_state(
             app,
@@ -20713,6 +21337,13 @@ impl SessionManager {
           "[protocol] {:?} {} -> FallbackWebView: {}",
           member_key.provider_id, member_key.uuid, reason
         );
+        if must_deliver_attachments {
+          // 确认没发出去（含附件上传被拒），但网页只能发纯文字：
+          // 整回合报错等手动重试，绝不纯文字假成功。
+          return self
+            .fail_group_attachment_turn(app, group_id, msg_id, &reason)
+            .await;
+        }
         self
           .update_group_message_state(
             app,
@@ -20832,6 +21463,7 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
+    attachment_mode: GroupAttachmentMode,
   ) -> GroupMemberTurnOutcome {
     let transport = {
       let locked = self.inner.lock().await;
@@ -20895,6 +21527,7 @@ impl SessionManager {
               fallback_stage_instruction,
               attachment,
               hop_depth,
+              attachment_mode,
             )
             .await
           {
@@ -20926,6 +21559,7 @@ impl SessionManager {
                 fallback_stage_instruction,
                 attachment,
                 hop_depth,
+                attachment_mode,
               )
               .await
           } else {
@@ -20980,6 +21614,7 @@ impl SessionManager {
               raw_user_content,
               stage_instruction,
               hop_depth,
+              attachment_mode,
             )
             .await,
         )
@@ -20999,6 +21634,7 @@ impl SessionManager {
     raw_user_content: &str,
     stage_instruction: Option<&str>,
     hop_depth: u8,
+    attachment_mode: GroupAttachmentMode,
   ) -> Option<String> {
     if !self
       .update_group_message_state(
@@ -21015,8 +21651,8 @@ impl SessionManager {
       return None;
     }
 
-    let Some((system_section, user_section, full_prompt, _fingerprint)) = self
-      .build_turn_prompt_for_member(
+    let Some((system_section, user_section, full_prompt, _fingerprint, delivery_ids)) = self
+      .build_turn_prompt_for_member_with_mode(
         group_id,
         member_key,
         0,
@@ -21025,6 +21661,7 @@ impl SessionManager {
         raw_user_content,
         stage_instruction,
         hop_depth,
+        attachment_mode,
       )
       .await
     else {
@@ -21102,6 +21739,11 @@ impl SessionManager {
             .update_group_message_media(app, group_id, msg_id, ext_media)
             .await;
         }
+        // API/CLI 无会话，delivery_ids 恒为空；仍走同一记账口，
+        // 免得以后外部成员有了会话时漏改这里。
+        self
+          .record_group_delivery(group_id, member_key, &delivery_ids)
+          .await;
         self
           .update_group_message_state(
             app,
@@ -21292,6 +21934,7 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
+    attachment_mode: GroupAttachmentMode,
   ) -> Option<String> {
     if !self
       .update_group_message_state(
@@ -21334,8 +21977,8 @@ impl SessionManager {
     for retry_round in 0..2usize {
       Self::wake_and_settle_group_webview(&wv).await;
 
-      let Some((_, _, prompt_text, fingerprint)) = self
-        .build_turn_prompt_for_member(
+      let Some((_, _, prompt_text, fingerprint, delivery_ids)) = self
+        .build_turn_prompt_for_member_with_mode(
           group_id,
           member_key,
           view_instance_id,
@@ -21344,6 +21987,7 @@ impl SessionManager {
           raw_user_content,
           stage_instruction,
           hop_depth,
+          attachment_mode,
         )
         .await
       else {
@@ -21368,13 +22012,16 @@ impl SessionManager {
 
       let mut effective_stage_instruction = stage_instruction;
       let mut effective_prompt_text = prompt_text;
+      // 投递计划必须跟实际发出的那份提示词走：附件回退、死页重建
+      // 都会重拼，记旧计划会记下没发出去的、或漏记发出去的。
+      let mut effective_delivery_ids = delivery_ids;
       if let Some(att) = attachment {
         let attached_ok = Self::try_attach_file_in_webview(&wv, &adapter, att).await;
         if !attached_ok {
           if let Some(fb_stage) = fallback_stage_instruction {
             effective_stage_instruction = Some(fb_stage);
-            if let Some((_, _, fb_prompt, _)) = self
-              .build_turn_prompt_for_member(
+            if let Some((_, _, fb_prompt, _, fb_delivery_ids)) = self
+              .build_turn_prompt_for_member_with_mode(
                 group_id,
                 member_key,
                 view_instance_id,
@@ -21383,10 +22030,12 @@ impl SessionManager {
                 raw_user_content,
                 effective_stage_instruction,
                 hop_depth,
+                attachment_mode,
               )
               .await
             {
               effective_prompt_text = fb_prompt;
+              effective_delivery_ids = fb_delivery_ids;
             }
           }
         }
@@ -21417,8 +22066,8 @@ impl SessionManager {
                 wv = new_wv;
                 view_instance_id = new_vid;
                 Self::wake_and_settle_group_webview(&wv).await;
-                if let Some((_, _, rebuilt, _)) = self
-                  .build_turn_prompt_for_member(
+                if let Some((_, _, rebuilt, _, rebuilt_delivery_ids)) = self
+                  .build_turn_prompt_for_member_with_mode(
                     group_id,
                     member_key,
                     view_instance_id,
@@ -21427,10 +22076,12 @@ impl SessionManager {
                     raw_user_content,
                     effective_stage_instruction,
                     hop_depth,
+                    attachment_mode,
                   )
                   .await
                 {
                   send_js = build_group_send_js(&adapter, msg_id, &rebuilt);
+                  effective_delivery_ids = rebuilt_delivery_ids;
                 }
                 continue;
               }
@@ -21628,6 +22279,12 @@ impl SessionManager {
             if adapter.id == "hark" && !final_text.trim().is_empty() {
               final_text = self.extract_hark_expanded_card_if_needed(&wv, &final_text).await;
             }
+            // 网页路径只在拿到回复时记投递：发送卡住重载重试、超时、
+            // 需授权都不记（提示词可能已进会话，下一轮重复一小段
+            // 好过漏看；重载重试重拼时也还带得上同一份近况）。
+            self
+              .record_group_delivery(group_id, member_key, &effective_delivery_ids)
+              .await;
             self
               .update_group_message_state(
                 app,
@@ -21764,6 +22421,9 @@ impl SessionManager {
         } else {
           last_pushed_text
         };
+        self
+          .record_group_delivery(group_id, member_key, &effective_delivery_ids)
+          .await;
         self
           .update_group_message_state(
             app,
@@ -21978,6 +22638,7 @@ impl SessionManager {
           fallback_stage_inst.as_deref(),
           attachment.as_ref(),
           0,
+          GroupAttachmentMode::Deliver,
           auto_ch.as_ref(),
         )
         .await;
@@ -22051,6 +22712,7 @@ impl SessionManager {
         None,
         None,
         hop_depth,
+        if hop_depth == 0 { GroupAttachmentMode::Deliver } else { GroupAttachmentMode::RelayNoteOnly },
         auto_ch.as_ref(),
       )
       .await
@@ -22128,9 +22790,6 @@ impl SessionManager {
 
       let ts = now_ms();
       let snippet: String = reply_text.trim().chars().take(600).collect();
-      let relay_prompt = format!(
-        "请接力回应上一跳「{speaker_alias}」的协作结果：\n{snippet}"
-      );
       let mut spawned = Vec::with_capacity(next_targets.len());
       for (offset, target_key) in next_targets.into_iter().enumerate() {
         let alias = Self::resolve_member_alias_locked(&locked, &target_key)
@@ -22152,8 +22811,18 @@ impl SessionManager {
           media: Vec::new(),
           pending_approval: None,
           updated_at_ms: ts + (offset as u64) + 1,
+          reply_to_id: None,
+          reply_quote: None,
+          attachments: Vec::new(),
         });
-        spawned.push((target_key, reply_msg_id, relay_prompt.clone()));
+        // 触发消息按目标拼：Hark（及名字带 @ 的发言者）不带名字、
+        // 不提接力/协作，与互看摘录同一匿名口径；其余成员保持原样。
+        let relay_prompt = if target_key.provider_id.is_hark() || speaker_alias.contains('@') {
+          format!("请结合以下参考内容继续回答，并指出需要补充或修正之处：\n{snippet}")
+        } else {
+          format!("请接力回应上一跳「{speaker_alias}」的协作结果：\n{snippet}")
+        };
+        spawned.push((target_key, reply_msg_id, relay_prompt));
       }
       if save_store_atomic(&locked.store_path, &locked.store).is_err() {
         return;
@@ -22531,6 +23200,9 @@ mod tests {
           media: Vec::new(),
           pending_approval: None,
           updated_at_ms: 0,
+          reply_to_id: None,
+          reply_quote: None,
+          attachments: Vec::new(),
         },
         GroupChatMessage {
           id: "msg-u-1".to_string(),
@@ -22548,6 +23220,9 @@ mod tests {
           media: Vec::new(),
           pending_approval: None,
           updated_at_ms: 0,
+          reply_to_id: None,
+          reply_quote: None,
+          attachments: Vec::new(),
         },
         GroupChatMessage {
           id: "msg-a-1".to_string(),
@@ -22565,6 +23240,9 @@ mod tests {
           media: Vec::new(),
           pending_approval: None,
           updated_at_ms: 0,
+          reply_to_id: None,
+          reply_quote: None,
+          attachments: Vec::new(),
         },
         GroupChatMessage {
           id: "msg-a-2".to_string(),
@@ -22582,8 +23260,13 @@ mod tests {
           media: Vec::new(),
           pending_approval: None,
           updated_at_ms: 0,
+          reply_to_id: None,
+          reply_quote: None,
+          attachments: Vec::new(),
         },
       ],
+      mutual_view_enabled: true,
+      member_deliveries: Vec::new(),
     };
 
     let initial = AccountsStoreFile {
@@ -22604,7 +23287,7 @@ mod tests {
 
     let mgr = SessionManager::new(temp_dir.clone());
 
-    let (_, _, p1, fp1) = mgr
+    let (_, _, p1, fp1, delivery1) = mgr
       .build_turn_prompt_for_member(
         &group_id,
         &k2,
@@ -22621,7 +23304,12 @@ mod tests {
     assert!(p1.contains("参考背景：\n核心约束：低内存，禁止写注释"));
     assert!(p1.contains("回答要求：\n- 《简洁输出》：只输出结论与风险"));
     assert!(!p1.contains("不应注入此条技能"));
+    // 一期互看：并行也带上文，但素面格式、Hark 匿名，且同轮其他
+    // 成员已答完的回复（msg-a-1）不许漏进来——同轮互看不存在。
     assert!(!p1.contains("[上文纪要]"));
+    assert!(p1.contains("上文纪要：\n- 已知参考: 历史保留正文内容"));
+    assert!(!p1.contains("建议保持上限 2 并发"));
+    assert!(!p1.contains("离职成员-旧名"));
     assert!(p1.contains("问题：\n请评审"));
     assert!(!p1.contains("@架构师-小明"));
     assert!(!p1.contains("协同"));
@@ -22648,14 +23336,16 @@ mod tests {
         .group_context_synced
         .insert((group_id.clone(), k2.clone()), (11, fp1));
     }
-    let (_, _, p2, fp2) = mgr
+    // 模拟回合成功才记投递；记完同一份近况不再重复注入。
+    mgr.record_group_delivery(&group_id, &k2, &delivery1).await;
+    let (_, _, p2, fp2, _) = mgr
       .build_turn_prompt_for_member(&group_id, &k2, 11, "msg-a-2", "msg-u-1", "继续确认", None, 0)
       .await
       .unwrap();
     assert_eq!(fp1, fp2);
     assert_eq!(p2, "继续确认");
 
-    let (_, _, p3, _) = mgr
+    let (_, _, p3, _, _) = mgr
       .build_turn_prompt_for_member(&group_id, &k2, 22, "msg-a-2", "msg-u-1", "重连后继续", None, 0)
       .await
       .unwrap();
@@ -22681,7 +23371,7 @@ mod tests {
       )
       .await
       .unwrap();
-    let (_, _, p4, _) = mgr
+    let (_, _, p4, _, _) = mgr
       .build_turn_prompt_for_member(&group_id, &k2, 11, "msg-a-2", "msg-u-1", "检查新上下文", None, 0)
       .await
       .unwrap();
@@ -22691,7 +23381,7 @@ mod tests {
       let mut locked = mgr.inner.lock().await;
       locked.store.accounts[0].alias = "资深架构-大明".to_string();
     }
-    let (_, _, p5, _) = mgr
+    let (_, _, p5, _, _) = mgr
       .build_turn_prompt_for_member(
         &group_id,
         &k2,
@@ -22707,10 +23397,11 @@ mod tests {
     assert!(p5.contains("[阶段要求]\n请做交叉评审"));
     assert!(p5.contains("[背景资料]\n新上下文：已通过压力测试"));
     assert!(p5.contains("- 已知参考: 建议保持上限 2 并发以控制内存"));
-    assert!(p5.contains("- 已知参考: 历史保留正文内容"));
+    // 历史保留正文上一轮已投递过，增量化后不再全量重灌。
+    assert!(!p5.contains("历史保留正文内容"));
     assert!(!p5.contains("资深架构-大明"));
 
-    let (_, _, p5_muse, _) = mgr
+    let (_, _, p5_muse, _, _) = mgr
       .build_turn_prompt_for_member(
         &group_id,
         &k1,
@@ -22723,8 +23414,283 @@ mod tests {
       )
       .await
       .unwrap();
-    assert!(p5_muse.contains("- 参考（资深架构-大明）: 建议保持上限 2 并发以控制内存"));
+    // 自己的回复已在自己会话里，不回灌；他人的带现名/旧名，
+    // 没投递过的用户提问也补上。
+    assert!(!p5_muse.contains("建议保持上限 2 并发"));
     assert!(p5_muse.contains("- 参考（离职成员-旧名）: 历史保留正文内容"));
+    assert!(p5_muse.contains("- 提问: 请评审"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn group_mutual_view_quote_mention_switch_and_mode_semantics() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-group-mutual-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let ka = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000501".to_string(),
+    };
+    let kb = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-000000000502".to_string(),
+    };
+    let kc = AccountKey {
+      provider_id: ProviderId::today(),
+      uuid: "00000000-0000-4000-8000-000000000503".to_string(),
+    };
+    fn m(
+      id: &str,
+      role: &str,
+      sender: Option<AccountKey>,
+      name: &str,
+      content: String,
+      status: GroupReplyStatus,
+    ) -> GroupChatMessage {
+      GroupChatMessage {
+        id: id.to_string(),
+        role: role.to_string(),
+        sender,
+        sender_name: name.to_string(),
+        content,
+        created_at_ms: 0,
+        status,
+        targets: Vec::new(),
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        pending_approval: None,
+        updated_at_ms: 0,
+        reply_to_id: None,
+        reply_quote: None,
+        attachments: Vec::new(),
+      }
+    }
+    let done = GroupReplyStatus::Done;
+    let b_reply = m(
+      "a0",
+      "assistant",
+      Some(kb.clone()),
+      "阿乙",
+      format!("乙开头{}乙结尾", "详".repeat(2000)),
+      done,
+    );
+    let mut u1 = m("u1", "user", None, "我", "阿乙 说的对吗".to_string(), done);
+    u1.reply_to_id = Some("a0".to_string());
+    u1.reply_quote = Some(crate::group_context::make_reply_quote(&b_reply));
+    let mut backlog: Vec<GroupChatMessage> = (0..10)
+      .map(|i| {
+        m(
+          &format!("b{i}"),
+          "assistant",
+          Some(kb.clone()),
+          "阿乙",
+          format!("积压第{i}条"),
+          done,
+        )
+      })
+      .collect();
+    backlog.push(m("bu", "user", None, "我", "新问题".to_string(), done));
+    backlog.push(m(
+      "br",
+      "assistant",
+      Some(ka.clone()),
+      "阿甲",
+      String::new(),
+      GroupReplyStatus::Queued,
+    ));
+    let mk_group = |id: &str, messages: Vec<GroupChatMessage>| GroupChatRecord {
+      id: id.to_string(),
+      name: "群".to_string(),
+      members: vec![ka.clone(), kb.clone(), kc.clone()],
+      created_at_ms: 0,
+      messages,
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      thread_bindings: Vec::new(),
+      metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
+      mutual_view_enabled: true,
+      member_deliveries: Vec::new(),
+    };
+    {
+      let mut locked = mgr.inner.lock().await;
+      for (k, alias) in [(&ka, "阿甲"), (&kb, "阿乙"), (&kc, "阿丙")] {
+        let mut acc = make_test_account(k.provider_id.clone(), &k.uuid, alias);
+        acc.auth_state = AuthState::Authenticated;
+        locked.store.accounts.push(acc);
+      }
+      locked.store.group_chats.push(mk_group(
+        "g1",
+        vec![
+          m("u0", "user", None, "我", "第一问".to_string(), done),
+          b_reply,
+          m("a0b", "assistant", Some(ka.clone()), "阿甲", "甲的结论".to_string(), done),
+          u1,
+          m("r1", "assistant", Some(ka.clone()), "阿甲", String::new(), GroupReplyStatus::Queued),
+        ],
+      ));
+      locked.store.group_chats.push(mk_group("g2", backlog));
+    }
+
+    // 积压：最近 6 条 + 明确注明跳过 4 条，成功记账包含被跳过的。
+    let (_, _, pb, _, ids_b) = mgr
+      .build_turn_prompt_for_member("g2", &ka, 1, "br", "bu", "新问题", None, 0)
+      .await
+      .unwrap();
+    assert!(pb.contains("另有 4 条更早的提问/回复已省略"));
+    assert!(pb.contains("积压第9条") && !pb.contains("积压第0条"));
+    assert!(ids_b.contains(&"b0".to_string()) && ids_b.contains(&"bu".to_string()));
+
+    // 引用轮（有会话成员）：泛互看整轮推迟不标记，引用与点名摘录照给，
+    // 长文头尾都在。
+    let (_, _, p, _, ids) = mgr
+      .build_turn_prompt_for_member("g1", &ka, 1, "r1", "u1", "阿乙 说的对吗", None, 0)
+      .await
+      .unwrap();
+    assert!(p.contains("引用的一段内容（「阿乙」此前的一段回复）"));
+    assert!(p.contains("「阿乙」最近的回复摘录"));
+    assert!(p.contains("乙开头") && p.contains("乙结尾"));
+    assert!(!p.contains("第一问"));
+    assert!(!ids.contains(&"u0".to_string()));
+    assert!(ids.contains(&"a0".to_string()) && ids.contains(&"u1".to_string()));
+
+    // Today 无持久投递：引用轮仍重灌最近几条，记账恒空。
+    let (_, _, pt, _, ids_t) = mgr
+      .build_turn_prompt_for_member("g1", &kc, 1, "r1", "u1", "阿乙 说的对吗", None, 0)
+      .await
+      .unwrap();
+    assert!(pt.contains("第一问") && pt.contains("引用的一段内容"));
+    assert!(ids_t.is_empty());
+
+    // 去掉引用：泛互看回来，点名那条不重复出现在纪要里。
+    {
+      let mut locked = mgr.inner.lock().await;
+      let g = &mut locked.store.group_chats[0];
+      let u = g.messages.iter_mut().find(|x| x.id == "u1").unwrap();
+      u.reply_to_id = None;
+      u.reply_quote = None;
+    }
+    let (_, _, p2, _, _) = mgr
+      .build_turn_prompt_for_member("g1", &ka, 1, "r1", "u1", "阿乙 说的对吗", None, 0)
+      .await
+      .unwrap();
+    assert!(p2.contains("- 提问: 第一问"));
+    assert_eq!(p2.matches("乙开头").count(), 1);
+
+    // 关掉互看：泛互看与点名都没了，引用是用户当次动作、照常注入。
+    {
+      let mut locked = mgr.inner.lock().await;
+      let g = &mut locked.store.group_chats[0];
+      g.mutual_view_enabled = false;
+      let quote = crate::group_context::make_reply_quote(&g.messages[1].clone());
+      let u = g.messages.iter_mut().find(|x| x.id == "u1").unwrap();
+      u.reply_to_id = Some("a0".to_string());
+      u.reply_quote = Some(quote);
+    }
+    let (_, _, p3, _, _) = mgr
+      .build_turn_prompt_for_member("g1", &ka, 1, "r1", "u1", "阿乙 说的对吗", None, 0)
+      .await
+      .unwrap();
+    assert!(!p3.contains("第一问") && !p3.contains("最近的回复摘录"));
+    assert!(p3.contains("引用的一段内容"));
+
+    // 评审前稿在阶段要求里、A2A 触发消息在接力正文里：就算集合
+    // 全投递过、开关关着，也不会被吞。
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.group_chats[0].workflow_mode = GroupWorkflowMode::Review;
+    }
+    let (_, _, p4, _, _) = mgr
+      .build_turn_prompt_for_member("g1", &ka, 1, "r1", "u1", "评审", Some("前稿XYZ请检查"), 0)
+      .await
+      .unwrap();
+    assert!(p4.contains("前稿XYZ请检查"));
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.group_chats[0].workflow_mode = GroupWorkflowMode::A2aRelay;
+    }
+    let (_, _, p5, _, ids5) = mgr
+      .build_turn_prompt_for_member_with_mode(
+        "g1",
+        &ka,
+        1,
+        "r1",
+        "u1",
+        "请接力回应：触发内容XYZ",
+        Some("A2A 接力第 1 跳"),
+        1,
+        GroupAttachmentMode::RelayNoteOnly,
+      )
+      .await
+      .unwrap();
+    assert!(p5.contains("触发内容XYZ"));
+    // 接力跳没看过原问题正文，不把原问题记成已投递。
+    assert!(!ids5.contains(&"u1".to_string()));
+
+    // 二期附件说明：协议成员真送口径、Today 明说没看到、接力跳
+    // 不重传、历史摘录与引用都标注文件内容不在里面。永不含本机路径。
+    {
+      let mut locked = mgr.inner.lock().await;
+      let g = &mut locked.store.group_chats[0];
+      g.workflow_mode = GroupWorkflowMode::Parallel;
+      g.mutual_view_enabled = true;
+      let meta = |id: &str, name: &str| crate::storage::GroupUserAttachment {
+        id: id.to_string(),
+        name: name.to_string(),
+        mime_type: "application/octet-stream".to_string(),
+        size: 10,
+      };
+      g.messages[0].attachments = vec![meta(
+        "00000000-0000-4000-8000-0000000000a0",
+        "旧表.xlsx",
+      )];
+      let quoted = crate::group_context::make_reply_quote(&g.messages[0].clone());
+      let u = g.messages.iter_mut().find(|x| x.id == "u1").unwrap();
+      u.reply_to_id = Some("u0".to_string());
+      u.reply_quote = Some(quoted);
+      u.attachments = vec![meta(
+        "00000000-0000-4000-8000-0000000000a1",
+        "数据.xlsx",
+      )];
+    }
+    let (_, _, pa, _, ids_a) = mgr
+      .build_turn_prompt_for_member("g1", &ka, 1, "r1", "u1", "看数据", None, 0)
+      .await
+      .unwrap();
+    assert!(pa.contains("我随这条消息附了文件：「数据.xlsx」"));
+    assert!(pa.contains("文件未随引用附上"));
+    assert!(ids_a.contains(&"u1".to_string()));
+    let (_, _, pt2, _, _) = mgr
+      .build_turn_prompt_for_member("g1", &kc, 1, "r1", "u1", "看数据", None, 0)
+      .await
+      .unwrap();
+    assert!(pt2.contains("无法把文件本体发给你") && pt2.contains("不要假装看过文件"));
+    assert!(pt2.contains("此摘录未含文件内容"));
+    let (_, _, pr, _, _) = mgr
+      .build_turn_prompt_for_member_with_mode(
+        "g1",
+        &ka,
+        1,
+        "r1",
+        "u1",
+        "请接力回应",
+        Some("A2A 接力第 1 跳"),
+        1,
+        GroupAttachmentMode::RelayNoteOnly,
+      )
+      .await
+      .unwrap();
+    assert!(pr.contains("没有重新附上文件本体"));
+    for prompt in [&pa, &pt2, &pr] {
+      assert!(!prompt.contains("media_cache") && !prompt.contains("00000000-0000-4000"));
+    }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
@@ -22822,10 +23788,12 @@ mod tests {
         }],
         metadata_updated_at_ms: 0,
         messages_cleared_at_ms: 0,
+        mutual_view_enabled: true,
+        member_deliveries: Vec::new(),
       });
     }
 
-    let (sys, usr, full, _) = mgr
+    let (sys, usr, full, _, _) = mgr
       .build_turn_prompt_for_member("g-hybrid-1", &api_key, 0, "m1", "u1", "开始评审", None, 0)
       .await
       .unwrap();
@@ -22834,7 +23802,7 @@ mod tests {
     assert!(full.contains("ClaudeCLI"));
 
     let wf_snap = mgr
-      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3)
+      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None)
       .await
       .unwrap();
     assert_eq!(wf_snap.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
@@ -22980,6 +23948,8 @@ mod tests {
       thread_bindings: Vec::new(),
       metadata_updated_at_ms: 0,
       messages_cleared_at_ms: 0,
+      mutual_view_enabled: true,
+      member_deliveries: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -23107,6 +24077,8 @@ mod tests {
       thread_bindings: Vec::new(),
       metadata_updated_at_ms: 0,
       messages_cleared_at_ms: 0,
+      mutual_view_enabled: true,
+      member_deliveries: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -23229,6 +24201,8 @@ mod tests {
       thread_bindings: Vec::new(),
       metadata_updated_at_ms: 0,
       messages_cleared_at_ms: 0,
+      mutual_view_enabled: true,
+      member_deliveries: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
     let eligible_keys: Vec<AccountKey> = eligible.iter().map(|(k, _)| k.clone()).collect();
@@ -23458,6 +24432,8 @@ mod tests {
       thread_bindings: Vec::new(),
       metadata_updated_at_ms: 0,
       messages_cleared_at_ms: 0,
+      mutual_view_enabled: true,
+      member_deliveries: Vec::new(),
     };
     let fp_a = SessionManager::compute_group_knowledge_fingerprint(&group, &member);
     group.shared_context = format!("{}{}\n\n最新结论", "乙".repeat(100), "旧".repeat(5000));
@@ -23633,6 +24609,8 @@ mod tests {
         thread_bindings: vec![],
         metadata_updated_at_ms: 0,
         messages_cleared_at_ms: 0,
+        mutual_view_enabled: true,
+        member_deliveries: Vec::new(),
       }],
       external_agents: Vec::new(),
       direct_chats: Vec::new(),
