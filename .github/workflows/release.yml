@@ -97,6 +97,7 @@ jobs:
             --arg version "$version" \
             --arg notes "$notes" \
             --arg pub_date "$pub_date" \
+            --arg commit "$GITHUB_SHA" \
             --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" \
             --arg win_url "${base_url}/account-manager-windows-x64-setup.exe" \
             --arg win_sha "$win_sha" \
@@ -105,6 +106,7 @@ jobs:
               version: $version,
               notes: $notes,
               pub_date: $pub_date,
+              commit: $commit,
               release_page_url: $release_page_url,
               platforms: {
                 windows: {
