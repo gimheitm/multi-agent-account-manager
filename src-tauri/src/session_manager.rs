@@ -5204,7 +5204,130 @@ struct WarmDesktopEntry {
   watcher_running: bool,
   probe_notify: Arc<tokio::sync::Notify>,
   last_used_ms: u64,
+  /// 入池时刻。last_used_ms=0 的预热页以此算宽限期，避免刚建就被回收、
+  /// 下一次切换又预热回来的抖动；过宽限后预热页优先于用过的页回收。
+  created_ms: u64,
   alive_flag: Arc<AtomicBool>,
+}
+
+/// 闲置回收的纯选择逻辑（与 AppHandle/锁解耦，便于单测）。
+/// `protected` = 当前号 / 群聊进行中 / 待授权 / 尚未 paint_ready，永不回收。
+#[cfg(desktop)]
+#[derive(Debug, Clone)]
+struct IdleReclaimEntry<K> {
+  key: K,
+  last_used_ms: u64,
+  created_ms: u64,
+  view_instance_id: u64,
+  protected: bool,
+  is_active: bool,
+  proxy_group: String,
+}
+
+/// 选出本轮应回收的 warm 页，语义：
+/// - idle_ms=0（设置「不自动回收」）一律不收；
+/// - 同代理隔离的重复组先处理：当前号优先、否则最近用过的号留下，
+///   其余已超时的非保护页回收——没用过的预热页绝不能把刚切走的号挤掉；
+/// - keep_recent 是「保留最近用过的 N 个」：这 N 个用过的号受保护，
+///   预热页不占这 N 个名额。池子总数超 N 时，只收超额数、且只收已
+///   闲置超时的（用过的按离开时刻算，预热页按入池时刻算宽限），
+///   顺序为预热未用页优先、再最久未用的旧号。
+/// 预热由启动/切换提交/悬停/保存设置/静默同步触发、每次至多建
+/// 一个，回收定时器本身不触发预热；预热页至少活满一个 idle 周期，
+/// 不会形成分钟级的预热-回收-再预热抖动。
+#[cfg(desktop)]
+fn select_idle_reclaim_victims<K: Clone + PartialEq>(
+  entries: &[IdleReclaimEntry<K>],
+  now: u64,
+  idle_ms: u64,
+  keep_recent: usize,
+  isolate_same_proxy: bool,
+  active_external_group: Option<&str>,
+) -> Vec<K> {
+  if idle_ms == 0 {
+    return Vec::new();
+  }
+  // 已闲置超时：用过的按离开时刻，预热页按入池时刻（宽限）。
+  // 重复组也只收超时的——群聊预热本就绕过隔离闸，轮次之间
+  // 不能因为同节点就立刻杀掉成员页（与旧实现同口径）。
+  let aged = |e: &IdleReclaimEntry<K>| {
+    if e.last_used_ms > 0 {
+      now.saturating_sub(e.last_used_ms) >= idle_ms
+    } else {
+      now.saturating_sub(e.created_ms) >= idle_ms
+    }
+  };
+  let mut victims: Vec<K> = Vec::new();
+  if isolate_same_proxy {
+    let mut groups: Vec<&str> = Vec::new();
+    for e in entries {
+      if !groups.contains(&e.proxy_group.as_str()) {
+        groups.push(e.proxy_group.as_str());
+      }
+    }
+    for group in groups {
+      let members: Vec<&IdleReclaimEntry<K>> =
+        entries.iter().filter(|e| e.proxy_group == group).collect();
+      let external_active = active_external_group == Some(group);
+      if members.len() + usize::from(external_active) <= 1 {
+        continue;
+      }
+      // 留下谁：池外当前号（轻量直聊等）已占该组时池内全是重复；
+      // 否则当前号 > 最近用过 > 最新预热。
+      let keeper: Option<&K> = if external_active {
+        None
+      } else {
+        members
+          .iter()
+          .find(|e| e.is_active)
+          .or_else(|| {
+            members.iter().max_by_key(|e| {
+              (
+                e.last_used_ms > 0,
+                e.last_used_ms,
+                e.created_ms,
+                e.view_instance_id,
+              )
+            })
+          })
+          .map(|e| &e.key)
+      };
+      for e in members {
+        if !e.protected && keeper != Some(&e.key) && aged(e) {
+          victims.push(e.key.clone());
+        }
+      }
+    }
+  }
+
+  let remaining: Vec<&IdleReclaimEntry<K>> =
+    entries.iter().filter(|e| !victims.contains(&e.key)).collect();
+  let excess = remaining.len().saturating_sub(keep_recent);
+  if excess == 0 {
+    return victims;
+  }
+  // 最近用过的 N 个受保护（当前号与刚切走的号都在最前）；预热页不占名额。
+  let mut used: Vec<&IdleReclaimEntry<K>> =
+    remaining.iter().copied().filter(|e| e.last_used_ms > 0).collect();
+  used.sort_by_key(|e| std::cmp::Reverse((e.last_used_ms, e.view_instance_id)));
+  let keep: Vec<&K> = used.iter().take(keep_recent).map(|e| &e.key).collect();
+
+  let mut candidates: Vec<&IdleReclaimEntry<K>> = remaining
+    .into_iter()
+    .filter(|e| {
+      !e.protected && !keep.contains(&&e.key) && aged(e)
+    })
+    .collect();
+  // 预热未用页（按入池先后）优先，其次最久未用的旧号。
+  candidates.sort_by_key(|e| {
+    if e.last_used_ms == 0 {
+      (0u8, e.created_ms, e.view_instance_id)
+    } else {
+      (1u8, e.last_used_ms, e.view_instance_id)
+    }
+  });
+  victims.extend(candidates.into_iter().take(excess).map(|e| e.key.clone()));
+  victims
 }
 
 struct ActiveSessionSlot {
@@ -6956,89 +7079,60 @@ impl SessionManager {
       let needs_auth_members = Self::group_needs_auth_members(&locked);
       let in_group = locked.active_group_id.is_some();
       let idle_reclaim_ms = u64::from(locked.store.settings.idle_reclaim_mins) * 60 * 1000;
-
-      let mut candidates: Vec<(AccountKey, u64)> = locked
+      // 桌面端多账号切换要秒开：保留最近用过的 N 个 warm webview
+      // （N 来自设置 maxWarmDesktopViews，默认 6），仍受
+      // MAX_WARM_DESKTOP_VIEWS（10）硬上限约束。群聊中至少留一半
+      // (max_warm/2).clamp(2,6)，免得闲置成员全回收、下一轮全冷启动；
+      // 非群聊保留 hybrid 的满额逻辑。
+      // 旧实现两个 bug：last_used 只在切入时记（停留超 idle 一切走就
+      // 算闲置，hide_foreground_slot 已改为离开时记）；预热页
+      // last_used=0 被候选过滤保护、占满池子，刚切走的号成唯一候选
+      // 必被回收。现在选择逻辑见 select_idle_reclaim_victims。
+      let max_warm = usize::from(normalize_max_warm_desktop_views(
+        locked.store.settings.max_warm_desktop_views,
+      ));
+      let keep_recent = if in_group {
+        (max_warm / 2).clamp(2, 6)
+      } else {
+        max_warm
+      };
+      let active_key = locked.active_slot.as_ref().map(|s| s.account_key.clone());
+      // 当前号不在池里（轻量直聊等）时，它仍占着同代理组。
+      let active_external_group = active_key
+        .as_ref()
+        .filter(|k| !locked.warm_pool.contains_key(*k))
+        .map(|k| Self::proxy_group_for_key(&locked, k));
+      let entries: Vec<IdleReclaimEntry<AccountKey>> = locked
         .warm_pool
         .iter()
-        .filter(|(k, entry)| {
-          entry.paint_ready
-            && entry.last_used_ms > 0
-            && now.saturating_sub(entry.last_used_ms) >= idle_reclaim_ms
-            && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
-            && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
-            && !needs_auth_members.contains(*k)
+        .map(|(k, entry)| IdleReclaimEntry {
+          key: k.clone(),
+          last_used_ms: entry.last_used_ms,
+          created_ms: entry.created_ms,
+          view_instance_id: entry.view_instance_id,
+          protected: !entry.paint_ready
+            || active_key.as_ref() == Some(k)
+            || locked.in_flight_group_members.get(k).copied().unwrap_or(0) > 0
+            || needs_auth_members.contains(k),
+          is_active: active_key.as_ref() == Some(k),
+          proxy_group: Self::proxy_group_for_key(&locked, k),
         })
-        .map(|(k, entry)| (k.clone(), entry.last_used_ms))
         .collect();
-
-      if candidates.is_empty() {
-        return;
-      }
-
-      candidates.sort_by_key(|(_, last_used)| *last_used);
-      let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
+      let victims = select_idle_reclaim_victims(
+        &entries,
+        now,
+        idle_reclaim_ms,
+        keep_recent,
+        locked.store.settings.isolate_same_proxy_keep_alive,
+        active_external_group.as_deref(),
+      );
       let mut closed_any = false;
-      if isolate_same_proxy {
-        let mut duplicate_victims: Vec<AccountKey> = Vec::new();
-        // proxy_group_for_key 的字符串已含平台前缀（"{pid}|node|..."）。
-        let mut group_counts: HashMap<String, usize> = HashMap::new();
-        for k in locked.warm_pool.keys() {
-          *group_counts
-            .entry(Self::proxy_group_for_key(&locked, k))
-            .or_insert(0) += 1;
-        }
-        if let Some(slot) = &locked.active_slot {
-          if !locked.warm_pool.contains_key(&slot.account_key) {
-            *group_counts
-              .entry(Self::proxy_group_for_key(&locked, &slot.account_key))
-              .or_insert(0) += 1;
-          }
-        }
-        for (victim, _) in &candidates {
-          let group = Self::proxy_group_for_key(&locked, victim);
-          if group_counts.get(&group).copied().unwrap_or(0) > 1 {
-            duplicate_victims.push(victim.clone());
-            if let Some(cnt) = group_counts.get_mut(&group) {
-              *cnt = cnt.saturating_sub(1);
-            }
-          }
-        }
-        for victim in &duplicate_victims {
-          if let Some(entry) = locked.warm_pool.remove(victim) {
-            Self::close_warm_entry(app, entry);
-            closed_any = true;
-          }
-        }
-        candidates.retain(|(k, _)| !duplicate_victims.contains(k));
-      }
-
-      if !candidates.is_empty() && (in_group || locked.warm_pool.len() > 2) {
-        // 桌面端多账号切换要秒开：闲置回收只保留最近 N 个 warm webview
-        // （N 来自设置 maxWarmDesktopViews，默认 6；之前是 2 个，账号一多
-        // 就互相挤掉，切换时总要重新加载）。
-        // 仍受 MAX_WARM_DESKTOP_VIEWS（10）上限约束，不会无限制占内存。
-        // 群聊中旧代码 keep_recent=0 会把闲置成员全回收、下一轮全冷启动；
-        // 上游 v0.6.0 至少留一半 (max_warm/2).clamp(2,6)。非群聊保留 hybrid
-        // 的满额逻辑，不照搬上游一律降一半。
-        let max_warm = usize::from(normalize_max_warm_desktop_views(
-          locked.store.settings.max_warm_desktop_views,
-        ));
-        let keep_recent = if in_group {
-          (max_warm / 2).clamp(2, 6).min(locked.warm_pool.len())
-        } else {
-          max_warm.min(locked.warm_pool.len())
-        };
-        for (victim, _) in candidates {
-          if locked.warm_pool.len() <= keep_recent {
-            break;
-          }
-          if let Some(entry) = locked.warm_pool.remove(&victim) {
-            Self::close_warm_entry(app, entry);
-            closed_any = true;
-          }
+      for victim in victims {
+        if let Some(entry) = locked.warm_pool.remove(&victim) {
+          Self::close_warm_entry(app, entry);
+          closed_any = true;
         }
       }
-
       if closed_any {
         Some(Self::snapshot_from_locked(&locked))
       } else {
@@ -7059,6 +7153,9 @@ impl SessionManager {
       {
         let _ = next_seq;
         if let Some(entry) = locked.warm_pool.get_mut(&old_slot.account_key) {
+          // 闲置从离开算起，不是切入：停留再久，刚切走也不算闲置。
+          // 所有正常离开前台的路径都经这里（切号/回管理页/进群聊等）。
+          entry.last_used_ms = now_ms();
           if let Some(popup_label) = entry.popup_label.take() {
             if let Some(popup_win) = app.get_webview_window(&popup_label) {
               let _ = popup_win.close();
@@ -15473,6 +15570,7 @@ impl SessionManager {
           watcher_running: false,
           probe_notify: Arc::new(tokio::sync::Notify::new()),
           last_used_ms: now_ms(),
+          created_ms: now_ms(),
           alive_flag: Arc::clone(&alive_flag),
         },
       );
@@ -15752,6 +15850,11 @@ impl SessionManager {
         locked.store.last_committed = Some(key.clone());
         if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
           locked.store.last_committed = prev_last;
+          // 旁路离开前台（写盘失败回管理页）：同样按离开时刻记，
+          // 免得这页带着旧/0 时间戳立刻被闲置回收。
+          if let Some(entry) = locked.warm_pool.get_mut(&key) {
+            entry.last_used_ms = now_ms();
+          }
           locked.active_slot = None;
           self.active_view_id.store(0, Ordering::SeqCst);
           locked.notice = Some(format!("提交账号记录写盘失败，已回退管理页: {err}"));
@@ -15897,6 +16000,7 @@ impl SessionManager {
           watcher_running: false,
           probe_notify: Arc::new(tokio::sync::Notify::new()),
           last_used_ms: 0,
+          created_ms: now_ms(),
           alive_flag: Arc::clone(&alive_flag),
         },
       );
@@ -24642,6 +24746,7 @@ mod tests {
         watcher_running: false,
         probe_notify: Arc::new(tokio::sync::Notify::new()),
         last_used_ms: 1,
+        created_ms: 1,
         alive_flag: Arc::new(AtomicBool::new(true)),
       },
     );
@@ -24782,6 +24887,7 @@ mod tests {
         watcher_running: false,
         probe_notify: Arc::new(tokio::sync::Notify::new()),
         last_used_ms: 1,
+        created_ms: 1,
         alive_flag: Arc::new(AtomicBool::new(true)),
       },
     );
@@ -24957,5 +25063,87 @@ mod tests {
       GroupMemberTurnOutcome::from_reply_option(Some("好".to_string())),
       GroupMemberTurnOutcome::Reply("好".to_string())
     );
+  }
+  #[cfg(desktop)]
+  #[test]
+  fn idle_reclaim_keeps_recent_and_reclaims_prewarm_first() {
+    const MIN: u64 = 60_000;
+    let now = 100 * MIN;
+    let idle = 10 * MIN;
+    let used = |key: &str, left_ago: u64, vid: u64| IdleReclaimEntry {
+      key: key.to_string(),
+      last_used_ms: now - left_ago,
+      created_ms: now - 90 * MIN,
+      view_instance_id: vid,
+      protected: false,
+      is_active: false,
+      proxy_group: format!("g-{key}"),
+    };
+    let prewarm = |key: &str, created_ago: u64, vid: u64| IdleReclaimEntry {
+      key: key.to_string(),
+      last_used_ms: 0,
+      created_ms: now - created_ago,
+      view_instance_id: vid,
+      protected: false,
+      is_active: false,
+      proxy_group: format!("g-{key}"),
+    };
+    let active = |mut e: IdleReclaimEntry<String>| {
+      e.protected = true;
+      e.is_active = true;
+      e
+    };
+
+    // 停留 15 分钟刚切走：hide 时 last_used=离开时刻（now），池被
+    // 预热页填到 10 个也不回收它——旧 bug 里它是唯一候选必死。
+    let mut pool = vec![active(used("hark", 0, 10)), used("muse", 0, 9)];
+    pool.extend((0..8).map(|i| prewarm(&format!("p{i}"), 30 * MIN, i)));
+    let v = select_idle_reclaim_victims(&pool, now, idle, 6, false, None);
+    assert_eq!(v.len(), 4, "只收超额数: {v:?}");
+    assert!(v.iter().all(|k| k.starts_with('p')), "先收预热页: {v:?}");
+    assert!(!v.contains(&"muse".to_string()));
+
+    // 预热宽限内不收（防抖动）：刚预热的页至少活满一个 idle 周期。
+    let mut pool = vec![active(used("a", 0, 10))];
+    pool.extend((0..9).map(|i| prewarm(&format!("p{i}"), 9 * MIN, i)));
+    assert!(select_idle_reclaim_victims(&pool, now, idle, 6, false, None).is_empty());
+
+    // 最近用过的 6 个保留，真正闲置超时的旧号仍回收（预热优先于旧号）。
+    let mut pool = vec![active(used("cur", 0, 20))];
+    pool.extend((1..6).map(|i| used(&format!("recent{i}"), i * 15 * MIN, 20 - i)));
+    pool.push(used("old", 95 * MIN, 1));
+    pool.extend((0..3).map(|i| prewarm(&format!("p{i}"), 30 * MIN, i)));
+    let v = select_idle_reclaim_victims(&pool, now, idle, 6, false, None);
+    assert_eq!(v, vec!["p0", "p1", "p2", "old"], "{v:?}");
+
+    // 池子不超 N：再旧也不收（keep_recent 是保留名额，不是定时清仓）。
+    let pool: Vec<_> = (0..6).map(|i| used(&format!("u{i}"), 90 * MIN, i)).collect();
+    assert!(select_idle_reclaim_victims(&pool, now, idle, 6, false, None).is_empty());
+
+    // idle=0 不自动回收。
+    let pool: Vec<_> = (0..10).map(|i| prewarm(&format!("p{i}"), 90 * MIN, i)).collect();
+    assert!(select_idle_reclaim_victims(&pool, now, 0, 6, true, None).is_empty());
+
+    // 同代理重复组：没用过的预热页不能挤掉刚切走的号；当前号在组里时
+    // 超时的旧重复页回收。预热正常路径有冲突闸，这里是群聊绕过/改派后的残留。
+    let mut just_left = used("just", 0, 5);
+    just_left.proxy_group = "same".into();
+    let mut dup_prewarm = prewarm("dup", 30 * MIN, 6);
+    dup_prewarm.proxy_group = "same".into();
+    let v = select_idle_reclaim_victims(
+      &[just_left, dup_prewarm],
+      now,
+      idle,
+      6,
+      true,
+      None,
+    );
+    assert_eq!(v, vec!["dup"]);
+    let mut cur = active(used("cur", 0, 7));
+    cur.proxy_group = "same".into();
+    let mut stale = used("stale", 30 * MIN, 5);
+    stale.proxy_group = "same".into();
+    let v = select_idle_reclaim_victims(&[cur, stale], now, idle, 6, true, None);
+    assert_eq!(v, vec!["stale"]);
   }
 }
