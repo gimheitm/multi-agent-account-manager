@@ -159,12 +159,36 @@ pub struct BrowserBridgeStatus {
 
 pub const MIN_WARM_DESKTOP_VIEWS: u8 = 2;
 pub const MAX_WARM_DESKTOP_VIEWS_LIMIT: u8 = 24;
-pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 6;
+/// 与旧写死闸门一致：设置真正贯穿建页闸门之前，实际能保活的就是
+/// 10 个，设置里那个 6 只是闲置回收的保留数。新装默认 10。
+pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 10;
+/// 迁移前设置的默认值。存盘时 settings 整体序列化、前端保存设置
+/// 也总带当前值，所以老文件里几乎总写着 6，分不清是没碰过还是
+/// 故意设的——一次性迁移只能把 6 当旧默认升到实际的 10（故意
+/// 设过 6 的升级后重新设一次即可，标记保证不会再被迁走）。
+const LEGACY_DEFAULT_WARM_DESKTOP_VIEWS: u8 = 6;
 pub const DEFAULT_IDLE_RECLAIM_MINS: u16 = 10;
 pub const MAX_IDLE_RECLAIM_MINS: u16 = 180;
 
 pub fn normalize_max_warm_desktop_views(raw: u8) -> u8 {
   raw.clamp(MIN_WARM_DESKTOP_VIEWS, MAX_WARM_DESKTOP_VIEWS_LIMIT)
+}
+
+/// 保活上限一次性迁移（纯逻辑）：无标记时缺失/旧默认 6 → 实际
+/// 闸门 10，其余值是用户真调过的，原样钳制保留（调过 12 的现在
+/// 闸门也真到 12，调过 4 的按 4）；有标记后一律照存的值，之后
+/// 故意设 6 不会被再迁。返回 (值, 是否需要回写标记)。
+pub fn migrate_max_warm_desktop_views(raw: Option<u64>, migrated: bool) -> (u8, bool) {
+  let normalized = raw.map(|v| normalize_max_warm_desktop_views(v.min(u64::from(u8::MAX)) as u8));
+  if migrated {
+    return (normalized.unwrap_or(DEFAULT_WARM_DESKTOP_VIEWS), false);
+  }
+  let value = match normalized {
+    None => DEFAULT_WARM_DESKTOP_VIEWS,
+    Some(v) if v == LEGACY_DEFAULT_WARM_DESKTOP_VIEWS => DEFAULT_WARM_DESKTOP_VIEWS,
+    Some(v) => v,
+  };
+  (value, true)
 }
 
 pub fn normalize_idle_reclaim_mins(raw: u16) -> u16 {
@@ -200,6 +224,10 @@ pub struct AppSettings {
   pub browser_bridge: BrowserBridgeConfig,
   #[serde(default = "default_max_warm_desktop_views")]
   pub max_warm_desktop_views: u8,
+  /// 保活上限已从旧默认迁移过（见 migrate_max_warm_desktop_views）。
+  /// 只由加载迁移写，update_app_settings 逐字段更新不碰它。
+  #[serde(default)]
+  pub max_warm_limit_migrated: bool,
   #[serde(default = "default_idle_reclaim_mins")]
   pub idle_reclaim_mins: u16,
   /// Ctrl/Cmd+1~9 与 Ctrl/Cmd+↑↓/[ ] 快捷切号；旧数据无此字段时默认开。
@@ -224,6 +252,7 @@ impl Default for AppSettings {
       webdav: WebDavConfig::default(),
       browser_bridge: BrowserBridgeConfig::default(),
       max_warm_desktop_views: default_max_warm_desktop_views(),
+      max_warm_limit_migrated: true,
       idle_reclaim_mins: default_idle_reclaim_mins(),
       account_hotkeys_enabled: true,
       muse_page_state_log_enabled: true,
@@ -1223,6 +1252,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
   }
 
   let mut settings = AppSettings::default();
+  let mut raw_max_warm: Option<u64> = None;
+  let mut raw_max_warm_migrated = false;
   if let Some(settings_obj) = obj.get("settings").and_then(|v| v.as_object()) {
     if let Some(minimize) = settings_obj
       .get("minimizeToTray")
@@ -1283,13 +1314,15 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         settings.browser_bridge.require_approval_for_sensitive = v;
       }
     }
-    if let Some(v) = settings_obj
+    raw_max_warm = settings_obj
       .get("maxWarmDesktopViews")
       .or_else(|| settings_obj.get("max_warm_desktop_views"))
-      .and_then(|v| v.as_u64())
-    {
-      settings.max_warm_desktop_views = normalize_max_warm_desktop_views(v as u8);
-    }
+      .and_then(|v| v.as_u64());
+    raw_max_warm_migrated = settings_obj
+      .get("maxWarmLimitMigrated")
+      .or_else(|| settings_obj.get("max_warm_limit_migrated"))
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
     if let Some(v) = settings_obj
       .get("accountHotkeysEnabled")
       .or_else(|| settings_obj.get("account_hotkeys_enabled"))
@@ -1377,6 +1410,14 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         settings.webdav.last_sync_status = v.to_string();
       }
     }
+  }
+  // 无 settings 的老文件也走同一迁移并回写标记，之后不再重判。
+  let (max_warm, warm_migration_dirty) =
+    migrate_max_warm_desktop_views(raw_max_warm, raw_max_warm_migrated);
+  settings.max_warm_desktop_views = max_warm;
+  settings.max_warm_limit_migrated = true;
+  if warm_migration_dirty {
+    dirty = true;
   }
 
   let mut external_agents = Vec::new();
@@ -2236,8 +2277,9 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 #[cfg(test)]
 mod tests {
   use super::{
-    enforce_group_media_budget, migrate_from_value, now_ms, sanitize_group_media,
-    sanitize_group_tombstones, GroupChatRecord, GroupDeletionTombstone, GroupMediaAttachment,
+    enforce_group_media_budget, migrate_from_value, migrate_max_warm_desktop_views, now_ms,
+    sanitize_group_media, sanitize_group_tombstones, AppSettings, GroupChatRecord,
+    GroupDeletionTombstone, GroupMediaAttachment,
   };
   use serde_json::json;
 
@@ -2857,5 +2899,38 @@ mod tests {
     assert!(!reloaded.group_chats[0].mutual_view_enabled);
     assert_eq!(reloaded.group_chats[0].member_deliveries[0].message_ids, vec!["m1"]);
     assert!(reloaded.group_chats[0].messages[1].reply_quote.is_some());
+  }
+  #[test]
+  fn max_warm_limit_migration_keeps_actual_ten_once() {
+    // 新装默认就是实际闸门 10，且带标记。
+    let def = AppSettings::default();
+    assert_eq!(def.max_warm_desktop_views, 10);
+    assert!(def.max_warm_limit_migrated);
+    // 无标记：缺失与旧默认 6 升到 10 并要求回写；真调过的值保留。
+    assert_eq!(migrate_max_warm_desktop_views(None, false), (10, true));
+    assert_eq!(migrate_max_warm_desktop_views(Some(6), false), (10, true));
+    assert_eq!(migrate_max_warm_desktop_views(Some(4), false), (4, true));
+    assert_eq!(migrate_max_warm_desktop_views(Some(12), false), (12, true));
+    assert_eq!(migrate_max_warm_desktop_views(Some(99), false), (24, true));
+    assert_eq!(migrate_max_warm_desktop_views(Some(1), false), (2, true));
+    // 有标记：故意设的 6 不再被迁，超大值不截断成小值。
+    assert_eq!(migrate_max_warm_desktop_views(Some(6), true), (6, false));
+    assert_eq!(migrate_max_warm_desktop_views(Some(260), true), (24, false));
+    assert_eq!(migrate_max_warm_desktop_views(None, true), (10, false));
+
+    // 整文件口径：老文件 6 → 10 + 脏（回写标记）；回写后再读不脏、
+    // 之后存 6 也保持 6。
+    let (store, dirty) = migrate_from_value(json!({
+      "version": 2, "accounts": [], "settings": {"maxWarmDesktopViews": 6}
+    }))
+    .unwrap();
+    assert_eq!(store.settings.max_warm_desktop_views, 10);
+    assert!(store.settings.max_warm_limit_migrated);
+    assert!(dirty);
+    let mut reserialized = serde_json::to_value(&store).unwrap();
+    reserialized["settings"]["maxWarmDesktopViews"] = json!(6);
+    let (again, dirty2) = migrate_from_value(reserialized).unwrap();
+    assert_eq!(again.settings.max_warm_desktop_views, 6);
+    assert!(!dirty2);
   }
 }

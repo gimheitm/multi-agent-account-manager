@@ -2018,7 +2018,7 @@ fn push_validated_imported_cookie(
   raw_name: &str,
   raw_value: &str,
   raw_domain: Option<&str>,
-  force_domain_cookie: bool,
+  domain_cookie: Option<bool>,
   raw_path: Option<&str>,
   mut secure: bool,
   http_only: bool,
@@ -2071,14 +2071,20 @@ fn push_validated_imported_cookie(
     path = "/".to_string();
     secure = true;
   } else {
-    if (force_domain_cookie && !domain.starts_with('.'))
-      || (raw_domain.is_some()
-        && !domain.starts_with('.')
-        && !check_host.eq_ignore_ascii_case(&default_clean)
-        && crate::providers::host_matches(&default_clean, check_host))
-    {
-      domain = format!(".{check_host}");
-    }
+    // 明确标注优先于前导点：hostOnly=true 却带点（部分导出器）必须
+    // 去点，否则写成 domain Cookie、和页面原有 host-only 并存两份；
+    // hostOnly=false 无点要补点。没标注才按前导点/父域推断。
+    let includes_subdomains = domain_cookie.unwrap_or_else(|| {
+      domain.starts_with('.')
+        || (raw_domain.is_some()
+          && !check_host.eq_ignore_ascii_case(&default_clean)
+          && crate::providers::host_matches(&default_clean, check_host))
+    });
+    domain = if includes_subdomains {
+      format!(".{check_host}")
+    } else {
+      check_host.to_string()
+    };
     if name.starts_with("__Secure-") {
       secure = true;
     }
@@ -2170,7 +2176,12 @@ pub fn parse_imported_cookies(
         .get("expirationDate")
         .or_else(|| obj.get("expires"))
         .or_else(|| obj.get("expiry"));
-      let max_age_secs = if let Some(exp_secs) = exp_val.and_then(parse_cookie_expiry_secs) {
+      // expirationDate=0/负数（数值型 parse 已挡，ISO 型靠这里）按
+      // 会话 Cookie 处理，不当成已过期丢掉。
+      let max_age_secs = if let Some(exp_secs) = exp_val
+        .and_then(parse_cookie_expiry_secs)
+        .filter(|expiry| *expiry > 0)
+      {
         if exp_secs <= now_secs {
           continue;
         }
@@ -2179,11 +2190,11 @@ pub fn parse_imported_cookies(
         None
       };
       let domain = obj.get("domain").and_then(|v| v.as_str());
-      let force_domain_cookie = obj
+      let domain_cookie = obj
         .get("hostOnly")
         .or_else(|| obj.get("host_only"))
         .and_then(|v| v.as_bool())
-        == Some(false);
+        .map(|host_only| !host_only);
       let path = obj.get("path").and_then(|v| v.as_str());
       let secure = obj.get("secure").and_then(|v| v.as_bool()).unwrap_or(true);
       let http_only = obj
@@ -2205,7 +2216,7 @@ pub fn parse_imported_cookies(
         name,
         value,
         domain,
-        force_domain_cookie,
+        domain_cookie,
         path,
         secure,
         http_only,
@@ -2214,8 +2225,10 @@ pub fn parse_imported_cookies(
       );
     }
   } else {
-    let has_netscape_tabs = trimmed.lines().any(|line| {
-      let l = line.trim();
+    // 用 raw 而不是 trimmed：空值 Cookie 行尾就是一个 tab，trim 会
+    // 把它吃掉变成 6 列整行丢弃；前导只去空格，不动 tab 列结构。
+    let has_netscape_tabs = raw.lines().any(|line| {
+      let l = line.trim_start_matches(' ');
       if l.is_empty() {
         return false;
       }
@@ -2227,8 +2240,8 @@ pub fn parse_imported_cookies(
     });
 
     if has_netscape_tabs {
-      for line in trimmed.lines() {
-        let l = line.trim();
+      for line in raw.lines() {
+        let l = line.trim_start_matches(' ');
         if l.is_empty() {
           continue;
         }
@@ -2245,7 +2258,7 @@ pub fn parse_imported_cookies(
           continue;
         }
         let domain = parts[0].trim();
-        let force_domain_cookie = parts[1].trim().eq_ignore_ascii_case("true");
+        let domain_cookie = parts[1].trim().eq_ignore_ascii_case("true");
         let path = parts[2].trim();
         let secure = parts[3].trim().eq_ignore_ascii_case("true") || parts[3].trim() == "1";
         let expiry = parts[4].trim().parse::<i64>().unwrap_or(0);
@@ -2267,7 +2280,7 @@ pub fn parse_imported_cookies(
           name,
           value,
           Some(domain),
-          force_domain_cookie,
+          Some(domain_cookie),
           Some(path),
           secure,
           http_only,
@@ -2281,7 +2294,8 @@ pub fn parse_imported_cookies(
         if s.is_empty() {
           continue;
         }
-        if s.len() >= 7 && s[..7].eq_ignore_ascii_case("cookie:") {
+        // get 而不是字节切片：中文开头时 s[..7] 落在字符中间会 panic。
+        if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("cookie:")) {
           s = s[7..].trim();
         }
         let Some((raw_name, raw_val)) = s.split_once('=') else {
@@ -2310,7 +2324,7 @@ pub fn parse_imported_cookies(
           raw_name,
           raw_val.trim(),
           None,
-          false,
+          Some(false),
           Some("/"),
           true,
           false,
@@ -2562,7 +2576,7 @@ pub fn extract_identity_hint_from_cookies(specs: &[ImportedCookieSpec]) -> Optio
 }
 
 #[cfg(desktop)]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn imported_cookie_to_tauri(
   spec: &ImportedCookieSpec,
 ) -> Result<tauri::webview::Cookie<'static>, String> {
@@ -2590,6 +2604,327 @@ pub fn imported_cookie_to_tauri(
   cookie.set_name(spec.name.clone());
   cookie.set_value(spec.value.clone());
   Ok(cookie)
+}
+
+/// 写入前规范化：域名小写、空路径补 /、SameSite 归一（no_restriction
+/// 等）、SameSite=None 强制 Secure。同步包里的规格不一定过导入解析，
+/// 不先归一回读核对会误报、None+非 Secure 还会被 Chromium 直接丢。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_cookie_specs_for_write(specs: &[ImportedCookieSpec]) -> Vec<ImportedCookieSpec> {
+  specs
+    .iter()
+    .map(|spec| {
+      let mut out = spec.clone();
+      out.domain = out.domain.trim().to_ascii_lowercase();
+      if out.path.trim().is_empty() {
+        out.path = "/".to_string();
+      }
+      out.same_site = normalize_same_site(out.same_site.as_deref());
+      if out.same_site.as_deref() == Some("none") {
+        out.secure = true;
+      }
+      out
+    })
+    .collect()
+}
+
+/// 写后全量回读核对（纯逻辑）：按（名, 域名, 路径）对齐，同键以
+/// 最后一条为准；值/Secure/HttpOnly/标注过的 SameSite 必须一致，
+/// 过期按实际写入的钳制寿命容忍读写间隔。错误只报数量，绝不带
+/// Cookie 名和值。边界：Chromium 若把域名再规范化（尾点、IDN
+/// 转码等），这里会报缺失而不是假装成功——本站点域名都是普通
+/// ASCII，正常导入/同步不该触发，真触发时宁可明确失败。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn verify_written_cookie_specs(
+  expected: &[ImportedCookieSpec],
+  written: &[ImportedCookieSpec],
+) -> Result<(), String> {
+  let scope = |spec: &ImportedCookieSpec| {
+    (
+      spec.name.clone(),
+      spec.domain.trim().to_ascii_lowercase(),
+      if spec.path.is_empty() {
+        "/".to_string()
+      } else {
+        spec.path.clone()
+      },
+    )
+  };
+  let written_by_scope: std::collections::HashMap<_, _> =
+    written.iter().map(|spec| (scope(spec), spec)).collect();
+  let mut expected_by_scope = std::collections::HashMap::new();
+  for spec in expected {
+    expected_by_scope.insert(scope(spec), spec);
+  }
+  let mut missing = 0usize;
+  let mut mismatched = 0usize;
+  for (key, spec) in &expected_by_scope {
+    let Some(cookie) = written_by_scope.get(key) else {
+      missing += 1;
+      continue;
+    };
+    let expected_age = spec
+      .max_age_secs
+      .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
+      .clamp(60, 365 * 86_400);
+    let expiry_ok = cookie
+      .max_age_secs
+      .is_some_and(|age| age <= expected_age + 5 && age + 180 >= expected_age);
+    if cookie.value != spec.value
+      || cookie.secure != spec.secure
+      || cookie.http_only != spec.http_only
+      || !expiry_ok
+      || spec
+        .same_site
+        .as_ref()
+        .is_some_and(|same_site| cookie.same_site.as_ref() != Some(same_site))
+    {
+      mismatched += 1;
+    }
+  }
+  if missing > 0 || mismatched > 0 {
+    return Err(format!(
+      "部分 Cookie 未写入 Windows 隔离资料（缺失 {missing} 个、不一致 {mismatched} 个）"
+    ));
+  }
+  Ok(())
+}
+
+/// 原生 WebView2 CookieManager 写入（替代 Tauri set_cookie：它表达
+/// 不了 host-only 与 domain 的区别，旧的相反作用域 Cookie 会并存，
+/// 页面可能继续发旧值）。写入前删同名同路径、作用域相反的旧
+/// Cookie（本次自己同时带了两份的不删）；保留 Secure/HttpOnly/
+/// SameSite/过期；写后全量回读核对。超时沿用 hybrid 的约 12 秒，
+/// 不收紧到上游的 6 秒。
+#[cfg(windows)]
+pub async fn write_windows_cookie_specs(
+  webview: &tauri::Webview,
+  specs: &[ImportedCookieSpec],
+) -> Result<(), String> {
+  use std::collections::HashSet;
+  use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2_2, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+  };
+  use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
+  use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+
+  let specs = normalize_cookie_specs_for_write(specs);
+  let replace_conflicts: HashSet<(String, String, String)> = specs
+    .iter()
+    .filter_map(|spec| {
+      let opposite = spec
+        .domain
+        .strip_prefix('.')
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!(".{}", spec.domain));
+      let has_opposite = specs.iter().any(|other| {
+        other.name == spec.name && other.domain == opposite && other.path == spec.path
+      });
+      (!has_opposite).then(|| (spec.name.clone(), opposite, spec.path.clone()))
+    })
+    .collect();
+
+  let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+  let pending_specs = specs.clone();
+  webview
+    .with_webview(move |view| unsafe {
+      let result = (|| {
+        let core = view.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?;
+        let manager = core.CookieManager()?;
+        let apply_all = move |mgr: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CookieManager,
+                              items: Vec<ImportedCookieSpec>|
+              -> Result<(), windows::core::Error> {
+          let now = (crate::storage::now_ms() / 1000) as i64;
+          // 先全部建好再逐个写：建 Cookie 出错时不留写一半的状态。
+          let mut cookies = Vec::with_capacity(items.len());
+          for spec in items {
+            let cookie = mgr.CreateCookie(
+              &HSTRING::from(&spec.name),
+              &HSTRING::from(&spec.value),
+              &HSTRING::from(&spec.domain),
+              &HSTRING::from(&spec.path),
+            )?;
+            let max_age = spec
+              .max_age_secs
+              .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
+              .clamp(60, 365 * 86_400);
+            cookie.SetExpires((now + max_age) as f64)?;
+            cookie.SetIsSecure(spec.secure)?;
+            cookie.SetIsHttpOnly(spec.http_only)?;
+            let same_site = match spec.same_site.as_deref() {
+              Some("lax") => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX),
+              Some("strict") => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT),
+              Some("none") => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE),
+              _ => None,
+            };
+            if let Some(same_site) = same_site {
+              cookie.SetSameSite(same_site)?;
+            }
+            cookies.push(cookie);
+          }
+          for cookie in cookies {
+            mgr.AddOrUpdateCookie(&cookie)?;
+          }
+          Ok(())
+        };
+
+        if replace_conflicts.is_empty() {
+          apply_all(&manager, pending_specs)?;
+          let _ = sender.send(Ok(()));
+          return Ok::<(), windows::core::Error>(());
+        }
+
+        let mgr_cb = manager.clone();
+        let completed = sender.clone();
+        manager.GetCookies(
+          PCWSTR::null(),
+          &GetCookiesCompletedHandler::create(Box::new(move |status, existing_list| {
+            let step = (|| {
+              status?;
+              if let Some(list) = existing_list {
+                let mut count = 0;
+                list.Count(&mut count)?;
+                for index in 0..count {
+                  let old = list.GetValueAtIndex(index)?;
+                  let mut raw = PWSTR::null();
+                  old.Name(&mut raw)?;
+                  let name = take_pwstr(raw);
+                  old.Domain(&mut raw)?;
+                  let domain = take_pwstr(raw).to_ascii_lowercase();
+                  old.Path(&mut raw)?;
+                  let path = take_pwstr(raw);
+                  let path = if path.is_empty() { "/".to_string() } else { path };
+                  if replace_conflicts.contains(&(name, domain, path)) {
+                    // 删除失败不吞：旧作用域还在就报失败，不假装写好。
+                    mgr_cb.DeleteCookie(&old)?;
+                  }
+                }
+              }
+              apply_all(&mgr_cb, pending_specs.clone())
+            })();
+            let _ = completed.send(step.map_err(|error| format!("写入 Cookie 失败: {error}")));
+            Ok(())
+          })),
+        )
+      })();
+      if let Err(error) = result {
+        let _ = sender.send(Err(format!("写入 Cookie 失败: {error}")));
+      }
+    })
+    .map_err(|error| format!("访问 Windows WebView2 失败: {error}"))?;
+  tokio::time::timeout(std::time::Duration::from_secs(12), receiver.recv())
+    .await
+    .map_err(|_| "写入账号 Cookie 超时".to_string())?
+    .ok_or_else(|| "写入账号 Cookie 中断".to_string())??;
+
+  let written = read_windows_cookie_specs(webview, Vec::new()).await?;
+  verify_written_cookie_specs(&specs, &written)
+}
+
+/// 原生全量读取（GetCookies 空 URI）：作用域/属性/过期都真实，
+/// 读取错误直接返回，不再像旧实现那样 cookies() 失败就静默降级
+/// 逐 URL 读、再失败就当没有。allowed_hosts 非空时按宿主过滤。
+#[cfg(windows)]
+pub async fn read_windows_cookie_specs(
+  webview: &tauri::Webview,
+  allowed_hosts: Vec<String>,
+) -> Result<Vec<ImportedCookieSpec>, String> {
+  use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2_2, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+  };
+  use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
+  use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
+
+  let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+  webview
+    .with_webview(move |view| unsafe {
+      let result = (|| {
+        let manager = view.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?.CookieManager()?;
+        let completed = sender.clone();
+        manager.GetCookies(
+          PCWSTR::null(),
+          &GetCookiesCompletedHandler::create(Box::new(move |status, cookies| {
+            let result = (|| {
+              status?;
+              let mut specs = Vec::new();
+              let Some(cookies) = cookies else { return Ok(specs) };
+              let mut count = 0;
+              cookies.Count(&mut count)?;
+              let now = crate::storage::now_ms();
+              for index in 0..count {
+                let cookie = cookies.GetValueAtIndex(index)?;
+                let mut raw_domain = PWSTR::null();
+                cookie.Domain(&mut raw_domain)?;
+                let domain = take_pwstr(raw_domain).to_ascii_lowercase();
+                let host = domain.trim_start_matches('.');
+                if host.is_empty()
+                  || (!allowed_hosts.is_empty()
+                    && !allowed_hosts.iter().any(|allowed| crate::providers::host_matches(host, allowed)))
+                {
+                  continue;
+                }
+                let mut expires = 0.0;
+                let mut session = BOOL::default();
+                cookie.Expires(&mut expires)?;
+                cookie.IsSession(&mut session)?;
+                let max_age_secs = if session.as_bool() {
+                  None
+                } else {
+                  let Some(expiry) = unix_secs_f64_to_ms(expires).filter(|expiry| *expiry > now) else {
+                    continue;
+                  };
+                  Some(((expiry - now) / 1000).clamp(1, 365 * 86_400) as i64)
+                };
+                let mut raw = PWSTR::null();
+                cookie.Name(&mut raw)?;
+                let name = take_pwstr(raw);
+                if name.is_empty() {
+                  continue;
+                }
+                cookie.Value(&mut raw)?;
+                let value = take_pwstr(raw);
+                cookie.Path(&mut raw)?;
+                let path = take_pwstr(raw);
+                let mut secure = BOOL::default();
+                let mut http_only = BOOL::default();
+                let mut same_site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
+                cookie.IsSecure(&mut secure)?;
+                cookie.IsHttpOnly(&mut http_only)?;
+                cookie.SameSite(&mut same_site)?;
+                specs.push(ImportedCookieSpec {
+                  name,
+                  value,
+                  domain,
+                  path: if path.is_empty() { "/".to_string() } else { path },
+                  secure: secure.as_bool(),
+                  http_only: http_only.as_bool(),
+                  same_site: match same_site {
+                    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX => Some("lax".to_string()),
+                    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT => Some("strict".to_string()),
+                    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE => Some("none".to_string()),
+                    _ => None,
+                  },
+                  max_age_secs,
+                });
+              }
+              Ok::<_, windows::core::Error>(specs)
+            })();
+            let _ = completed.send(result.map_err(|error| format!("读取账号 Cookie 失败: {error}")));
+            Ok(())
+          })),
+        )
+      })();
+      if let Err(error) = result {
+        let _ = sender.send(Err(format!("读取账号 Cookie 失败: {error}")));
+      }
+    })
+    .map_err(|error| format!("访问 Windows WebView2 失败: {error}"))?;
+  tokio::time::timeout(std::time::Duration::from_secs(12), receiver.recv())
+    .await
+    .map_err(|_| "读取账号 Cookie 超时".to_string())?
+    .ok_or_else(|| "读取账号 Cookie 中断".to_string())?
 }
 
 #[cfg_attr(not(mobile), allow(dead_code))]
@@ -3823,5 +4158,102 @@ mod tests {
     assert_eq!(p_post.code.as_deref(), Some("c_456"));
     assert_eq!(p_post.nonce.as_deref(), Some("pkce.def"));
     assert_eq!(p_post.region.as_deref(), Some("eu"));
+  }
+  #[test]
+  fn parse_imported_cookies_scope_expiry_and_netscape_edges() {
+    let allowed = vec!["muse.ai".to_string()];
+    let now = 1_700_000_000i64;
+    // hostOnly 标注压过前导点；expirationDate=0/负数是会话不丢弃；
+    // SameSite=None/no_restriction 强制 Secure。
+    let parsed = parse_imported_cookies(
+      r#"[
+        {"name":"a","value":"1","domain":".muse.ai","hostOnly":true,"expirationDate":0},
+        {"name":"b","value":"2","domain":"muse.ai","hostOnly":false,"expirationDate":-5},
+        {"name":"c","value":"3","domain":"muse.ai","secure":false,"sameSite":"no_restriction","expirationDate":1700086400},
+        {"name":"d","value":"4","domain":".muse.ai","expirationDate":1700086400}
+      ]"#,
+      "muse.ai",
+      &allowed,
+      now,
+    )
+    .unwrap();
+    assert_eq!(parsed[0].domain, "muse.ai");
+    assert_eq!(parsed[0].max_age_secs, None);
+    assert_eq!(parsed[1].domain, ".muse.ai");
+    assert_eq!(parsed[1].max_age_secs, None);
+    assert_eq!(parsed[2].same_site.as_deref(), Some("none"));
+    assert!(parsed[2].secure);
+    assert_eq!(parsed[3].domain, ".muse.ai");
+
+    // Netscape：前导空格、空值行尾 tab（最后一行也算）、FALSE 去点。
+    let netscape = format!(
+      "  .muse.ai\tFALSE\t/\tTRUE\t{}\ta\t1\n.muse.ai\tTRUE\t/\tTRUE\t{}\tempty\t",
+      now + 3600,
+      now + 3600
+    );
+    let parsed = parse_imported_cookies(&netscape, "muse.ai", &allowed, now).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].domain, "muse.ai");
+    assert_eq!(parsed[1].name, "empty");
+    assert_eq!(parsed[1].value, "");
+    assert_eq!(parsed[1].domain, ".muse.ai");
+
+    // 中文开头不 panic（旧字节切片 s[..7] 会炸），有效段照常解析。
+    let parsed = parse_imported_cookies("备注说明文字; sess=abc", "muse.ai", &allowed, now).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "sess");
+  }
+
+  #[test]
+  fn verify_written_cookie_specs_catches_missing_and_mismatch() {
+    let spec = |name: &str, value: &str| ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: "muse.ai".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: Some("lax".to_string()),
+      max_age_secs: Some(3600),
+    };
+    let expected = vec![spec("a", "1"), spec("b", "2")];
+    let mut written = expected.clone();
+    written[0].max_age_secs = Some(3590); // 读写间隔内
+    assert!(verify_written_cookie_specs(&expected, &written).is_ok());
+    // 缺失
+    let err = verify_written_cookie_specs(&expected, &written[..1]).unwrap_err();
+    assert!(err.contains("缺失 1"), "{err}");
+    assert!(!err.contains('2') || err.contains("不一致 0"), "错误不带值: {err}");
+    // 作用域不同算缺失，不拿 domain 份冒充 host-only
+    let mut wrong_scope = written.clone();
+    wrong_scope[1].domain = ".muse.ai".to_string();
+    assert!(verify_written_cookie_specs(&expected, &wrong_scope)
+      .unwrap_err()
+      .contains("缺失 1"));
+    // 值/属性/过期不一致
+    for mutate in [
+      (|w: &mut Vec<ImportedCookieSpec>| w[0].value = "x".to_string()) as fn(&mut Vec<ImportedCookieSpec>),
+      |w| w[0].http_only = false,
+      |w| w[0].same_site = Some("strict".to_string()),
+      |w| w[0].max_age_secs = Some(60),
+      |w| w[0].max_age_secs = None,
+    ] {
+      let mut w = written.clone();
+      mutate(&mut w);
+      assert!(verify_written_cookie_specs(&expected, &w)
+        .unwrap_err()
+        .contains("不一致 1"));
+    }
+    // 写入前规范化
+    let mut raw = spec("a", "1");
+    raw.domain = " .MUSE.AI ".to_string();
+    raw.path = String::new();
+    raw.secure = false;
+    raw.same_site = Some("no_restriction".to_string());
+    let normalized = normalize_cookie_specs_for_write(&[raw]);
+    assert_eq!(normalized[0].domain, ".muse.ai");
+    assert_eq!(normalized[0].path, "/");
+    assert!(normalized[0].secure);
+    assert_eq!(normalized[0].same_site.as_deref(), Some("none"));
   }
 }

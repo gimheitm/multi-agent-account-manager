@@ -52,8 +52,6 @@ const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
-const MAX_WARM_DESKTOP_VIEWS: usize = 10;
-#[cfg(desktop)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
 const MAX_CONCURRENT_PREWARMS: usize = 2;
@@ -1708,7 +1706,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                   markAuthOk();
                 }
               }
-              if (!skipBodyClone && !ct.includes('event-stream') && !ct.includes('ndjson') && (ct.includes('json') || ct.includes('text'))) {
+              if (!skipBodyClone && !ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
                 res.clone().text().then(inspectText).catch(() => {});
               }
               if (reqUrl.includes('/api/chat') || reqUrl.includes('/api/messages')) {
@@ -7316,6 +7314,15 @@ impl SessionManager {
     }
   }
 
+  /// 设置里的保活上限（2–24，迁移后默认 10）：冷页淘汰、后台/
+  /// 链式预热、悬停、群聊建页共用这一个数，不再有写死闸门。
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  fn effective_max_warm_views(settings: &AppSettings) -> usize {
+    usize::from(normalize_max_warm_desktop_views(
+      settings.max_warm_desktop_views,
+    ))
+  }
+
   #[cfg(desktop)]
   fn evict_warm_pool_if_needed(
     app: &AppHandle,
@@ -7329,8 +7336,11 @@ impl SessionManager {
       let victim_key = locked
         .warm_pool
         .iter()
-        .filter(|(k, _)| {
-          Some(*k) != protect
+        .filter(|(k, entry)| {
+          // 当前号 / 群聊在飞 / 待授权 / 还没 paint_ready 的页不淘汰：
+          // 满额且全受保护时宁可暂时超额或建页失败，不杀加载中的页。
+          entry.paint_ready
+            && Some(*k) != protect
             && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
             && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
             && !needs_auth_members.contains(*k)
@@ -7351,28 +7361,36 @@ impl SessionManager {
     let now = now_ms();
     let snap_opt = {
       let mut locked = self.inner.lock().await;
+      // 先执行保活上限本身：调小上限后下一轮（30 秒内）就收超额的
+      // 非保护页，不等它们闲置超时；idle=0「不自动回收」只关闲置
+      // 回收，不让池子无限超上限。
+      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+      let pool_before = locked.warm_pool.len();
+      Self::evict_warm_pool_if_needed(app, &mut locked, None, max_warm);
+      let cap_closed_any = locked.warm_pool.len() != pool_before;
       // 设置里 idle=0 的文案是「不自动回收」；旧代码无守卫，idle_ms=0 让所有
       // 后台页都算闲置、下一轮回收直接清掉（上游 v0.6.0 守卫）。
       if locked.store.settings.idle_reclaim_mins == 0 {
+        if cap_closed_any {
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+        }
         return;
       }
       let needs_auth_members = Self::group_needs_auth_members(&locked);
       let in_group = locked.active_group_id.is_some();
       let idle_reclaim_ms = u64::from(locked.store.settings.idle_reclaim_mins) * 60 * 1000;
       // 桌面端多账号切换要秒开：保留最近用过的 N 个 warm webview
-      // （N 来自设置 maxWarmDesktopViews，默认 6），仍受
-      // MAX_WARM_DESKTOP_VIEWS（10）硬上限约束。群聊中至少留一半
-      // (max_warm/2).clamp(2,6)，免得闲置成员全回收、下一轮全冷启动；
-      // 非群聊保留 hybrid 的满额逻辑。
+      // （N 就是设置上限，2–24，默认 10，与建页闸门同一个数）。
+      // 群聊中留一半（至少 2），免得闲置成员全回收、下一轮全冷
+      // 启动；非群聊保留 hybrid 的满额逻辑。
       // 旧实现两个 bug：last_used 只在切入时记（停留超 idle 一切走就
       // 算闲置，hide_foreground_slot 已改为离开时记）；预热页
       // last_used=0 被候选过滤保护、占满池子，刚切走的号成唯一候选
       // 必被回收。现在选择逻辑见 select_idle_reclaim_victims。
-      let max_warm = usize::from(normalize_max_warm_desktop_views(
-        locked.store.settings.max_warm_desktop_views,
-      ));
       let keep_recent = if in_group {
-        (max_warm / 2).clamp(2, 6)
+        (max_warm / 2).max(2)
       } else {
         max_warm
       };
@@ -7406,7 +7424,7 @@ impl SessionManager {
         locked.store.settings.isolate_same_proxy_keep_alive,
         active_external_group.as_deref(),
       );
-      let mut closed_any = false;
+      let mut closed_any = cap_closed_any;
       for victim in victims {
         if let Some(entry) = locked.warm_pool.remove(&victim) {
           Self::close_warm_entry(app, entry);
@@ -8826,10 +8844,9 @@ impl SessionManager {
     }
     #[cfg(windows)]
     {
-      let urls = Self::collect_provider_cookie_urls(&spec);
       drop(locked);
       let specs_res = self
-        .read_windows_cookie_specs_for_hosts(app, &key, spec.allowed_hosts.clone(), urls)
+        .read_windows_cookie_specs_for_hosts(app, &key, spec.allowed_hosts.clone())
         .await;
       let summary_res = self.read_windows_cookies_for_url(app, &key, url).await;
       let specs = specs_res?;
@@ -9053,7 +9070,6 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
     allowed_hosts: Vec<String>,
-    urls: Vec<Url>,
   ) -> Result<Vec<platform::ImportedCookieSpec>, String> {
     let Some((profile_dir, uuid, webview, permit)) = self
       .resolve_or_create_windows_cookie_webview(app, key, "sync-cookie")
@@ -9062,91 +9078,11 @@ impl SessionManager {
       return Ok(Vec::new());
     };
 
+    // 原生全量读：错误直接上抛（旧实现 cookies() 失败静默降级逐
+    // URL、再失败当没有 Cookie）。临时页并发 2 与约 12 秒超时不变。
     let result = async {
       platform::verify_desktop_profile_binding(&webview, uuid, &profile_dir).await?;
-      let wv_clone = webview.clone();
-      let task = tauri::async_runtime::spawn_blocking(move || {
-        let current_ms = now_ms();
-        let mut out = Vec::new();
-        let mut seen: HashSet<(String, String, String)> = HashSet::new();
-        let map_same_site = |ss: Option<tauri::webview::cookie::SameSite>| -> Option<String> {
-          match ss {
-            Some(tauri::webview::cookie::SameSite::Lax) => Some("lax".to_string()),
-            Some(tauri::webview::cookie::SameSite::Strict) => Some("strict".to_string()),
-            Some(tauri::webview::cookie::SameSite::None) => Some("none".to_string()),
-            None => None,
-          }
-        };
-        let mut push_win_cookie = |cookie: &tauri::webview::Cookie<'_>, fallback_host: &str| {
-          let max_age_secs = match cookie.expires_datetime() {
-            None => None,
-            Some(dt) => match platform::unix_secs_i64_to_ms(dt.unix_timestamp()) {
-              Some(exp) if exp > current_ms => {
-                Some(((exp.saturating_sub(current_ms)) / 1000).clamp(1, 365 * 86_400) as i64)
-              }
-              _ => return,
-            },
-          };
-          let name = cookie.name().to_string();
-          if name.is_empty() {
-            return;
-          }
-          let domain = cookie
-            .domain()
-            .map(|d| d.trim().to_ascii_lowercase())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| fallback_host.to_string());
-          let bare_domain = domain.trim_start_matches('.');
-          if bare_domain.is_empty()
-            || (!allowed_hosts.is_empty()
-              && !allowed_hosts
-                .iter()
-                .any(|allowed| crate::providers::host_matches(bare_domain, allowed)))
-          {
-            return;
-          }
-          let path = cookie
-            .path()
-            .map(|p| p.to_string())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "/".to_string());
-          let dedup_key = (domain.clone(), path.clone(), name.clone());
-          if !seen.insert(dedup_key) {
-            return;
-          }
-          out.push(platform::ImportedCookieSpec {
-            name,
-            value: cookie.value().to_string(),
-            domain,
-            path,
-            secure: cookie.secure().unwrap_or(true),
-            http_only: cookie.http_only().unwrap_or(false),
-            same_site: map_same_site(cookie.same_site()),
-            max_age_secs,
-          });
-        };
-
-        if let Ok(all_cookies) = wv_clone.cookies() {
-          for cookie in &all_cookies {
-            push_win_cookie(cookie, "");
-          }
-        } else {
-          for url in urls {
-            let Ok(cookies) = wv_clone.cookies_for_url(url.clone()) else {
-              continue;
-            };
-            let fallback_host = url.host_str().unwrap_or("").to_ascii_lowercase();
-            for cookie in &cookies {
-              push_win_cookie(cookie, &fallback_host);
-            }
-          }
-        }
-        Ok::<Vec<platform::ImportedCookieSpec>, String>(out)
-      });
-      tokio::time::timeout(std::time::Duration::from_secs(12), task)
-        .await
-        .map_err(|_| "读取账号 Cookie 超时".to_string())?
-        .map_err(|_| "读取账号 Cookie 中断".to_string())?
+      platform::read_windows_cookie_specs(&webview, allowed_hosts).await
     }
     .await;
 
@@ -9178,6 +9114,7 @@ impl SessionManager {
     {
       let _ = url;
       let parsed_uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
+      #[cfg(not(windows))]
       let tauri_cookies = specs
         .iter()
         .map(platform::imported_cookie_to_tauri)
@@ -9237,6 +9174,11 @@ impl SessionManager {
 
       let apply_res: Result<Option<platform::CookieExpirySummary>, String> = async {
         platform::verify_desktop_profile_binding(&wv, parsed_uuid, profile_dir).await?;
+        // Windows 走原生 CookieManager：删相反作用域旧 Cookie、
+        // 保留属性、写后回读核对；失败明确报错，调用方不更新登录态。
+        #[cfg(windows)]
+        platform::write_windows_cookie_specs(&wv, specs).await?;
+        #[cfg(not(windows))]
         for cookie in tauri_cookies {
           wv.set_cookie(cookie)
             .map_err(|err| format!("写入 Cookie 失败: {err}"))?;
@@ -9245,7 +9187,6 @@ impl SessionManager {
         #[cfg(windows)]
         {
           if created_temp {
-            let _ = wv.cookies();
             if let Ok((_, summary)) = Self::read_windows_webview_cookies(wv.clone(), url.clone()).await
             {
               return Ok(Some(summary));
@@ -12141,7 +12082,7 @@ impl SessionManager {
 
     let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
 
-    let (snap, warm_labels, became_unisolated, next_account_hotkeys) = {
+    let (snap, warm_labels, became_unisolated, warm_limit_increased, next_account_hotkeys) = {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
@@ -12217,6 +12158,8 @@ impl SessionManager {
         Self::snapshot_from_locked(&locked),
         labels,
         previous.isolate_same_proxy_keep_alive && !next_isolate,
+        // 调大上限立刻补一轮预热链；调小不硬关当前页，下一轮回收收超额。
+        next_warm > normalize_max_warm_desktop_views(previous.max_warm_desktop_views),
         next_account_hotkeys,
       )
     };
@@ -12233,7 +12176,7 @@ impl SessionManager {
           let _ = wv.eval(&sync_js);
         }
       }
-      if became_unisolated {
+      if became_unisolated || warm_limit_increased {
         let mgr_prewarm = Arc::clone(self);
         let app_prewarm = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -12242,7 +12185,7 @@ impl SessionManager {
       }
     }
     #[cfg(not(desktop))]
-    let _ = (warm_labels, became_unisolated, next_account_hotkeys);
+    let _ = (warm_labels, became_unisolated, warm_limit_increased, next_account_hotkeys);
 
     Ok(snap)
   }
@@ -12537,7 +12480,7 @@ impl SessionManager {
     }
   }
 
-  #[cfg_attr(target_os = "macos", allow(dead_code))]
+  #[cfg_attr(not(mobile), allow(dead_code))]
   fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
@@ -12748,17 +12691,14 @@ impl SessionManager {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         };
-        let urls = Self::collect_provider_cookie_urls(&spec);
-        if let Ok(list) = self
-          .read_windows_cookie_specs_for_hosts(
-            app,
-            &key,
-            spec.allowed_hosts.clone(),
-            urls,
-          )
+        match self
+          .read_windows_cookie_specs_for_hosts(app, &key, spec.allowed_hosts.clone())
           .await
         {
-          cookie_specs = list;
+          Ok(list) => cookie_specs = list,
+          // 单账号读失败不拖垮整包同步（缺 Cookie 的合并不会删对方
+          // 的），但留痕，不再静默当没有。只记平台与错误，不记值。
+          Err(err) => eprintln!("[sync-cookie-export] {:?}: {}", key.provider_id, err),
         }
       }
 
@@ -12840,6 +12780,8 @@ impl SessionManager {
     // 本次合并里代理状态真变了的已有账号：合并锁内关掉旧 warm（旧 WebView 还在用旧代理），
     // 结尾若是活动账号再 reload 重开。
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
+    // 同步关掉过非活动页（含再平衡换节点关的）：结尾补一次预热链。
+    let mut sync_closed_nonactive = false;
 
     // 远端各账号的登录态时间，Cookie 合并门控用（旧包无此字段为 0）。
     let incoming_auth_updated: HashMap<String, u64> = payload
@@ -13252,6 +13194,13 @@ impl SessionManager {
       for key in &proxy_changed_keys {
         locked.prewarm_failed.remove(key);
         if let Some(entry) = locked.warm_pool.remove(key) {
+          if locked
+            .active_slot
+            .as_ref()
+            .is_none_or(|slot| &slot.account_key != key)
+          {
+            sync_closed_nonactive = true;
+          }
           Self::close_warm_entry(app, entry);
         }
       }
@@ -13272,7 +13221,11 @@ impl SessionManager {
             crate::proxy_bridge::remove_account_route(&Self::account_route_key(acc));
           }
         }
-        let _ = Self::rebalance_locked(app, &mut locked, false);
+        // 再平衡真变了可能已关掉换节点的非活动热页；多触发一次
+        // 预热链无害（闸门都在链里），漏掉则池子一直缺口。
+        if Self::rebalance_locked(app, &mut locked, false).unwrap_or(false) {
+          sync_closed_nonactive = true;
+        }
       }
       // 同步可能删群/挤出旧消息，也可能带来只有元数据的附件：
       // 维护一遍缓存（清无引用、刷新存在集），本体不随同步来。
@@ -13394,8 +13347,19 @@ impl SessionManager {
         }
       }
     }
+    #[cfg(desktop)]
+    if sync_closed_nonactive || added_accounts > 0 {
+      // 结尾只触发一次：链式预热自己会接着补（并发/上限/隔离/
+      // 失败闸都在链里），同步不回环、不逐账号重复触发。群聊
+      // 开着时链本身会跳过，不抢成员页。
+      let mgr_prewarm = Arc::clone(self);
+      let app_prewarm = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr_prewarm.prewarm_next_cold_account(&app_prewarm).await;
+      });
+    }
     #[cfg(not(desktop))]
-    let _ = &proxy_changed_keys;
+    let _ = (&proxy_changed_keys, sync_closed_nonactive);
 
     let final_snap = self.get_snapshot().await;
 
@@ -16120,7 +16084,8 @@ impl SessionManager {
           page_error_retry_seq: 0,
         },
       );
-      Self::evict_warm_pool_if_needed(app, &mut locked, Some(&key), MAX_WARM_DESKTOP_VIEWS);
+      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+      Self::evict_warm_pool_if_needed(app, &mut locked, Some(&key), max_warm);
       Self::apply_desktop_layout_locked(app, &locked);
       Self::snapshot_from_locked(&locked)
     };
@@ -16494,15 +16459,16 @@ impl SessionManager {
       {
         return Ok(());
       }
-      if allow_evict_for_group && locked.warm_pool.len() >= MAX_WARM_DESKTOP_VIEWS {
+      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+      if allow_evict_for_group && locked.warm_pool.len() >= max_warm {
         Self::evict_warm_pool_if_needed(
           app,
           &mut locked,
           Some(&key),
-          MAX_WARM_DESKTOP_VIEWS.saturating_sub(1),
+          max_warm.saturating_sub(1),
         );
       }
-      if locked.warm_pool.len() >= MAX_WARM_DESKTOP_VIEWS {
+      if locked.warm_pool.len() >= max_warm {
         return if allow_evict_for_group {
           Err("后台常驻窗口数已达上限，请减少当前群聊或活跃会话后重试".to_string())
         } else {
@@ -16525,9 +16491,10 @@ impl SessionManager {
 
     {
       let mut locked = self.inner.lock().await;
+      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
       if locked.warm_pool.contains_key(&key)
         || locked.store.pending_cleanup.contains(&key)
-        || locked.warm_pool.len() >= MAX_WARM_DESKTOP_VIEWS
+        || locked.warm_pool.len() >= max_warm
         || (!allow_evict_for_group
           && locked.store.settings.isolate_same_proxy_keep_alive
           && Self::has_warm_proxy_conflict(&locked, &key))
@@ -16591,8 +16558,10 @@ impl SessionManager {
     Ok(())
   }
 
-  /// 悬停预热指定冷账号（v0.6.0 形态 + 并发闸/失败记录）。尊重现有
-  /// 硬上限与同代理隔离，不抢焦点；隔离开着且同组时静默跳过。
+  /// 悬停预热指定冷账号：用户意图优先，不受后台预热并发闸与
+  /// 「群聊开着」闸限制（后台链式预热仍受两闸）。仍守设置上限、
+  /// 同代理隔离与失败记录——死节点/加载失败过的号不因每次悬停
+  /// 反复重试；满额淘汰遵守当前/在飞/待授权/未就绪保护。
   pub async fn prewarm_account(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -16621,12 +16590,9 @@ impl SessionManager {
       let key = AccountKey { provider_id, uuid };
       let acc_opt = {
         let mut locked = self.inner.lock().await;
-        let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
         if locked.warm_pool.contains_key(&key)
           || locked.store.pending_cleanup.contains(&key)
           || locked.prewarm_failed.contains(&key)
-          || locked.active_group_id.is_some()
-          || in_flight >= MAX_CONCURRENT_PREWARMS
           || (locked.store.settings.isolate_same_proxy_keep_alive
             && Self::has_warm_proxy_conflict(&locked, &key))
         {
@@ -16645,15 +16611,16 @@ impl SessionManager {
         else {
           return Ok(());
         };
-        if locked.warm_pool.len() >= MAX_WARM_DESKTOP_VIEWS {
+        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+        if locked.warm_pool.len() >= max_warm {
           Self::evict_warm_pool_if_needed(
             app,
             &mut locked,
             Some(&key),
-            MAX_WARM_DESKTOP_VIEWS.saturating_sub(1),
+            max_warm.saturating_sub(1),
           );
         }
-        if locked.warm_pool.len() >= MAX_WARM_DESKTOP_VIEWS {
+        if locked.warm_pool.len() >= max_warm {
           return Ok(());
         }
         Some(acc)
@@ -16687,8 +16654,9 @@ impl SessionManager {
       let next_cold = {
         let locked = mgr.inner.lock().await;
         let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
+        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
         if locked.active_group_id.is_some()
-          || locked.warm_pool.len() >= MAX_WARM_DESKTOP_VIEWS
+          || locked.warm_pool.len() >= max_warm
           || in_flight >= MAX_CONCURRENT_PREWARMS
         {
           None
@@ -18361,6 +18329,9 @@ impl SessionManager {
         .map(|(_, summary)| summary);
 
       if let Ok(summary) = summary_res {
+        // 刚真读过页面 Cookie：协议侧 5 分钟缓存失效，下一次协议
+        // 请求重读，不拿检查前的旧登录态继续用。
+        self.invalidate_windows_protocol_cookie_cache(&key);
         self.apply_cookie_expiry_summary(app, &key, summary).await;
       }
     }
@@ -20768,7 +20739,10 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
   ) -> Result<(tauri::Webview, u64), String> {
-    let account_to_start = {
+    // 等的是某一个具体实例：条目消失/换代/被关/被丢弃时这个实例
+    // 永远不会就绪，立刻失败，不再干等 200×250ms。协议优先、
+    // sent-unconfirmed 与账号锁都在调用方，这里只管网页页就绪。
+    let (account_to_start, mut expected_vid) = {
       let mut locked = self.inner.lock().await;
       if let Some(entry) = locked.warm_pool.get_mut(key) {
         if entry.paint_ready {
@@ -20778,8 +20752,9 @@ impl SessionManager {
           if let Some(wv) = app.get_webview(&label) {
             return Ok((wv, vid));
           }
+          return Err("成员页面已关闭，请重试".to_string());
         }
-        None
+        (None, Some(entry.view_instance_id))
       } else {
         let Some(acc) = locked
           .store
@@ -20793,7 +20768,7 @@ impl SessionManager {
         if acc.auth_state == AuthState::LoggedOut {
           return Err("该账号当前处于未登录状态，请先前往登录".to_string());
         }
-        Some(acc)
+        (Some(acc), None)
       }
     };
 
@@ -20801,7 +20776,19 @@ impl SessionManager {
       self
         .prewarm_desktop_account_with_limit(app, acc, true)
         .await?;
+      // 建页第二道闸（上限/隔离/账号已删）可能静默跳过：没条目就
+      // 直接失败，不进轮询干等。
+      let locked = self.inner.lock().await;
+      match locked.warm_pool.get(key) {
+        Some(entry) => expected_vid = Some(entry.view_instance_id),
+        None => {
+          return Err(
+            "成员页面未能启动（后台窗口已满或账号状态已变化），请稍后重试".to_string(),
+          )
+        }
+      }
     }
+    let expected_vid = expected_vid.expect("warm entry instance captured above");
 
     for _ in 0..200 {
       {
@@ -20817,15 +20804,22 @@ impl SessionManager {
         if acc.auth_state == AuthState::LoggedOut {
           return Err("该账号未登录或会话已失效，请前往原生页面重新登录".to_string());
         }
-        if let Some(entry) = locked.warm_pool.get_mut(key) {
-          if entry.paint_ready {
-            entry.last_used_ms = now_ms();
-            let vid = entry.view_instance_id;
-            let label = entry.webview_label.clone();
-            if let Some(wv) = app.get_webview(&label) {
-              return Ok((wv, vid));
-            }
-          }
+        let Some(entry) = locked.warm_pool.get_mut(key) else {
+          return Err("成员页面已关闭或加载失败，请重试".to_string());
+        };
+        if entry.view_instance_id != expected_vid {
+          return Err("成员页面已重建，请重试".to_string());
+        }
+        if !entry.alive_flag.load(Ordering::SeqCst) {
+          return Err("成员页面已关闭，请重试".to_string());
+        }
+        if entry.paint_ready {
+          entry.last_used_ms = now_ms();
+          let label = entry.webview_label.clone();
+          return app
+            .get_webview(&label)
+            .map(|wv| (wv, expected_vid))
+            .ok_or_else(|| "成员页面已关闭，请重试".to_string());
         }
       }
       tokio::time::sleep(std::time::Duration::from_millis(250)).await;

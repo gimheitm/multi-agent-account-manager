@@ -3536,7 +3536,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <label class="modal-desc" for="modal-max-warm-input">后台保活窗口上限</label>
             </div>
             <input id="modal-max-warm-input" class="modal-input" type="number" min="2" max="24" step="1" value="${escapeHtml(String(modal.maxWarmDesktopViews))}" ${saving ? "disabled" : ""} />
-            <div class="modal-hint">同时保留在后台的网页实例数（2–24）。常用账号多可调大；调大将增加内存占用。</div>
+            <div class="modal-hint">同时保留的网页实例上限（2–24，默认 10），后台预热、悬停与群聊建页共用。调大立即补预热、增加内存占用；调小在下一轮回收超额的后台页。</div>
           </div>
           <div class="setting-field">
             <div class="setting-field-head">
@@ -8823,7 +8823,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       isolateSameProxyKeepAlive: state.settings.isolateSameProxyKeepAlive ?? true,
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
-      maxWarmDesktopViews: state.settings.maxWarmDesktopViews ?? 6,
+      maxWarmDesktopViews: state.settings.maxWarmDesktopViews ?? 10,
       idleReclaimMins: state.settings.idleReclaimMins ?? 10,
       accountHotkeysEnabled: state.settings.accountHotkeysEnabled ?? true,
       bridgeEnabled: bridge?.enabled ?? false,
@@ -10911,7 +10911,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
       modal.maxWarmDesktopViews = Number.isFinite(parsed)
         ? Math.min(24, Math.max(2, parsed))
-        : 6;
+        : 10;
     }
   });
   document.querySelector<HTMLInputElement>("#modal-idle-reclaim-input")?.addEventListener("input", (ev) => {

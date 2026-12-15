@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -17,7 +17,33 @@ struct BridgeEntry {
   local_url: url::Url,
   shutdown: Option<tokio::sync::oneshot::Sender<()>>,
   last_used_ms: Arc<AtomicU64>,
+  alive: Arc<AtomicBool>,
 }
+
+/// accept 的瞬时错误：连接在被接走前就断了、或系统资源一时吃紧，
+/// 监听本身没坏——旧实现一错就退出任务，缓存却留着死端口，之后
+/// 每次 resolve 都把死端口发出去。上游的资源类错误码是 Unix 的
+/// （EMFILE 24 / ENFILE 23 / ENOBUFS 55 / ENOMEM 12），Windows 上
+/// 根本不会出现；这里按 WSA 码适配：WSAEMFILE 10024（套接字太多）、
+/// WSAENOBUFS 10055（缓冲区不足）。WouldBlock/Interrupted/
+/// ConnectionAborted/ConnectionReset/TimedOut 在 Windows 上分别由
+/// WSAEWOULDBLOCK 10035 / WSAEINTR 10004 / WSAECONNABORTED 10053 /
+/// WSAECONNRESET 10054 / WSAETIMEDOUT 10060 映射，ErrorKind 已覆盖。
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+  matches!(
+    err.kind(),
+    std::io::ErrorKind::WouldBlock
+      | std::io::ErrorKind::Interrupted
+      | std::io::ErrorKind::ConnectionAborted
+      | std::io::ErrorKind::ConnectionReset
+      | std::io::ErrorKind::TimedOut
+      | std::io::ErrorKind::OutOfMemory
+  ) || matches!(err.raw_os_error(), Some(10_024 | 10_055))
+}
+
+/// 连续瞬时错误重试上限：成功一次清零；连错到上限说明不是瞬时
+/// 问题，退出任务并置 alive=false，下次 resolve 删缓存重建。
+const MAX_CONSECUTIVE_ACCEPT_ERRS: u32 = 32;
 
 static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, BridgeEntry>>> = OnceLock::new();
 
@@ -36,6 +62,7 @@ struct PoolListenerEntry {
   local_url: url::Url,
   state: Arc<RwLock<PoolRouteState>>,
   shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+  alive: Arc<AtomicBool>,
 }
 static POOL_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, PoolListenerEntry>>> = OnceLock::new();
 
@@ -101,6 +128,15 @@ pub fn resolve_pool_http_proxy(
   let map = POOL_ACCOUNT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理池路由锁异常".to_string())?;
   let obs_acct = crate::page_obs::acct_for_route_key(account_key);
+  if guard
+    .get(account_key)
+    .is_some_and(|entry| !entry.alive.load(Ordering::Acquire))
+  {
+    // 监听任务已退出：删死缓存，下面重建新端口。已打开的 WebView2
+    // 仍绑着旧端口（代理在建页时定死），要等它重开/重载才走新桥；
+    // 这里不硬刷任何页面。
+    guard.remove(account_key);
+  }
   if let Some(entry) = guard.get(account_key) {
     let url_clone = entry.local_url.clone();
     let pid = pool_id.to_string();
@@ -150,23 +186,40 @@ pub fn resolve_pool_http_proxy(
   let state_for_task = Arc::clone(&state_arc);
   let route_key_for_task: Arc<str> = Arc::from(account_key);
   let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let alive = Arc::new(AtomicBool::new(true));
+  let alive_for_task = Arc::clone(&alive);
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
+      alive_for_task.store(false, Ordering::Release);
       return;
     };
+    let mut consecutive_errs: u32 = 0;
     loop {
       tokio::select! {
         _ = &mut shutdown_rx => break,
         accepted = listener.accept() => {
-          let Ok((stream, _)) = accepted else { break };
-          let st = Arc::clone(&state_for_task);
-          let route_key = Arc::clone(&route_key_for_task);
-          tauri::async_runtime::spawn(async move {
-            let _ = handle_pool_client(stream, st, route_key).await;
-          });
+          match accepted {
+            Ok((stream, _)) => {
+              consecutive_errs = 0;
+              let st = Arc::clone(&state_for_task);
+              let route_key = Arc::clone(&route_key_for_task);
+              tauri::async_runtime::spawn(async move {
+                let _ = handle_pool_client(stream, st, route_key).await;
+              });
+            }
+            Err(err)
+              if is_transient_accept_error(&err)
+                && consecutive_errs < MAX_CONSECUTIVE_ACCEPT_ERRS =>
+            {
+              consecutive_errs += 1;
+              tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => break,
+          }
         }
       }
     }
+    alive_for_task.store(false, Ordering::Release);
   });
 
   guard.insert(
@@ -175,6 +228,7 @@ pub fn resolve_pool_http_proxy(
       local_url: local_url.clone(),
       state: state_arc,
       shutdown: Some(shutdown_tx),
+      alive,
     },
   );
   Ok(local_url)
@@ -260,6 +314,13 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   let key = upstream.as_str().to_string();
   let map = BRIDGE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理桥接缓存锁异常".to_string())?;
+  if guard
+    .get(&key)
+    .is_some_and(|existing| !existing.alive.load(Ordering::Acquire))
+  {
+    // 同池路由：死桥删缓存重建；已打开页仍绑旧端口，重开才换新。
+    guard.remove(&key);
+  }
   if let Some(existing) = guard.get(&key) {
     existing
       .last_used_ms
@@ -297,23 +358,40 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   let last_used_ms = Arc::new(AtomicU64::new(crate::storage::now_ms()));
   let last_used_task = Arc::clone(&last_used_ms);
   let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let alive = Arc::new(AtomicBool::new(true));
+  let alive_for_task = Arc::clone(&alive);
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
+      alive_for_task.store(false, Ordering::Release);
       return;
     };
+    let mut consecutive_errs: u32 = 0;
     loop {
       tokio::select! {
         _ = &mut shutdown_rx => break,
         accepted = listener.accept() => {
-          let Ok((stream, _)) = accepted else { break };
-          last_used_task.store(crate::storage::now_ms(), Ordering::Relaxed);
-          let upstream_clone = upstream_owned.clone();
-          tauri::async_runtime::spawn(async move {
-            let _ = handle_client(stream, upstream_clone).await;
-          });
+          match accepted {
+            Ok((stream, _)) => {
+              consecutive_errs = 0;
+              last_used_task.store(crate::storage::now_ms(), Ordering::Relaxed);
+              let upstream_clone = upstream_owned.clone();
+              tauri::async_runtime::spawn(async move {
+                let _ = handle_client(stream, upstream_clone).await;
+              });
+            }
+            Err(err)
+              if is_transient_accept_error(&err)
+                && consecutive_errs < MAX_CONSECUTIVE_ACCEPT_ERRS =>
+            {
+              consecutive_errs += 1;
+              tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => break,
+          }
         }
       }
     }
+    alive_for_task.store(false, Ordering::Release);
   });
 
   guard.insert(
@@ -322,6 +400,7 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
       local_url: local_url.clone(),
       shutdown: Some(shutdown_tx),
       last_used_ms,
+      alive,
     },
   );
   Ok(local_url)
@@ -974,5 +1053,37 @@ mod tests {
       .unwrap();
     let (fail_resp, fail_end) = read_http_head(&mut blocked_stream).await.unwrap();
     assert!(std::str::from_utf8(&fail_resp[..fail_end]).unwrap().contains("502"));
+  }
+  #[test]
+  fn transient_accept_error_classification_is_windows_adapted() {
+    use std::io::{Error, ErrorKind};
+    for kind in [
+      ErrorKind::WouldBlock,
+      ErrorKind::Interrupted,
+      ErrorKind::ConnectionAborted,
+      ErrorKind::ConnectionReset,
+      ErrorKind::TimedOut,
+      ErrorKind::OutOfMemory,
+    ] {
+      assert!(is_transient_accept_error(&Error::from(kind)), "{kind:?}");
+    }
+    // WSAEMFILE / WSAENOBUFS：Windows 上 ErrorKind 不保证覆盖，按码认。
+    for code in [10_024, 10_055] {
+      assert!(is_transient_accept_error(&Error::from_raw_os_error(code)));
+    }
+    for kind in [
+      ErrorKind::PermissionDenied,
+      ErrorKind::AddrInUse,
+      ErrorKind::InvalidInput,
+      ErrorKind::NotFound,
+    ] {
+      assert!(!is_transient_accept_error(&Error::from(kind)), "{kind:?}");
+    }
+    // 上游 Unix 码在 Windows 上是别的含义（24=ERROR_BAD_LENGTH 等），不照抄。
+    #[cfg(windows)]
+    for code in [12, 23, 24, 55, 105] {
+      assert!(!is_transient_accept_error(&Error::from_raw_os_error(code)));
+    }
+    assert_eq!(MAX_CONSECUTIVE_ACCEPT_ERRS, 32);
   }
 }

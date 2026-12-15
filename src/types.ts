@@ -65,6 +65,8 @@ export interface AppSettings {
   enableProtocolTransport?: boolean;
   browserBridge?: BrowserBridgeConfig;
   maxWarmDesktopViews?: number;
+  // 保活上限一次性迁移标记（后端写，前端不改）
+  maxWarmLimitMigrated?: boolean;
   idleReclaimMins?: number;
   accountHotkeysEnabled?: boolean;
   // Muse 页面状态观测日志（本机排查用）；缺省按开启处理
