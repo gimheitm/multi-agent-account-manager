@@ -161,8 +161,18 @@ pub enum HealthState {
   Cooldown,
 }
 
-pub fn health_state(health: &[ProxyNodeHealth], fingerprint: &str, now_ms: u64) -> HealthState {
-  match health.iter().find(|h| h.fingerprint == fingerprint) {
+pub fn health_state(
+  health: &[ProxyNodeHealth],
+  provider_id: &str,
+  fingerprint: &str,
+  now_ms: u64,
+) -> HealthState {
+  // 无 providerId 的旧全局记录不属于任何平台，按未知处理（加载层
+  // 也会丢弃；这里再挡一层，纯逻辑直接喂旧数据也不误用）。
+  match health.iter().find(|h| {
+    h.fingerprint == fingerprint
+      && h.provider_id.as_ref().is_some_and(|p| p.as_str() == provider_id)
+  }) {
     None => HealthState::Unknown,
     Some(h) if h.ok => HealthState::Healthy,
     Some(h) if h.cooldown_until_ms > now_ms => HealthState::Cooldown,
@@ -278,8 +288,13 @@ fn current_node_load(accounts: &[AccountRecord], idx: usize) -> usize {
 /// 自动分配可用性：主节点健康/未知都可（既有语义）；备用必须已
 /// 探测确认健康，未知备用不抢先启用（保存/手动重探会全探，周期
 /// 任务也会探未知节点，确认后再进入分配）。
-fn automatic_node_usable(node: &PoolNode, health: &[ProxyNodeHealth], now_ms: u64) -> bool {
-  let state = health_state(health, &node.fingerprint, now_ms);
+fn automatic_node_usable(
+  node: &PoolNode,
+  provider_id: &str,
+  health: &[ProxyNodeHealth],
+  now_ms: u64,
+) -> bool {
+  let state = health_state(health, provider_id, &node.fingerprint, now_ms);
   if node.backup {
     state == HealthState::Healthy
   } else {
@@ -306,8 +321,8 @@ fn pick_free_node(
           .find(|n| {
             n.backup == backup
               && n.templated == templated
-              && automatic_node_usable(n, health, now_ms)
-              && health_state(health, &n.fingerprint, now_ms) == want
+              && automatic_node_usable(n, provider_id, health, now_ms)
+              && health_state(health, provider_id, &n.fingerprint, now_ms) == want
               && (templated || node_load(accounts, provider_id, &n.fingerprint) == 0)
           })
           .cloned()
@@ -333,7 +348,7 @@ fn pick_shared_node(
     .filter(|(_, n)| {
       !n.templated
         && backup.is_none_or(|want| n.backup == want)
-        && automatic_node_usable(n, health, now_ms)
+        && automatic_node_usable(n, provider_id, health, now_ms)
         && exclude_fingerprint != Some(n.fingerprint.as_str())
     })
     .map(|(i, n)| (i, n, node_load(accounts, provider_id, &n.fingerprint)))
@@ -341,7 +356,9 @@ fn pick_shared_node(
     .collect();
   let healthy: Vec<_> = candidates
     .iter()
-    .filter(|(_, n, _)| health_state(health, &n.fingerprint, now_ms) == HealthState::Healthy)
+    .filter(|(_, n, _)| {
+        health_state(health, provider_id, &n.fingerprint, now_ms) == HealthState::Healthy
+      })
     .copied()
     .collect();
   let pool = if healthy.is_empty() { &candidates } else { &healthy };
@@ -436,8 +453,8 @@ pub fn rebalance_deferring(
   // 2) 已知坏释放（排他与临时共用都释放；同轮 failover/待分配）。
   if release_bad {
     for a in accounts.iter_mut() {
-      if let Some(fp) = &a.proxy_node_fingerprint {
-        if health_state(health, fp, now_ms) == HealthState::Cooldown {
+      if let Some(fp) = a.proxy_node_fingerprint.clone() {
+        if health_state(health, a.provider_id.as_str(), &fp, now_ms) == HealthState::Cooldown {
           clear_assignment(a);
         }
       }
@@ -892,12 +909,17 @@ pub fn share_manually(
       .find_map(|&want| {
         nodes
           .iter()
-          .find(|n| health_state(health, &n.fingerprint, now_ms) == want)
+          .find(|n| {
+            health_state(health, accounts[account_idx].provider_id.as_str(), &n.fingerprint, now_ms)
+              == want
+          })
           .cloned()
       }),
   }
   .ok_or_else(|| "本池没有可共用的可用节点（全部冷却）".to_string())?;
-  if health_state(health, &node.fingerprint, now_ms) == HealthState::Cooldown {
+  if health_state(health, accounts[account_idx].provider_id.as_str(), &node.fingerprint, now_ms)
+    == HealthState::Cooldown
+  {
     return Err("该节点已知不可用（冷却中），不能共用".to_string());
   }
   let key = account_node_key(&accounts[account_idx], &node.fingerprint);
@@ -1234,7 +1256,17 @@ mod tests {
   }
 
   fn health(url: &str, ok: bool, cooldown_until_ms: u64) -> ProxyNodeHealth {
+    health_as(ProviderId::muse(), url, ok, cooldown_until_ms)
+  }
+
+  fn health_as(
+    provider_id: ProviderId,
+    url: &str,
+    ok: bool,
+    cooldown_until_ms: u64,
+  ) -> ProxyNodeHealth {
     ProxyNodeHealth {
+      provider_id: Some(provider_id),
       fingerprint: manual_fingerprint(url),
       ok,
       latency_ms: ok.then_some(50),
@@ -1844,6 +1876,115 @@ mod tests {
       pinned[1].proxy_node_fingerprint.as_deref(),
       Some(manual_fingerprint(N3).as_str())
     );
+  }
+
+  #[test]
+  fn per_platform_health_only_moves_the_bad_platform() {
+    let pools = vec![pool("p", &[N1, N2])];
+    let mut accounts = vec![
+      account("m1", "p"),
+      account_as(ProviderId::hark(), "h1", "p"),
+    ];
+    for a in &mut accounts {
+      a.proxy_pool_node_id = Some(manual_node_id(N1));
+      a.proxy_node_fingerprint = Some(manual_fingerprint(N1));
+      a.proxy_assignment_pinned = true;
+    }
+    // 同一节点 Muse 通、Hark 不通；两号都在用（busy）也只迁 Hark，
+    // Muse 出口和钉住都不动，Hark 钉住清掉。
+    let health = vec![
+      health(N1, true, 0),
+      health(N2, true, 0),
+      health_as(ProviderId::hark(), N1, false, 90_000),
+      health_as(ProviderId::hark(), N2, true, 0),
+    ];
+    let busy: HashSet<usize> = [0, 1].into_iter().collect();
+    rebalance_deferring(&mut accounts, &pools, &health, 5_000, true, &busy);
+    assert_eq!(
+      accounts[0].proxy_node_fingerprint.as_deref(),
+      Some(manual_fingerprint(N1).as_str())
+    );
+    assert!(accounts[0].proxy_assignment_pinned);
+    assert_eq!(
+      accounts[1].proxy_node_fingerprint.as_deref(),
+      Some(manual_fingerprint(N2).as_str())
+    );
+    assert!(!accounts[1].proxy_assignment_pinned);
+  }
+
+  #[test]
+  fn all_bad_for_one_platform_waits_without_touching_the_other() {
+    let pools = vec![pool("p", &[N1, N2])];
+    let mut accounts = vec![
+      account("m1", "p"),
+      account_as(ProviderId::hark(), "h1", "p"),
+    ];
+    let health = vec![
+      health(N1, true, 0),
+      health(N2, true, 0),
+      health_as(ProviderId::hark(), N1, false, 90_000),
+      health_as(ProviderId::hark(), N2, false, 90_000),
+    ];
+    let r = rebalance(&mut accounts, &pools, &health, 5_000, true);
+    assert_eq!((r.assigned, r.waiting), (1, 1));
+    assert!(accounts[0].proxy_pool_node_id.is_some());
+    assert!(accounts[1].proxy_pool_node_id.is_none());
+  }
+
+  #[test]
+  fn backup_activates_only_on_own_platform_health() {
+    let pools = vec![pool_with_backup("p", &[N1], &[N2])];
+    let mut accounts: Vec<_> = (1..=3)
+      .map(|i| account_as(ProviderId::hark(), &format!("h{i}"), "p"))
+      .collect();
+    // 备用只对 Muse 确认健康：Hark 视角未知，不启用，宁可主节点超 2。
+    let muse_only = vec![
+      health_as(ProviderId::hark(), N1, true, 0),
+      health(N2, true, 0),
+    ];
+    rebalance(&mut accounts, &pools, &muse_only, 5_000, true);
+    assert!(accounts.iter().all(|a| {
+      a.proxy_node_fingerprint.as_deref() == Some(manual_fingerprint(N1).as_str())
+    }));
+    // Hark 自己探到备用健康后才启用。
+    let hark_good = vec![
+      health_as(ProviderId::hark(), N1, true, 0),
+      health_as(ProviderId::hark(), N2, true, 0),
+    ];
+    rebalance(&mut accounts, &pools, &hark_good, 6_000, true);
+    assert_eq!(
+      accounts
+        .iter()
+        .filter(|a| a.proxy_node_fingerprint.as_deref() == Some(manual_fingerprint(N2).as_str()))
+        .count(),
+      1
+    );
+  }
+
+  #[test]
+  fn legacy_global_health_is_never_platform_health() {
+    let legacy = |url: &str, ok: bool, cooldown: u64| ProxyNodeHealth {
+      provider_id: None,
+      ..health(url, ok, cooldown)
+    };
+    // 旧全局坏记录不能把任何平台的号迁走，旧全局健康也不能启用备用。
+    assert_eq!(
+      health_state(&[legacy(N1, false, 90_000)], "hark", &manual_fingerprint(N1), 5_000),
+      HealthState::Unknown
+    );
+    let pools = vec![pool_with_backup("p", &[N1], &[N2])];
+    let mut accounts: Vec<_> = (1..=3)
+      .map(|i| account_as(ProviderId::hark(), &format!("h{i}"), "p"))
+      .collect();
+    accounts[0].proxy_pool_node_id = Some(manual_node_id(N1));
+    accounts[0].proxy_node_fingerprint = Some(manual_fingerprint(N1));
+    accounts[0].proxy_assignment_pinned = true;
+    let old = vec![legacy(N1, false, 90_000), legacy(N2, true, 0)];
+    rebalance(&mut accounts, &pools, &old, 5_000, true);
+    assert!(accounts.iter().all(|a| {
+      a.proxy_node_fingerprint.as_deref() == Some(manual_fingerprint(N1).as_str())
+    }));
+    assert!(accounts[0].proxy_assignment_pinned);
   }
 
 }

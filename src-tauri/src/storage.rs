@@ -279,10 +279,15 @@ pub struct ProxyPool {
   pub updated_at_ms: u64,
 }
 
-/// 节点健康（按全局指纹，本机状态，不同步）：冷却到期后周期重探。
+/// 节点健康（按平台 + 全局指纹，本机状态，不同步）：同一节点对
+/// Muse/Hark/Today 分开探测、分开冷却。旧版无 providerId 的全局
+/// generate_204 记录加载时丢弃重探，绝不冒充平台健康；旧版读新
+/// 记录时只是忽略未知字段，不会崩。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyNodeHealth {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub provider_id: Option<ProviderId>,
   pub fingerprint: String,
   #[serde(default)]
   pub ok: bool,
@@ -2048,6 +2053,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
   let proxy_node_health = parse_list("proxyNodeHealth")
     .iter()
     .filter_map(|i| serde_json::from_value::<ProxyNodeHealth>(i.clone()).ok())
+    // 旧全局记录无平台归属：丢弃后启动重探，不当任何平台的健康。
+    .filter(|h| h.provider_id.as_ref().is_some_and(|p| p.is_builtin()))
     .collect::<Vec<_>>();
   let deleted_proxy_pool_tombstones = parse_list("deletedProxyPoolTombstones")
     .iter()

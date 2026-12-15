@@ -69,6 +69,8 @@ const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
 
 type ProxyPoolNodeTestResult = {
   nodeId?: string;
+  providerId: ProviderId;
+  providerName: string;
   proxy: string;
   ok: boolean;
   latencyMs: number;
@@ -183,14 +185,55 @@ function redactProxyLabel(raw: string | null | undefined): string {
   }
 }
 
-function proxyNodeHealthText(state: ManagerSnapshot, fingerprint: string): string {
-  const health = (state.proxyNodeHealth ?? []).find((h) => h.fingerprint === fingerprint);
+function proxyNodeHealthText(
+  state: ManagerSnapshot,
+  providerId: ProviderId,
+  fingerprint: string
+): string {
+  // 健康按平台记：只看这个账号平台的结果，旧无平台记录不算。
+  const health = (state.proxyNodeHealth ?? []).find(
+    (h) => h.fingerprint === fingerprint && h.providerId === providerId
+  );
   if (!health) return "未探测";
   if (health.ok) return health.latencyMs != null ? `健康 ${health.latencyMs}ms` : "健康";
   if (health.cooldownUntilMs > Date.now()) {
     return `冷却至 ${new Date(health.cooldownUntilMs).toLocaleTimeString()}${health.message ? ` · ${health.message}` : ""}`;
   }
   return "冷却已到期，待复查";
+}
+
+// 池账号徽标直接读快照里的平台健康：后台周期探测/failover 推快照
+// 后立刻是新的，不吃 proxyHealthMap 的 5 分钟旧缓存。无记录返回
+// undefined 显示检测中。
+function poolAccountHealth(
+  state: ManagerSnapshot,
+  acc: AccountRecord
+): AccountProxyHealthResult | undefined {
+  if (!acc.proxyPoolId) return undefined;
+  const base = {
+    providerId: acc.providerId,
+    uuid: acc.uuid,
+    configured: true,
+    latencyMs: null,
+  };
+  const pool = (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId);
+  if (!pool) return { ...base, ok: false, message: "绑定的代理池已不存在，已阻止直连" };
+  const node = (state.proxyPoolNodes ?? []).find(
+    (n) => n.poolId === pool.id && n.nodeId === acc.proxyPoolNodeId
+  );
+  if (!node) {
+    return { ...base, ok: false, message: `代理池「${pool.name}」无任何可用节点（待分配，不直连）` };
+  }
+  const h = (state.proxyNodeHealth ?? []).find(
+    (x) => x.fingerprint === node.fingerprint && x.providerId === acc.providerId
+  );
+  if (!h) return undefined;
+  return {
+    ...base,
+    ok: h.ok,
+    latencyMs: h.latencyMs,
+    message: `池「${pool.name}」· ${node.label} · ${accountProxyAssignmentStatus(state, acc)} · ${h.message || proxyNodeHealthText(state, acc.providerId, node.fingerprint)}`,
+  };
 }
 
 /// 账号实际出口一句话：排他/临时共用（与谁）/原出口钉住/待分配/悬空。
@@ -204,7 +247,7 @@ function accountProxySummary(state: ManagerSnapshot, acc: AccountRecord): string
     (n) => n.poolId === pool.id && n.nodeId === acc.proxyPoolNodeId
   );
   if (!node) return `池「${pool.name}」· 无可用节点（待分配，不直连）`;
-  const health = proxyNodeHealthText(state, node.fingerprint);
+  const health = proxyNodeHealthText(state, acc.providerId, node.fingerprint);
   return `池「${pool.name}」· ${node.label} · ${accountProxyAssignmentStatus(state, acc)} · ${health}`;
 }
 
@@ -3843,7 +3886,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           ${savedNodes
                             .map(
                               (node) =>
-                                `<option value="${escapeHtml(node.nodeId)}" ${acc.proxyPoolNodeId === node.nodeId ? "selected" : ""}>${node.backup ? "备用 · " : ""}${escapeHtml(node.label)}${node.templated ? "（模板）" : ""} · ${escapeHtml(proxyNodeHealthText(state, node.fingerprint))}</option>`
+                                `<option value="${escapeHtml(node.nodeId)}" ${acc.proxyPoolNodeId === node.nodeId ? "selected" : ""}>${node.backup ? "备用 · " : ""}${escapeHtml(node.label)}${node.templated ? "（模板）" : ""} · ${escapeHtml(proxyNodeHealthText(state, acc.providerId, node.fingerprint))}</option>`
                             )
                             .join("")}
                         </select>
@@ -3901,7 +3944,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       ${ppModal.testResults
                         .map(
                           (r) =>
-                            `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(r.proxy)}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span></div>`
+                            `<div class="pool-test-item ${r.ok ? "ok" : "err"}" title="${escapeHtml(r.message)}"><span class="pool-test-url">${escapeHtml(r.proxy)} · ${escapeHtml(r.providerName)}</span><span class="pool-test-detail">${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span></div>`
                         )
                         .join("")}
                     </div>`
@@ -4051,7 +4094,9 @@ function renderAccountRowHtml(
       ? `<span class="shortcut-pill" title="快捷切号">${isMac ? "⌘" : "^"}${idx + 1}</span>`
       : "";
   const hasConfiguredProxy = Boolean(acc.proxyPoolId || acc.proxyUrl);
-  const health = proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
+  const health = acc.proxyPoolId
+    ? poolAccountHealth(state, acc)
+    : proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
   let proxyBadgeHtml = "";
   if (supportsProxy) {
     if (!hasConfiguredProxy) {
@@ -9176,12 +9221,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#pool-test-btn")?.addEventListener("click", async () => {
       if (modal.kind !== "proxy-pool" || modal.testing) return;
       const lines = `${ppModal.proxiesDraft}\n${ppModal.backupProxiesDraft}`.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      // 测哪些平台：已选账号涉及的平台；没选账号就测当前标签平台。
+      const testProviderIds = [
+        ...new Set(ppModal.selectedAccounts.map((k) => k.providerId)),
+      ].filter((pid) => state.providers.some((p) => p.id === pid));
+      if (testProviderIds.length === 0) {
+        const tab = ppModal.platformTab;
+        testProviderIds.push(
+          tab && state.providers.some((p) => p.id === tab) ? (tab as ProviderId) : provider.id
+        );
+      }
       modal.testing = true;
       modal.error = undefined;
       render();
       try {
         const res = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
-          providerId: provider.id,
+          providerIds: testProviderIds,
           rawProxies: lines,
         });
         if (modal.kind === "proxy-pool") {

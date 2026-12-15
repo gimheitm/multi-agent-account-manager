@@ -102,6 +102,7 @@ export interface ProxyPool {
 }
 
 export interface ProxyNodeHealth {
+  providerId?: ProviderId | null;
   fingerprint: string;
   ok: boolean;
   latencyMs: number | null;

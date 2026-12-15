@@ -5442,7 +5442,7 @@ body,
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 96px;
+  max-height: 168px;
   overflow-y: auto;
   padding: 6px 8px;
   border-radius: 8px;
@@ -5469,6 +5469,13 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 55%;
+}
+
+.pool-test-detail {
+  text-align: right;
+  overflow-wrap: anywhere;
 }
 
 .pool-quick-actions {

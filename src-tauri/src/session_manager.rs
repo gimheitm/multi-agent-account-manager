@@ -5144,6 +5144,8 @@ pub struct ExistingProxyMigrationPreview {
 pub struct ProxyPoolNodeTestResult {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub node_id: Option<String>,
+  pub provider_id: ProviderId,
+  pub provider_name: String,
   pub proxy: String,
   pub ok: bool,
   pub latency_ms: u64,
@@ -6303,41 +6305,76 @@ impl SessionManager {
     }
   }
 
-  /// 探测指定指纹的手动池节点（None=全部），并发 12，204 双端点回退。
-  async fn probe_pool_nodes(
-    pools: &[ProxyPool],
-    only: Option<&HashSet<String>>,
-  ) -> Vec<ProxyNodeHealth> {
-    const COOLDOWN_MS: u64 = 5 * 60_000;
-    let now = now_ms();
-    let mut seen = HashSet::new();
-    let mut manual: Vec<(String, String)> = Vec::new();
-    for pool in pools {
-      for node in crate::proxy_pool::pool_nodes(pool) {
-        if only.is_some_and(|set| !set.contains(&node.fingerprint)) {
-          continue;
-        }
-        if seen.insert(node.fingerprint.clone()) {
-          manual.push((node.fingerprint, node.manual_url));
+  /// 按平台探一个池节点：HTTPS 到平台入口（无 Cookie，HEAD 优先，
+  /// 复用独立代理的 test_account_proxy 与状态分类）。明文
+  /// generate_204 不再参与判定——本地代理直接应答/规则直连/错误页
+  /// 都可能让坏节点看起来连通；HTTPS 至少要求代理真建隧道且
+  /// 证书校验过，本地错误页冒充不了（本地代理规则把域名改走直连/
+  /// 别的节点时仍测不到节点本体，那是代理配置层的事）。失败隔 800ms 复探一次，两次都失败才算坏，单次抖动
+  /// 不冷却、不换出口。文案恒带平台与入口 URL。
+  async fn probe_provider_proxy(
+    provider_id: &ProviderId,
+    raw_proxy: &str,
+  ) -> Result<ProxyTestResult, String> {
+    let spec = resolve_provider(provider_id)
+      .ok_or_else(|| "未找到对应的服务配置".to_string())?;
+    let entry_url = spec.info.entry_url.clone();
+    let prefix = format!("{} {}", spec.info.short_name, entry_url);
+    let resolved = platform::resolve_proxy_url_template(
+      raw_proxy,
+      provider_id.as_str(),
+      "probe000",
+      Some("probe"),
+    );
+    let first = platform::test_account_proxy(&entry_url, &resolved).await;
+    let result = match first {
+      Ok(r) if !r.ok => {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        match platform::test_account_proxy(&entry_url, &resolved).await {
+          Ok(mut second) => {
+            second.message = if second.ok {
+              format!("复探成功 · {}", second.message)
+            } else {
+              format!("两次探测均失败 · {}", second.message)
+            };
+            Ok(second)
+          }
+          Err(err) => Err(err),
         }
       }
+      other => other,
+    };
+    match result {
+      Ok(mut r) => {
+        r.message = format!("{prefix} · {}", r.message);
+        Ok(r)
+      }
+      Err(err) => Err(format!("{prefix} · {err}")),
     }
-    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+  }
+
+  /// 并发探测（平台, 节点）目标，信号量封顶 24：节点数乘平台数
+  /// 也不会一轮拖几分钟，单目标超时沿用平台探测的 6 秒量级。
+  async fn probe_pool_targets(
+    targets: Vec<(ProviderId, String, String)>,
+  ) -> Vec<ProxyNodeHealth> {
+    const COOLDOWN_MS: u64 = 5 * 60_000;
+    let sem = Arc::new(tokio::sync::Semaphore::new(24));
     let mut tasks = Vec::new();
-    for (fp, raw) in manual {
+    for (provider_id, fp, raw) in targets {
       let sem = Arc::clone(&sem);
       tasks.push(tokio::spawn(async move {
         let _permit = sem.acquire_owned().await;
-        let resolved =
-          platform::resolve_proxy_url_template(&raw, "muse", "probe000", Some("probe"));
-        (fp, platform::test_proxy_node_latency(&resolved).await)
+        let res = Self::probe_provider_proxy(&provider_id, &raw).await;
+        (provider_id, fp, res, now_ms())
       }));
     }
     let mut out = Vec::new();
     for task in tasks {
-      if let Ok((fp, res)) = task.await {
+      if let Ok((provider_id, fp, res, now)) = task.await {
         out.push(match res {
           Ok(r) if r.ok => ProxyNodeHealth {
+            provider_id: Some(provider_id),
             fingerprint: fp,
             ok: true,
             latency_ms: Some(r.latency_ms),
@@ -6346,6 +6383,7 @@ impl SessionManager {
             message: r.message,
           },
           Ok(r) => ProxyNodeHealth {
+            provider_id: Some(provider_id),
             fingerprint: fp,
             ok: false,
             latency_ms: None,
@@ -6354,6 +6392,7 @@ impl SessionManager {
             message: r.message,
           },
           Err(msg) => ProxyNodeHealth {
+            provider_id: Some(provider_id),
             fingerprint: fp,
             ok: false,
             latency_ms: None,
@@ -6466,92 +6505,99 @@ impl SessionManager {
   }
 
   /// 探测（全部或仅冷却到期/未知/过期）后排他再平衡；变化推快照。
+  /// 健康按（平台, 指纹）记：只探池里实际绑了账号的平台，未绑的
+  /// 平台不制造流量；未在用/备用节点也有对应平台结果才能被分配。
   async fn recheck_proxy_health(&self, app: &AppHandle, force_all: bool) {
-    let (pools, only) = {
+    let (targets, due) = {
       let mut locked = self.inner.lock().await;
       if locked.store.proxy_pools.is_empty() {
         return;
       }
       let now = now_ms();
-      let only = if force_all {
-        None
-      } else {
-        let mut set = HashSet::new();
-        for pool in &locked.store.proxy_pools {
-          if !locked
-            .store
-            .accounts
-            .iter()
-            .any(|a| a.proxy_pool_id.as_deref() == Some(pool.id.as_str()))
-          {
-            continue;
-          }
-          for node in crate::proxy_pool::pool_nodes(pool) {
+      // (平台, 指纹) -> 节点 URL；同节点跨池只探一次，间隔取各池
+      // 判定里最急的（任一池到期就探）。
+      let mut targets: Vec<(ProviderId, String, String)> = Vec::new();
+      let mut seen: HashSet<(String, String)> = HashSet::new();
+      let mut due: HashSet<(String, String)> = HashSet::new();
+      for pool in &locked.store.proxy_pools {
+        let providers: Vec<ProviderId> = all_provider_infos()
+          .into_iter()
+          .map(|info| info.id)
+          .filter(|pid| {
+            locked.store.accounts.iter().any(|a| {
+              &a.provider_id == pid && a.proxy_pool_id.as_deref() == Some(pool.id.as_str())
+            })
+          })
+          .collect();
+        if providers.is_empty() {
+          continue;
+        }
+        for node in crate::proxy_pool::pool_nodes(pool) {
+          for pid in &providers {
+            let key = (pid.as_str().to_string(), node.fingerprint.clone());
+            if seen.insert(key.clone()) {
+              targets.push((pid.clone(), node.fingerprint.clone(), node.manual_url.clone()));
+            }
             // 未启用的健康备用低频探测（30 分钟），不给备用出口制造
             // 日常流量；未知/冷却到期照常探，保存与手动重探全探，
             // 自动启用只认已确认健康。已在用的备用按主节点 5 分钟。
+            // 在用按平台算：Muse 在用的备用不替 Hark 加密探测。
             let in_use = locked.store.accounts.iter().any(|a| {
-              a.proxy_node_fingerprint.as_deref() == Some(node.fingerprint.as_str())
+              &a.provider_id == pid
+                && a.proxy_node_fingerprint.as_deref() == Some(node.fingerprint.as_str())
             });
             let healthy_interval = if node.backup && !in_use {
               30 * 60_000
             } else {
               5 * 60_000
             };
-            let due = match locked
-              .store
-              .proxy_node_health
-              .iter()
-              .find(|h| h.fingerprint == node.fingerprint)
-            {
-              None => true,
-              Some(h) if !h.ok => h.cooldown_until_ms <= now,
-              Some(h) => now.saturating_sub(h.checked_at_ms) >= healthy_interval,
-            };
-            if due {
-              set.insert(node.fingerprint);
+            let is_due = force_all
+              || match locked.store.proxy_node_health.iter().find(|h| {
+                h.fingerprint == node.fingerprint && h.provider_id.as_ref() == Some(pid)
+              }) {
+                None => true,
+                Some(h) if !h.ok => h.cooldown_until_ms <= now,
+                Some(h) => now.saturating_sub(h.checked_at_ms) >= healthy_interval,
+              };
+            if is_due {
+              due.insert(key);
             }
           }
         }
-        if set.is_empty() {
-          // 没有到期探测也做一次便宜的空闲再平衡：活动时被延迟的
-          // 临时共用，切走后一分钟内自动拆回排他。
-          if Self::rebalance_locked_if_changed(app, &mut locked, true).unwrap_or(false) {
-            let snap = Self::snapshot_from_locked(&locked);
-            drop(locked);
-            self.emit_snapshot(app, &snap);
-          }
-          return;
+      }
+      // 解绑平台/删节点的旧健康当场清掉，快照里不留幽灵记录。
+      locked.store.proxy_node_health.retain(|h| {
+        h.provider_id.as_ref().is_some_and(|pid| {
+          seen.contains(&(pid.as_str().to_string(), h.fingerprint.clone()))
+        })
+      });
+      if due.is_empty() {
+        // 没有到期探测也做一次便宜的空闲再平衡：活动时被延迟的
+        // 临时共用，切走后一分钟内自动拆回排他。
+        if Self::rebalance_locked_if_changed(app, &mut locked, true).unwrap_or(false) {
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
         }
-        Some(set)
-      };
-      (locked.store.proxy_pools.clone(), only)
+        return;
+      }
+      (targets, due)
     };
-    let probed = Self::probe_pool_nodes(&pools, only.as_ref()).await;
+    let to_probe: Vec<_> = targets
+      .into_iter()
+      .filter(|(pid, fp, _)| due.contains(&(pid.as_str().to_string(), fp.clone())))
+      .collect();
+    let probed = Self::probe_pool_targets(to_probe).await;
     let snap = {
       let mut locked = self.inner.lock().await;
       for entry in probed {
-        match locked
-          .store
-          .proxy_node_health
-          .iter_mut()
-          .find(|h| h.fingerprint == entry.fingerprint)
-        {
+        match locked.store.proxy_node_health.iter_mut().find(|h| {
+          h.fingerprint == entry.fingerprint && h.provider_id == entry.provider_id
+        }) {
           Some(existing) => *existing = entry,
           None => locked.store.proxy_node_health.push(entry),
         }
       }
-      let live: HashSet<String> = locked
-        .store
-        .proxy_pools
-        .iter()
-        .flat_map(|p| crate::proxy_pool::pool_nodes(p))
-        .map(|n| n.fingerprint)
-        .collect();
-      locked
-        .store
-        .proxy_node_health
-        .retain(|h| live.contains(&h.fingerprint));
       if Self::rebalance_locked(app, &mut locked, true).is_err() {
         return;
       }
@@ -8192,41 +8238,69 @@ impl SessionManager {
 
   pub async fn test_proxy_pool(
     &self,
-    raw_provider: &str,
+    raw_provider_ids: &[String],
     raw_proxies: &[String],
   ) -> Result<Vec<ProxyPoolNodeTestResult>, String> {
-    let _ = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    // 全部测速与健康探测同一把尺：按平台 HTTPS 验入口，一节点一
+    // 平台一行，哪个平台不通、为什么，一眼能看出。
+    let mut requested: Vec<ProviderId> = Vec::new();
+    for raw in raw_provider_ids {
+      let pid = ProviderId::parse(raw).ok_or_else(|| "无效的服务标识".to_string())?;
+      if !pid.is_builtin() {
+        return Err("代理池测速只支持 Muse / Hark / Today".to_string());
+      }
+      if !requested.contains(&pid) {
+        requested.push(pid);
+      }
+    }
+    if requested.is_empty() {
+      return Err("没有要测的平台".to_string());
+    }
+    let providers: Vec<ProviderId> = all_provider_infos()
+      .into_iter()
+      .map(|info| info.id)
+      .filter(|pid| requested.contains(pid))
+      .collect();
     let proxies = Self::expand_proxy_pool_entries(raw_proxies)?;
     if proxies.is_empty() {
       return Err("没有可测速的节点".to_string());
     }
-    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+    let sem = Arc::new(tokio::sync::Semaphore::new(24));
     let mut tasks = Vec::new();
     for proxy in proxies {
-      let sem = Arc::clone(&sem);
-      tasks.push(tokio::spawn(async move {
-        let _permit = sem.acquire_owned().await;
-        let resolved =
-          platform::resolve_proxy_url_template(&proxy, "muse", "probe000", Some("probe"));
-        let node_id = Some(crate::proxy_pool::manual_node_id(&proxy));
-        let label = crate::proxy_pool::redact_proxy_url(&proxy);
-        match platform::test_proxy_node_latency(&resolved).await {
-          Ok(res) => ProxyPoolNodeTestResult {
-            node_id,
-            proxy: label,
-            ok: res.ok,
-            latency_ms: res.latency_ms,
-            message: res.message,
-          },
-          Err(err) => ProxyPoolNodeTestResult {
-            node_id,
-            proxy: label,
-            ok: false,
-            latency_ms: 0,
-            message: err,
-          },
-        }
-      }));
+      for pid in &providers {
+        let sem = Arc::clone(&sem);
+        let pid = pid.clone();
+        let proxy = proxy.clone();
+        tasks.push(tokio::spawn(async move {
+          let _permit = sem.acquire_owned().await;
+          let node_id = Some(crate::proxy_pool::manual_node_id(&proxy));
+          let label = crate::proxy_pool::redact_proxy_url(&proxy);
+          let provider_name = resolve_provider(&pid)
+            .map(|spec| spec.info.short_name)
+            .unwrap_or_else(|| pid.as_str().to_string());
+          match Self::probe_provider_proxy(&pid, &proxy).await {
+            Ok(res) => ProxyPoolNodeTestResult {
+              node_id,
+              provider_id: pid,
+              provider_name,
+              proxy: label,
+              ok: res.ok,
+              latency_ms: res.latency_ms,
+              message: res.message,
+            },
+            Err(err) => ProxyPoolNodeTestResult {
+              node_id,
+              provider_id: pid,
+              provider_name,
+              proxy: label,
+              ok: false,
+              latency_ms: 0,
+              message: err,
+            },
+          }
+        }));
+      }
     }
     let mut results = Vec::new();
     for task in tasks {
@@ -8338,10 +8412,10 @@ impl SessionManager {
               {
                 None => result.message = "分配的节点已失效".to_string(),
                 Some(node) => {
-                  let h = store
-                    .proxy_node_health
-                    .iter()
-                    .find(|h| h.fingerprint == node.fingerprint);
+                  let h = store.proxy_node_health.iter().find(|h| {
+                    h.fingerprint == node.fingerprint
+                      && h.provider_id.as_ref() == Some(&acc.provider_id)
+                  });
                   let peers: Vec<&str> = if node.templated {
                     Vec::new()
                   } else {
@@ -8377,7 +8451,8 @@ impl SessionManager {
                     } else {
                       format!(" · 与 {} 共用", peers.join("、"))
                     },
-                    h.map(|h| format!(" · {}", h.message)).unwrap_or_default()
+                    h.map(|h| format!(" · {}", h.message))
+                      .unwrap_or_else(|| " · 该平台未探测".to_string())
                   );
                 }
               }

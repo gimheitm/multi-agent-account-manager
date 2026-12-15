@@ -926,13 +926,13 @@ async fn delete_proxy_pool(
 async fn test_proxy_pool(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
-  provider_id: String,
+  provider_ids: Vec<String>,
   raw_proxies: Vec<String>,
 ) -> Result<Vec<session_manager::ProxyPoolNodeTestResult>, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以测速代理池".to_string());
   }
-  mgr.test_proxy_pool(&provider_id, &raw_proxies).await
+  mgr.test_proxy_pool(&provider_ids, &raw_proxies).await
 }
 
 #[tauri::command]
