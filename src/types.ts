@@ -354,6 +354,11 @@ export interface AccountPageError {
   providerId: ProviderId;
   uuid: string;
   message: string;
+  /** 后端脱敏后的人话原因（如「VM 唤醒接口返回 503」）；无则前端不占位。 */
+  summary?: string | null;
+  summaryAtMs?: number | null;
+  /** 已自动重试次数。 */
+  retries: number;
 }
 
 export interface ManagerSnapshot {

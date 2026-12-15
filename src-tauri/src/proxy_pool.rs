@@ -1003,6 +1003,7 @@ pub fn rebalance_deferring(
 pub fn assign_specific(
   accounts: &mut [AccountRecord],
   pools: &[ProxyPool],
+  health: &[ProxyNodeHealth],
   account_idx: usize,
   node_id: &str,
   force: bool,
@@ -1020,6 +1021,13 @@ pub fn assign_specific(
     .into_iter()
     .find(|n| n.node_id == node_id)
     .ok_or_else(|| "节点不存在或已停用".to_string())?;
+  // 冷却节点明确拒绝：不查的话改完立刻被 rebalance 迁走，
+  // 用户只会看到选了没生效（与手工共用同口径，按本平台健康）。
+  if health_state(health, accounts[account_idx].provider_id.as_str(), &node.fingerprint, now_ms)
+    == HealthState::Cooldown
+  {
+    return Err("该节点已知不可用（冷却中），不能改派；等冷却结束重探健康后再选".to_string());
+  }
   let mut evicted = None;
   if !node.templated {
     let key = account_node_key(&accounts[account_idx], &node.fingerprint);
@@ -1636,9 +1644,9 @@ mod tests {
     let mut accounts = vec![account("a1", "p"), account("a2", "p")];
     rebalance(&mut accounts, &pools, &[], 5_000, true);
     let node_id = manual_node_id(N1);
-    let err = assign_specific(&mut accounts, &pools, 1, &node_id, false, 6_000).unwrap_err();
+    let err = assign_specific(&mut accounts, &pools, &[], 1, &node_id, false, 6_000).unwrap_err();
     assert!(err.contains("a1"), "{err}");
-    let evicted = assign_specific(&mut accounts, &pools, 1, &node_id, true, 6_000).unwrap();
+    let evicted = assign_specific(&mut accounts, &pools, &[], 1, &node_id, true, 6_000).unwrap();
     assert_eq!(evicted.as_deref(), Some("a1"));
     assert!(accounts[0].proxy_pool_node_id.is_none());
   }
@@ -1899,7 +1907,7 @@ mod tests {
     // 手工改派到另一平台已排他的节点也不冲突、不挤人。
     let muse_node = accounts[0].proxy_pool_node_id.clone().unwrap();
     assert_eq!(
-      assign_specific(&mut accounts, &pools, 3, &muse_node, false, 6_000).unwrap(),
+      assign_specific(&mut accounts, &pools, &[], 3, &muse_node, false, 6_000).unwrap(),
       None
     );
     assert_eq!(
@@ -2253,7 +2261,7 @@ mod tests {
     let pools = vec![pool("p", &[N1, N2, N3])];
     let mut accounts = vec![account("a1","p")];
     place(&mut accounts[0], N2, false, false); remember(&mut accounts[0], N1, false);
-    assign_specific(&mut accounts, &pools, 0, &manual_node_id(N3), false, 5_000).unwrap();
+    assign_specific(&mut accounts, &pools, &[], 0, &manual_node_id(N3), false, 5_000).unwrap();
     assert!(accounts[0].proxy_home_node_fingerprint.is_none() && accounts[0].proxy_assignment_pinned);
     remember(&mut accounts[0], N1, false);
     return_to_automatic(&mut accounts, 0).unwrap();

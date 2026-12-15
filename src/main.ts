@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import "./styles.css";
 import type {
   AccountKey,
+  AccountPageError,
   AccountRecord,
   BrowserBridgeStatus,
   BrowserBridgeUpdateResponse,
@@ -27,6 +28,7 @@ import type {
   ProviderId,
   ProviderInfo,
   ProxyPool,
+  ProxyPoolNodeView,
   ProxyTestResult,
   QuotaDetail,
   ScanQrResult,
@@ -304,6 +306,75 @@ function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord
   return `${peers.length > 0 ? `${label} · 与 ${peers.map((a) => a.alias).join("、")} 共用` : label}${homeSuffix}`;
 }
 
+type ProxyAssignmentPendingForce = {
+  providerId: ProviderId;
+  uuid: string;
+  nodeId: string;
+  message: string;
+};
+
+/// 节点下拉里的占用文案。排他只在同平台内成立，所以这里也只看
+/// 当前账号平台：Muse 与 Hark 用同一节点不互相标占用/共用。
+function proxyNodeOccupancyText(
+  state: ManagerSnapshot,
+  acc: AccountRecord,
+  node: ProxyPoolNodeView
+): string {
+  const occupants = state.accounts.filter(
+    (a) => a.providerId === acc.providerId && a.proxyNodeFingerprint === node.fingerprint
+  );
+  const peers = occupants.filter((a) => a.uuid !== acc.uuid);
+  const isCurrent = occupants.some((a) => a.uuid === acc.uuid);
+  if (node.templated) {
+    return isCurrent ? "当前节点 · 模板会话" : "模板会话";
+  }
+  if (isCurrent) {
+    return peers.length === 0
+      ? "当前节点 · 独占"
+      : `当前节点 · 与 ${peers.map((a) => a.alias).join("、")} 共用`;
+  }
+  if (peers.length === 0) return "空闲";
+  if (peers.length === 1) {
+    return `占用：${peers[0].alias}${peers[0].proxyAssignmentPinned ? "（钉住）" : ""}`;
+  }
+  return `共用中：${peers.map((a) => a.alias).join("、")}`;
+}
+
+function proxyAssignmentNodeText(
+  state: ManagerSnapshot,
+  acc: AccountRecord,
+  node: ProxyPoolNodeView
+): string {
+  return `${node.backup ? "备用" : "主"} · ${node.label} · ${proxyNodeHealthText(state, acc.providerId, node.fingerprint)} · ${proxyNodeOccupancyText(state, acc, node)}`;
+}
+
+function proxyAssignmentNodeOptionsHtml(
+  state: ManagerSnapshot,
+  acc: AccountRecord,
+  nodes: ProxyPoolNodeView[],
+  selectedNodeId: string | null | undefined
+): string {
+  return nodes
+    .map(
+      (node) =>
+        `<option value="${escapeHtml(node.nodeId)}" ${selectedNodeId === node.nodeId ? "selected" : ""}>${escapeHtml(proxyAssignmentNodeText(state, acc, node))}</option>`
+    )
+    .join("");
+}
+
+function proxyAssignmentPendingForceHtml(
+  pending: ProxyAssignmentPendingForce,
+  saving: boolean
+): string {
+  return `<div class="update-error-box proxy-assignment-pending" role="alert">
+    <span>${escapeHtml(pending.message)}</span>
+    <div class="proxy-assignment-pending-actions">
+      <button class="mini-btn" data-proxy-assignment-pending="share" type="button" ${saving ? "disabled" : ""}>共用这个节点</button>
+      <button class="mini-btn" data-proxy-assignment-pending="force" type="button" ${saving ? "disabled" : ""}>确认抢占</button>
+    </div>
+  </div>`;
+}
+
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
 
 type ModalMode =
@@ -325,8 +396,17 @@ type ModalMode =
       error?: string;
       migrationPreview?: ExistingProxyMigrationPreview | null;
       migrationNameDraft?: string;
-      pendingForce?: { providerId: ProviderId; uuid: string; nodeId: string; message: string } | null;
+      pendingForce?: ProxyAssignmentPendingForce | null;
       platformTab?: string;
+    }
+  | {
+      kind: "account-proxy-node";
+      providerId: ProviderId;
+      uuid: string;
+      selectedNodeId: string | null;
+      saving?: boolean;
+      error?: string;
+      pendingForce?: ProxyAssignmentPendingForce | null;
     }
   | {
       kind: "group";
@@ -428,6 +508,12 @@ type ModalMode =
     }
   | { kind: "update" }
   | { kind: "direct-chat"; providerId?: ProviderId; uuid: string };
+
+type AccountProxyNodeModalState = Extract<ModalMode, { kind: "account-proxy-node" }>;
+type ProxyAssignmentModalState = Extract<
+  ModalMode,
+  { kind: "proxy-pool" | "account-proxy-node" }
+>;
 
 let directStageBusy = false;
 let directStageError = "";
@@ -1345,15 +1431,48 @@ function syncViewModeFromSnapshot(state: ManagerSnapshot | null): void {
   }
 }
 
+function findAccountPageErrorRecord(
+  state: ManagerSnapshot | null,
+  key: AccountKey
+): AccountPageError | null {
+  if (!state?.accountErrors) return null;
+  return (
+    state.accountErrors.find(
+      (e) => e.providerId === key.providerId && e.uuid === key.uuid
+    ) ?? null
+  );
+}
+
 function findAccountPageError(
   state: ManagerSnapshot | null,
   key: AccountKey
 ): string | null {
-  if (!state?.accountErrors) return null;
-  const hit = state.accountErrors.find(
-    (e) => e.providerId === key.providerId && e.uuid === key.uuid
-  );
+  const hit = findAccountPageErrorRecord(state, key);
   return hit && hit.message.trim() ? hit.message.trim() : null;
+}
+
+// 后端脱敏摘要的展示零件：正文单独给（卡片上要能先截断它），时间/重试
+// 拼成尾巴不被挤掉。无摘要返回 null，调用方整行不渲染、不占位。
+function accountErrorSummaryParts(
+  record: AccountPageError | null
+): { text: string; meta: string; full: string } | null {
+  const text = record?.summary?.trim();
+  if (!record || !text) return null;
+  const bits: string[] = [];
+  if (
+    typeof record.summaryAtMs === "number" &&
+    Number.isFinite(record.summaryAtMs) &&
+    record.summaryAtMs > 0
+  ) {
+    bits.push(formatShortTime(record.summaryAtMs));
+  }
+  const retries =
+    typeof record.retries === "number" && Number.isFinite(record.retries)
+      ? Math.max(0, Math.floor(record.retries))
+      : 0;
+  if (retries > 0) bits.push(`已自动重试 ${retries} 次`);
+  const meta = bits.join(" · ");
+  return { text, meta, full: meta ? `${text} · ${meta}` : text };
 }
 
 function isAccountGroupEligible(state: ManagerSnapshot, acc: AccountRecord): boolean {
@@ -2397,6 +2516,7 @@ function saveScrollPosition(): void {
   }
   const modalCardEl =
     document.querySelector<HTMLElement>(".settings-modal-body") ??
+    document.querySelector<HTMLElement>(".account-proxy-node-body") ??
     document.querySelector<HTMLElement>(".modal-card");
   if (modalCardEl) {
     modalCardScrollTop = modalCardEl.scrollTop;
@@ -2428,6 +2548,7 @@ function restoreScrollPosition(): void {
     }
     const modalCardEl =
       document.querySelector<HTMLElement>(".settings-modal-body") ??
+      document.querySelector<HTMLElement>(".account-proxy-node-body") ??
       document.querySelector<HTMLElement>(".modal-card");
     if (modalCardEl) {
       modalCardEl.scrollTop = modalCardScrollTop;
@@ -2553,6 +2674,11 @@ async function setModal(next: ModalMode): Promise<void> {
     void invoke("stop_lan_sync_share").catch(() => {});
   }
   const prevKind = modal.kind;
+  // 单号换节点多半点的是列表靠下的账号：开/关都保住列表位置，
+  // 别让弹窗一开账号列表就跳回顶部。其它弹窗维持原行为。
+  const preserveScroll =
+    prevKind === "account-proxy-node" || next.kind === "account-proxy-node";
+  if (preserveScroll) saveScrollPosition();
   const wasActive = prevKind !== "none";
   const isActive = next.kind !== "none";
   if (next.kind !== prevKind) {
@@ -2575,6 +2701,7 @@ async function setModal(next: ModalMode): Promise<void> {
         })
       : null;
   render();
+  if (preserveScroll) restoreScrollPosition();
   if (layoutPromise) await layoutPromise;
   if (next.kind === "add" || next.kind === "rename") {
     const input = document.querySelector<HTMLInputElement>("#modal-alias-input");
@@ -2594,7 +2721,101 @@ async function setModal(next: ModalMode): Promise<void> {
     document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus({ preventScroll: true });
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
+  } else if (next.kind === "account-proxy-node") {
+    document
+      .querySelector<HTMLSelectElement>("#account-proxy-node-select")
+      ?.focus({ preventScroll: true });
   }
+}
+
+/// 代理池编辑器与账号卡单号弹窗共用的改派调用：后端语义只走
+/// proxy_assignment_action 一处。排他冲突转成待确认的共用/抢占，
+/// 冷却等其它拒绝原样留在当前弹窗里；单号弹窗成功后关闭，
+/// 编辑器留在原地看刷新后的实际分配。
+async function runProxyAssignmentAction(
+  currentModal: ProxyAssignmentModalState,
+  action: string,
+  providerId: ProviderId | null,
+  uuid: string | null,
+  nodeId: string | null,
+  force: boolean,
+  closeOnSuccess = false
+): Promise<boolean> {
+  if (modal !== currentModal || currentModal.saving) return false;
+  // 冷却节点在前端就拒绝并说清：共用后端也会拒，但手工改派后端
+  // 不查冷却（改完靠 rebalance 再迁走，用户只会看到「选了没生效」）。
+  // 判断只读快照里的平台健康，标签仍是后端脱敏标签，不碰原始代理地址。
+  if ((action === "assign_node" || action === "share_node") && providerId && nodeId && snapshot) {
+    const node = (snapshot.proxyPoolNodes ?? []).find((n) => n.nodeId === nodeId);
+    const health = node
+      ? (snapshot.proxyNodeHealth ?? []).find(
+          (h) => h.fingerprint === node.fingerprint && h.providerId === providerId
+        )
+      : undefined;
+    if (node && health && !health.ok && health.cooldownUntilMs > Date.now()) {
+      currentModal.error = `节点 ${node.label} 已知不可用（${proxyNodeHealthText(snapshot, providerId, node.fingerprint)}），已拒绝${action === "assign_node" ? "改派" : "共用"}，未切换出口。等冷却到期复查健康后再试，或先选其它健康节点。`;
+      rerenderPreservingScroll();
+      return false;
+    }
+  }
+  currentModal.saving = true;
+  currentModal.error = undefined;
+  rerenderPreservingScroll();
+  let succeeded = false;
+  try {
+    snapshot = await invoke<ManagerSnapshot>("proxy_assignment_action", {
+      action,
+      providerId,
+      uuid,
+      nodeId,
+      force,
+    });
+    syncViewModeFromSnapshot(snapshot);
+    currentModal.pendingForce = null;
+    succeeded = true;
+  } catch (err) {
+    if (modal === currentModal) {
+      const message = String(err);
+      if (action === "assign_node" && !force && providerId && uuid && nodeId && message.includes("排他占用")) {
+        currentModal.pendingForce = { providerId, uuid, nodeId, message };
+      } else {
+        currentModal.error = message;
+      }
+    }
+  } finally {
+    currentModal.saving = false;
+    if (modal === currentModal && !(succeeded && closeOnSuccess)) {
+      rerenderPreservingScroll();
+    }
+  }
+  if (succeeded && closeOnSuccess && modal === currentModal) {
+    await setModal({ kind: "none" });
+  }
+  return succeeded;
+}
+
+function bindProxyAssignmentPendingButtons(
+  currentModal: ProxyAssignmentModalState,
+  closeOnSuccess = false
+): void {
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-proxy-assignment-pending]")
+    .forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (modal !== currentModal || !currentModal.pendingForce) return;
+        const pending = currentModal.pendingForce;
+        const force = btn.dataset.proxyAssignmentPending === "force";
+        await runProxyAssignmentAction(
+          currentModal,
+          force ? "assign_node" : "share_node",
+          pending.providerId,
+          pending.uuid,
+          pending.nodeId,
+          force,
+          closeOnSuccess
+        );
+      });
+    });
 }
 
 async function callCommand(
@@ -2871,11 +3092,109 @@ function formatGroupPickerHint(
   return `支持网页账号与 API / CLI 混合协同（已选 ${selectedCount}/30）。`;
 }
 
+/// 账号卡代理徽标打开的单号换节点弹窗。数据与文案全部复用代理池
+/// 编辑器的快照/helper（平台健康、同平台占用、冲突确认）；这里只
+/// 负责把一个账号摆进小弹窗，不复制分配语义。头、报错区、底栏
+/// 固定，只有中间区滚动，矮窗口里关闭与操作也一直在视口内。
+function renderAccountProxyNodeModal(
+  state: ManagerSnapshot,
+  nodeModal: AccountProxyNodeModalState
+): string {
+  const saving = Boolean(nodeModal.saving);
+  const acc = state.accounts.find(
+    (a) => a.providerId === nodeModal.providerId && a.uuid === nodeModal.uuid
+  );
+  const providerName =
+    state.providers.find((p) => p.id === nodeModal.providerId)?.shortName ??
+    nodeModal.providerId;
+  const pool = acc?.proxyPoolId
+    ? (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId)
+    : undefined;
+  const unavailable = !acc
+    ? "这个账号已不存在，无法换节点。"
+    : !acc.proxyPoolId
+      ? "这个账号没有绑定代理池，无法在这里换节点。"
+      : !pool
+        ? "绑定的代理池已不存在（已阻止直连），无法在这里换节点；请先在代理池或账号设置里处理。"
+        : "";
+  const currentHtml = acc
+    ? `<div class="account-proxy-node-current">
+        <span>当前节点与状态</span>
+        <strong>${escapeHtml(accountProxySummary(state, acc))}</strong>
+      </div>`
+    : "";
+  let bodyHtml = "";
+  let footerHtml = "";
+  if (unavailable || !acc || !pool) {
+    bodyHtml = `${currentHtml}<div class="modal-desc">${escapeHtml(unavailable)}</div>`;
+    footerHtml = `<button class="btn" data-account-proxy-node-close type="button" ${saving ? "disabled" : ""}>关闭</button>`;
+  } else {
+    const nodes = (state.proxyPoolNodes ?? []).filter((n) => n.poolId === pool.id);
+    const selectedNode =
+      nodes.find((n) => n.nodeId === nodeModal.selectedNodeId) ??
+      nodes.find((n) => n.nodeId === acc.proxyPoolNodeId) ??
+      nodes[0];
+    bodyHtml = `
+      ${currentHtml}
+      <div class="account-proxy-node-field">
+        <label class="modal-desc" for="account-proxy-node-select">选择节点（健康与占用只看 ${escapeHtml(providerName)}）</label>
+        <select id="account-proxy-node-select" class="modal-input account-proxy-node-select" ${saving || nodes.length === 0 ? "disabled" : ""}>
+          ${
+            nodes.length === 0
+              ? `<option value="">池里暂无节点</option>`
+              : proxyAssignmentNodeOptionsHtml(state, acc, nodes, selectedNode?.nodeId)
+          }
+        </select>
+        <div class="account-proxy-node-selected">${
+          selectedNode
+            ? escapeHtml(`所选：${proxyAssignmentNodeText(state, acc, selectedNode)}`)
+            : "池里暂无节点，先到代理池里补节点。"
+        }</div>
+      </div>
+      <div class="modal-hint">改派会钉住所选节点；同平台已被排他占用时会先让你选共用或抢占。共用会手工钉住且不被自动拆走；自动会清掉钉住/原节点记忆，退回池分配。冷却中的节点会直接拒绝。</div>`;
+    footerHtml = `
+      <button class="btn account-proxy-node-auto" data-account-proxy-node-action="return_auto" type="button" ${saving || (!acc.proxyAssignmentPinned && !acc.proxyHomeNodeFingerprint) ? "disabled" : ""} title="清掉钉住/原节点记忆，退回池自动分配">自动</button>
+      <div class="account-proxy-node-actions">
+        <button class="btn" data-account-proxy-node-action="share_node" type="button" ${saving || nodes.length === 0 ? "disabled" : ""} title="手工强制共用所选节点并钉住；有空闲节点也不会被自动拆走">共用</button>
+        <button class="btn primary" data-account-proxy-node-action="assign_node" type="button" ${saving || nodes.length === 0 ? "disabled" : ""}>${saving ? "处理中..." : "改派"}</button>
+      </div>`;
+  }
+  const alertsHtml = [
+    nodeModal.pendingForce
+      ? proxyAssignmentPendingForceHtml(nodeModal.pendingForce, saving)
+      : "",
+    nodeModal.error
+      ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(nodeModal.error)}</div>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("");
+  return `
+    <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="换代理节点">
+      <div class="modal-card account-proxy-node-modal">
+        <div class="account-proxy-node-head">
+          <div class="account-proxy-node-heading">
+            <div class="modal-title">换代理节点</div>
+            <div class="account-proxy-node-account" title="${escapeHtml(acc ? `${providerName} · ${acc.alias}` : providerName)}">${escapeHtml(acc ? `${providerName} · ${acc.alias}` : providerName)}</div>
+          </div>
+          <button class="ghost-icon-btn" data-account-proxy-node-close type="button" aria-label="关闭" ${saving ? "disabled" : ""}>✕</button>
+        </div>
+        <div class="account-proxy-node-body">${bodyHtml}</div>
+        ${alertsHtml ? `<div class="account-proxy-node-alerts">${alertsHtml}</div>` : ""}
+        <div class="modal-footer account-proxy-node-footer">${footerHtml}</div>
+      </div>
+    </div>
+  `;
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") return "";
   if (modal.kind === "update") {
     return renderUpdateModal();
+  }
+  if (modal.kind === "account-proxy-node") {
+    return renderAccountProxyNodeModal(state, modal);
   }
   if (modal.kind === "sync") {
     const busyAny = Boolean(
@@ -3889,7 +4208,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           ${
             ppModal.pendingForce
-              ? `<div class="update-error-box" role="alert">${escapeHtml(ppModal.pendingForce.message)} <button id="pool-share-pending-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>共用这个节点</button> <button id="pool-force-assign-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>确认抢占</button></div>`
+              ? proxyAssignmentPendingForceHtml(ppModal.pendingForce, saving)
               : ""
           }
           <div class="pool-assignment-list">
@@ -3903,12 +4222,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         <span class="pool-assignment-name" title="${escapeHtml(acc.alias)}">${escapeHtml(acc.alias)}</span>
                         <span class="pool-assignment-status" title="${escapeHtml(accountProxySummary(state, acc))}">${escapeHtml(accountProxyAssignmentStatus(state, acc))}</span>
                         <select class="modal-input pool-assignment-select" data-assignment-node ${saving || savedNodes.length === 0 ? "disabled" : ""}>
-                          ${savedNodes
-                            .map(
-                              (node) =>
-                                `<option value="${escapeHtml(node.nodeId)}" ${acc.proxyPoolNodeId === node.nodeId ? "selected" : ""}>${node.backup ? "备用 · " : ""}${escapeHtml(node.label)}${node.templated ? "（模板）" : ""} · ${escapeHtml(proxyNodeHealthText(state, acc.providerId, node.fingerprint))}</option>`
-                            )
-                            .join("")}
+                          ${proxyAssignmentNodeOptionsHtml(state, acc, savedNodes, acc.proxyPoolNodeId)}
                         </select>
                         <button class="mini-btn" data-assignment-action="assign_node" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""}>改派</button>
                         <button class="mini-btn" data-assignment-action="share_node" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""} title="手工强制共用所选节点并钉住；有空闲节点也不会被自动拆走">共用</button>
@@ -4096,6 +4410,9 @@ function renderAccountRowHtml(
   const isLoggedOut = acc.authState === "logged_out";
   const pageError = isLoggedOut ? null : findAccountPageError(state, acc);
   const hasPageError = Boolean(pageError);
+  const errorSummary = hasPageError
+    ? accountErrorSummaryParts(findAccountPageErrorRecord(state, acc))
+    : null;
   const hasDetail = !isLoggedOut && !hasPageError && Boolean(acc.quotaDetail);
 
   const quotaState =
@@ -4119,21 +4436,29 @@ function renderAccountRowHtml(
     : proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
   let proxyBadgeHtml = "";
   if (supportsProxy) {
+    let badgeClass = "";
+    let badgeLabel = "";
     if (!hasConfiguredProxy) {
-      proxyBadgeHtml = `<span class="proxy-status-icon is-system" title="未配置独立代理（使用系统网络）">${ICON_PROXY_STATUS}</span>`;
+      badgeClass = "is-system";
+      badgeLabel = "未配置独立代理（使用系统网络）";
     } else if (!health) {
-      const label = `${accountProxySummary(state, acc)} · 检测中…`;
-      proxyBadgeHtml = `<span class="proxy-status-icon is-pending" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
+      badgeClass = "is-pending";
+      badgeLabel = `${accountProxySummary(state, acc)} · 检测中…`;
     } else if (health.ok) {
       const msText = typeof health.latencyMs === "number" ? `${health.latencyMs}ms` : "已连通";
-      const label = acc.proxyPoolId
+      badgeClass = "is-ok";
+      badgeLabel = acc.proxyPoolId
         ? health.message
         : `代理正常 · ${msText} (${redactProxyLabel(acc.proxyUrl)})`;
-      proxyBadgeHtml = `<span class="proxy-status-icon is-ok" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     } else {
-      const label = acc.proxyPoolId ? health.message : `代理异常 · ${health.message} (${redactProxyLabel(acc.proxyUrl)})`;
-      proxyBadgeHtml = `<span class="proxy-status-icon is-err" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
+      badgeClass = "is-err";
+      badgeLabel = acc.proxyPoolId ? health.message : `代理异常 · ${health.message} (${redactProxyLabel(acc.proxyUrl)})`;
     }
+    // 池账号的徽标本身就是换节点入口：尺寸与原徽标一模一样，卡片
+    // 不变高不挤名字；非池账号仍只是状态图标，不给假入口。
+    proxyBadgeHtml = acc.proxyPoolId
+      ? `<button class="proxy-status-icon ${badgeClass} is-clickable" data-provider-id="${escapeHtml(acc.providerId)}" data-account-proxy-node-uuid="${escapeHtml(acc.uuid)}" title="${escapeHtml(`${badgeLabel} · 点击换节点`)}" aria-label="${escapeHtml(`换代理节点：${acc.alias}`)}" type="button" draggable="false">${ICON_PROXY_STATUS}</button>`
+      : `<span class="proxy-status-icon ${badgeClass}" title="${escapeHtml(badgeLabel)}">${ICON_PROXY_STATUS}</span>`;
   }
   const shortTimezone = acc.timezone ? (acc.timezone.split("/").pop() ?? acc.timezone) : "";
   const timezoneBadgeHtml = acc.timezone
@@ -4164,6 +4489,13 @@ function renderAccountRowHtml(
   } else if (hasPageError) {
     compactSubHtml = `<div class="account-sub auth-page-error"><span class="auth-dot-inline error"></span><span class="quota-label-text">${escapeHtml(pageError!)}</span><button class="inline-relogin-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">清理重登</button></div>`;
   }
+
+  // 异常原因小字放卡片全宽区（异常卡本来就没有额度区，不挤正常卡）：
+  // 不塞进 account-meta，悬停展开操作按钮时也不会被挤没。正文单行省略、
+  // 时间/重试尾巴不收缩，完整一句在 title 和详情抽屉里。
+  const errorSummaryHtml = errorSummary
+    ? `<div class="account-error-summary" title="${escapeHtml(errorSummary.full)}"><span class="account-error-summary-text">${escapeHtml(errorSummary.text)}</span>${errorSummary.meta ? `<span class="account-error-summary-meta">${escapeHtml(errorSummary.meta)}</span>` : ""}</div>`
+    : "";
 
   // 卡片体：有明细时用详情面板；无明细时也按同一骨架渲染（额度条 + 百分比 + 文案行），
   // 不退回迷你行，这样每张卡形状一致，明细同步到后直接补全，不跳变。
@@ -4277,6 +4609,7 @@ function renderAccountRowHtml(
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="从本机移除" type="button">${ICON_TRASH}</button>
         </div>
       </div>
+      ${errorSummaryHtml}
       ${cardBodyHtml}
     </div>
   `;
@@ -5531,6 +5864,9 @@ function renderDesktopDetailDrawer(
   const pinId = `acc:${acc.providerId}:${acc.uuid}`;
   const lightweight = usesNativeDirectStage(acc);
   const presence = resolveAccountPresence(state, acc);
+  const errorSummary = accountErrorSummaryParts(
+    findAccountPageErrorRecord(state, acc)
+  );
   const canToggleLightweight =
     (acc.providerId === "hark" || acc.providerId === "muse") &&
     (acc.authState === "authenticated" || Boolean(acc.lightweightChat));
@@ -5546,6 +5882,7 @@ function renderDesktopDetailDrawer(
           </div>
           <div class="wx-drawer-kv"><span>运行模式</span><strong>${lightweight ? "⚡ 轻量原生协议" : "网页隔离模式"}</strong></div>
           <div class="wx-drawer-kv"><span>账号状态</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
+          ${errorSummary ? `<div class="wx-drawer-error-summary"><span>异常原因</span><strong>${escapeHtml(errorSummary.full)}</strong></div>` : ""}
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
           ${acc.quotaText ? `<div class="wx-drawer-kv"><span>可用额度</span><strong>${escapeHtml(acc.quotaText)}</strong></div>` : ""}
         </div>
@@ -5560,6 +5897,7 @@ function renderDesktopDetailDrawer(
         <div class="wx-drawer-actions">
           <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? "取消置顶" : "置顶该账号"}</button>
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">编辑名称 / 代理 / Cookie</button>
+          ${acc.proxyPoolId ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-account-proxy-node-uuid="${escapeHtml(acc.uuid)}" type="button">换代理节点</button>` : ""}
           ${
             canToggleLightweight
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="${lightweight ? "1" : "0"}" type="button">${lightweight ? "切换网页隔离模式" : "切换轻量原生对话"}</button>`
@@ -9338,43 +9676,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
 
-    const runProxyAssignment = async (
+    const runProxyAssignment = (
       action: string,
       providerId: ProviderId | null,
       uuid: string | null,
       nodeId: string | null,
       force: boolean
-    ) => {
-      if (modal.kind !== "proxy-pool" || modal.saving) return;
-      modal.saving = true;
-      modal.error = undefined;
-      render();
-      try {
-        snapshot = await invoke<ManagerSnapshot>("proxy_assignment_action", {
-          action,
-          providerId,
-          uuid,
-          nodeId,
-          force,
-        });
-        syncViewModeFromSnapshot(snapshot);
-        if (modal.kind === "proxy-pool") modal.pendingForce = null;
-      } catch (err) {
-        if (modal.kind === "proxy-pool") {
-          const message = String(err);
-          if (action === "assign_node" && !force && providerId && uuid && nodeId && message.includes("排他占用")) {
-            modal.pendingForce = { providerId, uuid, nodeId, message };
-          } else {
-            modal.error = message;
-          }
-        }
-      } finally {
-        if (modal.kind === "proxy-pool") {
-          modal.saving = false;
-          render();
-        }
-      }
-    };
+    ) => runProxyAssignmentAction(ppModal, action, providerId, uuid, nodeId, force);
     document.querySelector("#pool-recheck-btn")?.addEventListener("click", async () => {
       await runProxyAssignment("recheck", null, null, null, false);
     });
@@ -9392,28 +9700,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         );
       });
     });
-    document.querySelector("#pool-share-pending-btn")?.addEventListener("click", async () => {
-      if (modal.kind !== "proxy-pool" || !modal.pendingForce) return;
-      const pending = modal.pendingForce;
-      await runProxyAssignment(
-        "share_node",
-        pending.providerId,
-        pending.uuid,
-        pending.nodeId,
-        false
-      );
-    });
-    document.querySelector("#pool-force-assign-btn")?.addEventListener("click", async () => {
-      if (modal.kind !== "proxy-pool" || !modal.pendingForce) return;
-      const pending = modal.pendingForce;
-      await runProxyAssignment(
-        "assign_node",
-        pending.providerId,
-        pending.uuid,
-        pending.nodeId,
-        true
-      );
-    });
+    bindProxyAssignmentPendingButtons(ppModal);
 
     document.querySelector("#pool-delete-btn")?.addEventListener("click", async () => {
       if (modal.kind !== "proxy-pool" || !modal.poolId || modal.saving) return;
@@ -9427,6 +9714,78 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     });
+  }
+
+  // 账号卡代理徽标 / 详情抽屉的换节点入口。走 setModal 同一条路，
+  // 原生 webview 会被 set_modal_active 隐藏，弹窗不会被网页盖住。
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-account-proxy-node-uuid]")
+    .forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (modal.kind !== "none") return;
+        const uuid = btn.dataset.accountProxyNodeUuid;
+        const targetPid = resolveElementProviderId(btn, provider.id);
+        const acc = state.accounts.find(
+          (a) => a.providerId === targetPid && a.uuid === uuid
+        );
+        if (!acc?.proxyPoolId) return;
+        await setModal({
+          kind: "account-proxy-node",
+          providerId: acc.providerId,
+          uuid: acc.uuid,
+          selectedNodeId: acc.proxyPoolNodeId ?? null,
+        });
+      });
+    });
+
+  if (modal.kind === "account-proxy-node") {
+    const nodeModal = modal;
+    const closeNodeModal = async () => {
+      if (modal !== nodeModal || nodeModal.saving) return;
+      await setModal({ kind: "none" });
+    };
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-account-proxy-node-close]")
+      .forEach((btn) => btn.addEventListener("click", closeNodeModal));
+    document
+      .querySelector<HTMLElement>(".inline-modal")
+      ?.addEventListener("mousedown", (ev) => {
+        if (ev.target === ev.currentTarget) void closeNodeModal();
+      });
+    document
+      .querySelector<HTMLSelectElement>("#account-proxy-node-select")
+      ?.addEventListener("change", (ev) => {
+        if (modal !== nodeModal || nodeModal.saving) return;
+        nodeModal.selectedNodeId = (ev.currentTarget as HTMLSelectElement).value || null;
+        // 换了所选节点，上一节点的冲突确认/报错就过期了。
+        nodeModal.pendingForce = null;
+        nodeModal.error = undefined;
+        rerenderPreservingScroll();
+        document
+          .querySelector<HTMLSelectElement>("#account-proxy-node-select")
+          ?.focus({ preventScroll: true });
+      });
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-account-proxy-node-action]")
+      .forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (modal !== nodeModal || nodeModal.saving) return;
+          const select = document.querySelector<HTMLSelectElement>(
+            "#account-proxy-node-select"
+          );
+          await runProxyAssignmentAction(
+            nodeModal,
+            btn.dataset.accountProxyNodeAction ?? "",
+            nodeModal.providerId,
+            nodeModal.uuid,
+            select ? select.value : nodeModal.selectedNodeId,
+            false,
+            true
+          );
+        });
+      });
+    bindProxyAssignmentPendingButtons(nodeModal, true);
   }
 
   // v0.4.0 从 #smart-switch-btn 内联逻辑抽出的函数：按目标 provider 切到余量最多账号。
@@ -11645,6 +12004,7 @@ async function bootstrap(): Promise<void> {
         !(modal.kind === "external-agents" && modal.saving) &&
         !(modal.kind === "settings" && modal.saving) &&
         !(modal.kind === "proxy-pool" && modal.saving) &&
+        !(modal.kind === "account-proxy-node" && modal.saving) &&
         !(
           modal.kind === "sync" &&
           (modal.lanShareBusy ||

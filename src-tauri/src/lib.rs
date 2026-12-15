@@ -987,6 +987,7 @@ async fn preview_existing_proxy_migration(
 
 #[tauri::command]
 async fn migrate_existing_proxies_to_pool(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   name: Option<String>,
@@ -994,7 +995,7 @@ async fn migrate_existing_proxies_to_pool(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以把独立代理收进池".to_string());
   }
-  mgr.migrate_existing_proxies_to_pool(name.as_deref()).await
+  mgr.migrate_existing_proxies_to_pool(&app, name.as_deref()).await
 }
 
 #[tauri::command]
