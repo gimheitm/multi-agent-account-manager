@@ -85,30 +85,78 @@ type AccountProxyHealthResult = {
 };
 
 const proxyHealthMap = new Map<string, AccountProxyHealthResult>();
+// 徽标是快照而非实时状态：5 分钟内切回同一平台不重测，避免非池
+// 独立代理账号每次切平台都被逐个真测一遍。无成功记录、或有已配置
+// 代理的账号缺记录（新账号/上次检测中途加入）时不受新鲜期限制。
+const PROXY_HEALTH_FRESH_MS = 5 * 60 * 1000;
+const proxyHealthCheckedAt = new Map<ProviderId, number>();
+// 待检测平台 -> 是否强制（保存代理池后）。检测进行中来的请求入队
+// 补跑，不再直接丢弃；同平台重复请求合并，强制优先。
+const proxyHealthPending = new Map<ProviderId, boolean>();
 let proxyHealthInFlight = false;
+let proxyHealthObservedProviderId: ProviderId | null = null;
 
 function proxyHealthKey(providerId: ProviderId, uuid: string): string {
   return `${providerId}:${uuid}`;
 }
 
-async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
+function proxyHealthIsFresh(providerId: ProviderId): boolean {
+  const checkedAt = proxyHealthCheckedAt.get(providerId);
+  if (checkedAt === undefined || Date.now() - checkedAt >= PROXY_HEALTH_FRESH_MS) {
+    return false;
+  }
+  return !(snapshot?.accounts ?? []).some(
+    (acc) =>
+      acc.providerId === providerId &&
+      Boolean(acc.proxyPoolId || acc.proxyUrl) &&
+      !proxyHealthMap.has(proxyHealthKey(acc.providerId, acc.uuid))
+  );
+}
+
+async function refreshProxyHealth(providerId: ProviderId, force = false): Promise<void> {
+  proxyHealthPending.set(providerId, force || proxyHealthPending.get(providerId) === true);
   if (proxyHealthInFlight) return;
   proxyHealthInFlight = true;
   try {
-    const list = await invoke<AccountProxyHealthResult[]>("check_accounts_proxy_health", {
-      providerId,
-    });
-    for (const item of list) {
-      proxyHealthMap.set(proxyHealthKey(item.providerId, item.uuid), item);
+    while (proxyHealthPending.size > 0) {
+      const [nextProviderId, nextForce] = proxyHealthPending.entries().next().value as [
+        ProviderId,
+        boolean,
+      ];
+      proxyHealthPending.delete(nextProviderId);
+      // 出队时再判新鲜期：排队期间刚测完的平台不用白测一遍。
+      if (!nextForce && proxyHealthIsFresh(nextProviderId)) continue;
+      try {
+        const list = await invoke<AccountProxyHealthResult[]>("check_accounts_proxy_health", {
+          providerId: nextProviderId,
+        });
+        for (const item of list) {
+          proxyHealthMap.set(proxyHealthKey(item.providerId, item.uuid), item);
+        }
+        // 只有成功才记新鲜；失败不记，下次切入该平台会重试。
+        proxyHealthCheckedAt.set(nextProviderId, Date.now());
+        if (modal.kind === "none") {
+          rerenderPreservingScroll();
+        }
+      } catch (err) {
+        console.warn("代理健康检测失败", err);
+      }
     }
-    if (modal.kind === "none") {
-      rerenderPreservingScroll();
-    }
-  } catch (err) {
-    console.warn("代理健康检测失败", err);
   } finally {
     proxyHealthInFlight = false;
   }
+}
+
+// 切平台的统一收口：无论桌面/移动页签、跨平台切账号、群聊还是后端
+// 回推，selectedProviderId 的变化最终都会经过 render。在这里观察，
+// 就不用在每个入口分别补调用（也漏不掉）。
+function observeSelectedProviderForProxyHealth(state: ManagerSnapshot): void {
+  if (proxyHealthObservedProviderId === state.selectedProviderId) return;
+  proxyHealthObservedProviderId = state.selectedProviderId;
+  const providerId = state.selectedProviderId;
+  queueMicrotask(() => {
+    void refreshProxyHealth(providerId);
+  });
 }
 
 
@@ -6828,6 +6876,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  observeSelectedProviderForProxyHealth(snapshot);
   const preservedAvatarVideos = collectAvatarVideos(root);
   saveChatMessageScrollPositions();
 
@@ -11315,7 +11364,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       if (saved && modal === currentModal) {
         await setModal({ kind: "none" });
-        void refreshProxyHealth(provider.id);
+        void refreshProxyHealth(provider.id, true);
       }
     } else if (currentModal.kind === "remove") {
       await setModal({ kind: "none" });
