@@ -94,7 +94,7 @@ const proxyHealthCheckedAt = new Map<ProviderId, number>();
 // 补跑，不再直接丢弃；同平台重复请求合并，强制优先。
 const proxyHealthPending = new Map<ProviderId, boolean>();
 let proxyHealthInFlight = false;
-let proxyHealthObservedProviderId: ProviderId | null = null;
+let proxyHealthObservedKey: string | null = null;
 
 function proxyHealthKey(providerId: ProviderId, uuid: string): string {
   return `${providerId}:${uuid}`;
@@ -149,11 +149,24 @@ async function refreshProxyHealth(providerId: ProviderId, force = false): Promis
 
 // 切平台的统一收口：无论桌面/移动页签、跨平台切账号、群聊还是后端
 // 回推，selectedProviderId 的变化最终都会经过 render。在这里观察，
-// 就不用在每个入口分别补调用（也漏不掉）。
+// 就不用在每个入口分别补调用（也漏不掉）。观察键带上当前平台缺记录
+// 的账号，同平台新配了代理的账号不用等切走再回来；检测失败时键不
+// 变、不会被频繁的 render 反复重试，切走再切回才重试。
 function observeSelectedProviderForProxyHealth(state: ManagerSnapshot): void {
-  if (proxyHealthObservedProviderId === state.selectedProviderId) return;
-  proxyHealthObservedProviderId = state.selectedProviderId;
   const providerId = state.selectedProviderId;
+  const missing = state.accounts
+    .filter(
+      (acc) =>
+        acc.providerId === providerId &&
+        Boolean(acc.proxyPoolId || acc.proxyUrl) &&
+        !proxyHealthMap.has(proxyHealthKey(acc.providerId, acc.uuid))
+    )
+    .map((acc) => acc.uuid)
+    .sort()
+    .join(",");
+  const key = `${providerId}:${missing}`;
+  if (proxyHealthObservedKey === key) return;
+  proxyHealthObservedKey = key;
   queueMicrotask(() => {
     void refreshProxyHealth(providerId);
   });
