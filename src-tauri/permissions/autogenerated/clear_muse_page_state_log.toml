@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clear-muse-page-state-log"
+description = "Enables the clear_muse_page_state_log command without any pre-configured scope."
+commands.allow = ["clear_muse_page_state_log"]
+
+[[permission]]
+identifier = "deny-clear-muse-page-state-log"
+description = "Denies the clear_muse_page_state_log command without any pre-configured scope."
+commands.deny = ["clear_muse_page_state_log"]

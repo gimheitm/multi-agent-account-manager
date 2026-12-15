@@ -850,10 +850,18 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         if (!s) return;
         pageErrors.push({ t: Date.now(), k: kind, m: s });
         if (pageErrors.length > 12) pageErrors.splice(0, pageErrors.length - 12);
+        // 页面状态日志只收分类枚举：原文在观测脚本内分类后即丢。
+        if (typeof window.__maamObsError === 'function') window.__maamObsError(kind, s);
       } catch (_) {}
     };
     try {
       window.addEventListener('error', (ev) => {
+        try {
+          const t = ev && ev.target;
+          if (t && t.tagName && typeof window.__maamObsResource === 'function') {
+            window.__maamObsResource(t.tagName, t.src || t.href || '');
+          }
+        } catch (_) {}
         pushPageErr('error', (ev && ev.message) || (ev && ev.error && ev.error.stack) || 'script error');
       }, true);
       window.addEventListener('unhandledrejection', (ev) => {
@@ -1336,17 +1344,34 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         return;
       }
       if (!isPrimaryHost) return;
+      // 页面状态日志：过了 90 秒节流、真正要跑手术才记 start，
+      // end 带 outcome / 时长 / 走过哪些阶段。TURBOPACK push 钩子本身不记事件。
+      const obsQuota = (ev, d) => {
+        try { if (typeof window.__maamObsPush === 'function') window.__maamObsPush('quota', ev, d); } catch (_) {}
+      };
+      const quotaStartedAt = Date.now();
+      const quotaStages = { tp_hook: false, scripts_scan: false, preload: false, sub_module: false, call_server: false };
+      let quotaOutcome = 'no_map';
+      const quotaEnd = () => obsQuota('end', Object.assign(
+        { outcome: quotaOutcome, ms: Date.now() - quotaStartedAt, force: Boolean(force) }, quotaStages));
+      obsQuota('start', { force: Boolean(force) });
       const tpGlobal = globalThis.TURBOPACK;
-      if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return;
+      if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') {
+        quotaOutcome = 'no_tp';
+        quotaEnd();
+        return;
+      }
       window.__maamQuotaInflight = true;
       try {
         if (!window.__maamTp) {
+          quotaStages.tp_hook = true;
           tpGlobal.push(['__maam_init__', 999999991, (ctx) => { window.__maamTp = ctx; }]);
           tpGlobal.push(['__maam_run__', { otherChunks: [], runtimeModuleIds: [999999991] }]);
         }
         const tp = window.__maamTp;
-        if (!tp) return;
+        if (!tp) { quotaOutcome = 'no_tp'; return; }
         if (!window.__maamSubModId && !window.__maamPreloadModId && !window.__maamScriptsScanned) {
+          quotaStages.scripts_scan = true;
           window.__maamScriptsScanned = true;
           const scripts = Array.from(document.querySelectorAll('script[src*="/_next/static/"]'));
           for (const sc of scripts) {
@@ -1362,16 +1387,19 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           }
         }
         if (!window.__maamSubModId && window.__maamPreloadModId && typeof tp.A === 'function') {
+          quotaStages.preload = true;
           await tp.A(window.__maamPreloadModId).catch(() => {});
         }
         if (window.__maamSubModId && typeof tp.i === 'function') {
           const mod = tp.i(window.__maamSubModId);
           const fn = mod && (mod.f || mod.default || Object.values(mod).find((x) => typeof x === 'function'));
           if (typeof fn === 'function') {
+            quotaStages.sub_module = true;
             const res = await fn({ includeAgreement: true });
             inspectNode(res, 0, true);
             const mapped = mapSub(res);
             if (mapped) {
+              quotaOutcome = 'ok';
               markAuthOk();
               window.__maamQuotaFetchedAt = Date.now();
               saveDetail(mapped);
@@ -1390,10 +1418,12 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         }
         const aid = window.__maamSubActionId || '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
         if (callServerFn && aid) {
+          quotaStages.call_server = true;
           const res = await callServerFn(aid, [{ includeAgreement: true }]);
           inspectNode(res, 0, true);
           const mapped = mapSub(res);
           if (mapped) {
+            quotaOutcome = 'ok';
             markAuthOk();
             window.__maamQuotaFetchedAt = Date.now();
             saveDetail(mapped);
@@ -1402,10 +1432,14 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       } catch (err) {
         const msg = String(err && (err.message || err));
         if (/401|403|unauthenticated|unauthorized|authentication required|checkpoint/i.test(msg)) {
+          quotaOutcome = 'auth_err';
           markAuthInvalid('muse_sub_auth');
+        } else {
+          quotaOutcome = 'other_err';
         }
       } finally {
         window.__maamQuotaInflight = false;
+        quotaEnd();
       }
     };
 
@@ -1782,11 +1816,13 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         window.__maamScanAutoApprove = () => {
           if (window.__maamAutoApprove !== true) return false;
           const target = findApprovalTarget();
+          if (typeof window.__maamObsApproval === 'function') window.__maamObsApproval(Boolean(target));
           if (!target) return false;
           const now = Date.now();
           const last = clickedAt.get(target.button) || 0;
           if (now - last < 4000) return false;
           clickedAt.set(target.button, now);
+          if (typeof window.__maamObsPush === 'function') window.__maamObsPush('page', 'approval_click', {});
           target.button.click();
           return true;
         };
@@ -6117,6 +6153,10 @@ impl SessionManager {
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
     let initial_account_hotkeys = loaded.store.settings.account_hotkeys_enabled;
+    crate::page_obs::init(
+      &app_data_dir,
+      loaded.store.settings.muse_page_state_log_enabled,
+    );
     let initial_provider = loaded
       .store
       .last_committed
@@ -7150,6 +7190,17 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn close_warm_entry(app: &AppHandle, entry: WarmDesktopEntry) {
+    // 全局 try_send 非阻塞，锁内调用也安全。
+    crate::page_obs::record_key(
+      &entry.account_key,
+      Some(entry.view_instance_id),
+      "life",
+      "view_close",
+      serde_json::json!({
+        "age_ms": now_ms().saturating_sub(entry.created_ms),
+        "paint_ready": entry.paint_ready
+      }),
+    );
     entry.alive_flag.store(false, Ordering::SeqCst);
     entry.probe_notify.notify_one();
     if let Some(popup_label) = entry.popup_label {
@@ -11633,6 +11684,73 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// Muse 页面状态观测日志开关：持久化 + 全局门 + 热页标志即时同步，
+  /// 不用刷新账号页。update_app_settings 不携带此字段（逐字段更新），
+  /// 随后保存其它设置不会覆盖它。
+  pub async fn set_muse_page_state_log_enabled(
+    &self,
+    app: &AppHandle,
+    enabled: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let (snap, changed, warm_labels) = {
+      let mut locked = self.inner.lock().await;
+      let changed = locked.store.settings.muse_page_state_log_enabled != enabled;
+      if changed {
+        let previous = locked.store.settings.clone();
+        locked.store.settings.muse_page_state_log_enabled = enabled;
+        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+          locked.store.settings = previous;
+          return Err(err);
+        }
+      }
+      #[cfg(desktop)]
+      let warm_labels = locked
+        .warm_pool
+        .iter()
+        .filter(|(key, _)| key.provider_id.is_muse())
+        .map(|(_, e)| e.webview_label.clone())
+        .collect::<Vec<_>>();
+      #[cfg(not(desktop))]
+      let warm_labels: Vec<String> = Vec::new();
+      (Self::snapshot_from_locked(&locked), changed, warm_labels)
+    };
+    // 关闭事件要在关门前记，开启事件在开门后记，时间线才闭合。
+    if changed && !enabled {
+      crate::page_obs::record_toggle(false);
+    }
+    crate::page_obs::set_enabled(enabled);
+    if changed && enabled {
+      crate::page_obs::record_toggle(true);
+    }
+    #[cfg(desktop)]
+    {
+      let flag = if enabled { "true" } else { "false" };
+      let sync_js = format!(
+        "(() => {{ try {{ if (typeof window.__maamObsSetEnabled === 'function') window.__maamObsSetEnabled({flag}); else window.__maamObsEnabled = {flag}; }} catch (_) {{}} }})()"
+      );
+      for label in warm_labels {
+        if let Some(wv) = app.get_webview(&label) {
+          let _ = wv.eval(&sync_js);
+        }
+      }
+    }
+    #[cfg(not(desktop))]
+    let _ = (app, warm_labels);
+    Ok(snap)
+  }
+
+  pub async fn muse_page_state_log_recent(&self) -> crate::page_obs::PageStateLogRecent {
+    tokio::task::spawn_blocking(crate::page_obs::recent)
+      .await
+      .unwrap_or_default()
+  }
+
+  pub async fn clear_muse_page_state_log(&self) -> crate::page_obs::PageStateLogCleared {
+    tokio::task::spawn_blocking(crate::page_obs::clear)
+      .await
+      .unwrap_or_default()
+  }
+
   pub async fn export_protocol_capture(
     &self,
     app: &AppHandle,
@@ -11841,6 +11959,13 @@ impl SessionManager {
         }
       };
 
+      crate::page_obs::record_key(
+        &key,
+        None,
+        "life",
+        "reload_account",
+        serde_json::json!({ "was_active": action.is_some() }),
+      );
       if let Some((account, app_data_dir, vid)) = action {
         return self
           .open_desktop_session(app, account, app_data_dir, next_seq, vid, false)
@@ -12041,6 +12166,8 @@ impl SessionManager {
       locked.store.settings.max_warm_desktop_views = next_warm;
       locked.store.settings.idle_reclaim_mins = next_idle;
       locked.store.settings.account_hotkeys_enabled = next_account_hotkeys;
+      // muse_page_state_log_enabled 不在本命令参数里：逐字段更新保留
+      // 已有值，只由 set_muse_page_state_log_enabled 改。
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.settings = previous;
         return Err(err);
@@ -14202,7 +14329,7 @@ impl SessionManager {
           let app_handle = app.clone();
           tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(850)).await;
-            if let Some(probe) = Self::eval_identity_probe(&wv).await {
+            if let Some(probe) = Self::eval_identity_probe(&wv, false).await {
               if probe.is_auth {
                 let resolved_identity = if !probe.email.is_empty() {
                   Some(probe.email)
@@ -15163,7 +15290,7 @@ impl SessionManager {
     .focused(false)
     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
     .initialization_script(&format!(
-      "window.__maamAutoApprove = {}; window.__maamAccountHotkeys = {}; window.__maamProtoCapture = {};",
+      "window.__maamAutoApprove = {}; window.__maamAccountHotkeys = {}; window.__maamProtoCapture = {}; window.__maamObsEnabled = {};",
       if self.auto_approve.load(Ordering::SeqCst) {
         "true"
       } else {
@@ -15178,8 +15305,19 @@ impl SessionManager {
         "true"
       } else {
         "false"
+      },
+      if crate::page_obs::enabled() {
+        "true"
+      } else {
+        "false"
       }
-    ))
+    ));
+    // 页面状态观测：只 Muse 账号页、标志之后 LOGIN_CAPTURE 之前
+    // （错误钩子复用它分类）；弹窗 / 临时页不装。永远安装，push 查标志。
+    if key_for_load.provider_id.is_muse() {
+      builder = builder.initialization_script(crate::page_obs::PAGE_OBS_INIT_JS);
+    }
+    let mut builder = builder
     .initialization_script(LOGIN_CAPTURE_INIT_JS)
     .initialization_script(BACKGROUND_RAF_INIT_JS)
     .initialization_script(EMOJI_FALLBACK_INIT_JS)
@@ -15226,7 +15364,24 @@ impl SessionManager {
         return false;
       }
       let can_blank = allow_blank_nav.load(Ordering::SeqCst);
-      match classify_top_level_url(&spec_for_nav, url, can_blank) {
+      let decision = classify_top_level_url(&spec_for_nav, url, can_blank);
+      crate::page_obs::record_key(
+        &key_for_nav,
+        Some(view_instance_id),
+        "life",
+        "navigation",
+        serde_json::json!({
+          "host": crate::page_obs::url_host_cat(url),
+          "path": crate::page_obs::url_path_cat(url),
+          "decision": match decision {
+            NavigationDecision::AllowBlank => "allow_blank",
+            NavigationDecision::AllowHttps => "allow",
+            NavigationDecision::ExternalGoogleOAuth => "external_oauth",
+            NavigationDecision::Deny => "deny",
+          }
+        }),
+      );
+      match decision {
         NavigationDecision::AllowBlank => true,
         NavigationDecision::AllowHttps => true,
         NavigationDecision::ExternalGoogleOAuth => {
@@ -15424,6 +15579,22 @@ impl SessionManager {
       if !alive_load.load(Ordering::SeqCst) {
         return;
       }
+      // 日志点在 handle_page_load 判断之前：Windows 带代理的 Finished
+      // 开头就 return，那条时间线不能丢。只记主机 / 路径类别。
+      crate::page_obs::record_key(
+        &key_for_load,
+        Some(view_instance_id),
+        "life",
+        "page_load",
+        serde_json::json!({
+          "phase": match payload.event() {
+            tauri::webview::PageLoadEvent::Started => "started",
+            tauri::webview::PageLoadEvent::Finished => "finished",
+          },
+          "host": crate::page_obs::url_host_cat(payload.url()),
+          "path": crate::page_obs::url_path_cat(payload.url())
+        }),
+      );
       match payload.event() {
         tauri::webview::PageLoadEvent::Started => {
           load_gen_for_load.fetch_add(1, Ordering::SeqCst);
@@ -15809,6 +15980,17 @@ impl SessionManager {
         return Ok(());
       }
     }
+    crate::page_obs::record_key(
+      key,
+      Some(view_instance_id),
+      "life",
+      "entry_nav",
+      serde_json::json!({
+        "host": crate::page_obs::url_host_cat(&entry_url),
+        "path": crate::page_obs::url_path_cat(&entry_url),
+        "proxy": uses_proxy
+      }),
+    );
     webview.navigate(entry_url).map_err(|err| format!("导航到服务入口失败: {err}"))?;
 
     if uses_proxy {
@@ -15846,6 +16028,22 @@ impl SessionManager {
       return;
     }
     if self.discard_desktop_view_locked(app, &mut locked, &key, view_instance_id, notice.to_owned()) {
+      // 30 秒超时任务无条件醒来，只有真丢弃了页面才算初始加载失败。
+      crate::page_obs::record_key(
+        &key,
+        Some(view_instance_id),
+        "life",
+        "initial_load_fail",
+        serde_json::json!({
+          "reason": if notice.contains("超时") {
+            "timeout"
+          } else if notice.contains("加载失败") {
+            "load_fail"
+          } else {
+            "other"
+          }
+        }),
+      );
       locked.prewarm_failed.insert(key);
       self.emit_snapshot(app, &Self::snapshot_from_locked(&locked));
     }
@@ -15926,6 +16124,13 @@ impl SessionManager {
       Self::apply_desktop_layout_locked(app, &locked);
       Self::snapshot_from_locked(&locked)
     };
+    crate::page_obs::record_key(
+      &key,
+      Some(view_instance_id),
+      "life",
+      "view_insert",
+      serde_json::json!({ "mode": "cold" }),
+    );
     self.emit_snapshot(app, &loading_snap);
 
     // v0.4.1 切号卡顿修复：建 WebView2 放到后台，命令立即返回 loading
@@ -16357,6 +16562,13 @@ impl SessionManager {
       );
     }
 
+    crate::page_obs::record_key(
+      &key,
+      Some(view_instance_id),
+      "life",
+      "view_insert",
+      serde_json::json!({ "mode": "prewarm" }),
+    );
     let result = self
       .attach_desktop_account_webview(
         app, &key, parsed_uuid, &profile_dir, &webview_label, view_instance_id, &alive_flag, &load_gen,
@@ -17209,7 +17421,7 @@ impl SessionManager {
         if !still_needed {
           break;
         }
-        let Some(probe) = Self::eval_identity_probe(&temp_wv).await else {
+        let Some(probe) = Self::eval_identity_probe(&temp_wv, false).await else {
           continue;
         };
         if probe.logged_out {
@@ -17256,6 +17468,10 @@ impl SessionManager {
       let mut has_confirmed_auth = false;
       let mut meta_center_probed = false;
       let mut next_delay_ms: Option<u64> = None;
+      // 页面状态观测（只 Muse 真正落盘）：状态跳变与探针失败 streak。
+      let mut obs_prev_state: Option<&'static str> = None;
+      let mut obs_probe_fail_streak: u64 = 0;
+      let mut obs_probe_fail_since: u64 = 0;
       loop {
         if let Some(delay_ms) = next_delay_ms.take() {
           if consecutive_logged_out == 1 || consecutive_page_error == 1 {
@@ -17301,7 +17517,7 @@ impl SessionManager {
 
         if let Some(p_label) = popup_label {
           if let Some(p_wv) = app.get_webview(&p_label) {
-            if let Some(probe) = Self::eval_identity_probe(&p_wv).await {
+            if let Some(probe) = Self::eval_identity_probe(&p_wv, false).await {
               let popup_hint = if !probe.email.is_empty() {
                 Some(probe.email)
               } else if !probe.typed.is_empty() {
@@ -17330,10 +17546,61 @@ impl SessionManager {
           }
           break;
         };
-        let Some(probe) = Self::eval_identity_probe(&main_wv).await else {
+        let Some(probe) =
+          Self::eval_identity_probe(&main_wv, key.provider_id.is_muse()).await
+        else {
+          // eval 失败 / 1200ms 超时 / 解析失败都算探针失败：只记 streak 起点。
+          obs_probe_fail_streak += 1;
+          if obs_probe_fail_streak == 1 {
+            obs_probe_fail_since = now_ms();
+            crate::page_obs::record_key(
+              &key,
+              Some(view_instance_id),
+              "watcher",
+              "probe_fail",
+              serde_json::json!({ "streak": 1 }),
+            );
+          }
           next_delay_ms = Some(if tick_count < 6 { 800 } else { 6500 });
           continue;
         };
+        if obs_probe_fail_streak > 0 {
+          crate::page_obs::record_key(
+            &key,
+            Some(view_instance_id),
+            "watcher",
+            "probe_recovered",
+            serde_json::json!({
+              "streak": obs_probe_fail_streak,
+              "ms": now_ms().saturating_sub(obs_probe_fail_since)
+            }),
+          );
+          obs_probe_fail_streak = 0;
+        }
+        if let Some(obs) = &probe.obs {
+          crate::page_obs::ingest_page_drain(&key, view_instance_id, obs);
+        }
+        {
+          let obs_state = if probe.is_auth {
+            "auth"
+          } else if probe.logged_out {
+            "logged_out"
+          } else if !probe.page_error.is_empty() {
+            "page_error"
+          } else {
+            "loading"
+          };
+          if obs_prev_state != Some(obs_state) {
+            crate::page_obs::record_key(
+              &key,
+              Some(view_instance_id),
+              "watcher",
+              "state",
+              serde_json::json!({ "from": obs_prev_state.unwrap_or("none"), "to": obs_state }),
+            );
+            obs_prev_state = Some(obs_state);
+          }
+        }
 
         if let Some(idx) = probe.pending_hotkey {
           let mgr_hotkey = Arc::clone(&mgr);
@@ -17478,6 +17745,19 @@ impl SessionManager {
             let summary_changed = mgr
               .record_page_error_diag(&key, &probe.page_error, &probe.page_diag)
               .await;
+            if consecutive_page_error == 2 {
+              // 摘要自由文本可能带未知主机名，只记压好的类别 + 状态码。
+              let (class, status) = crate::page_obs::classify_page_error_summary(
+                &summarize_page_error_diag(&probe.page_diag),
+              );
+              crate::page_obs::record_key(
+                &key,
+                Some(view_instance_id),
+                "watcher",
+                "page_error_confirmed",
+                serde_json::json!({ "summary": class, "status": status.unwrap_or(0) }),
+              );
+            }
             mgr
               .apply_page_error_state(&app, key.clone(), view_instance_id, probe.page_error)
               .await;
@@ -17505,12 +17785,30 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  async fn eval_identity_probe(webview: &tauri::Webview) -> Option<DesktopProbeResult> {
+  async fn eval_identity_probe(
+    webview: &tauri::Webview,
+    drain_obs: bool,
+  ) -> Option<DesktopProbeResult> {
+    // drain 时包一层：探针的多个返回字面量不动，JSON.parse 后挂观测
+    // 队列；探针本身抛错也走兜底字面量，观测不丢、探针语义不变。
+    let script = if drain_obs {
+      [
+        "(() => { let s = null; try { s = ",
+        IDENTITY_PROBE_JS,
+        "; } catch (_) {} let r = null; try { r = JSON.parse(s); } catch (_) {} \
+         if (!r || typeof r !== 'object') r = { auth: false, loggedOut: false, staleSession: false, pageError: '', pageDiag: '', typed: '', email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey: null }; \
+         try { if (typeof window.__maamObsDrain === 'function') r.obs = window.__maamObsDrain(); } catch (_) {} \
+         return JSON.stringify(r); })()",
+      ]
+      .concat()
+    } else {
+      IDENTITY_PROBE_JS.to_string()
+    };
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let tx_cell = Arc::new(std::sync::Mutex::new(Some(tx)));
     let tx_inner = Arc::clone(&tx_cell);
     webview
-      .eval_with_callback(IDENTITY_PROBE_JS, move |raw| {
+      .eval_with_callback(&script, move |raw| {
         if let Some(sender) = tx_inner.lock().unwrap().take() {
           let _ = sender.send(raw);
         }
@@ -17582,6 +17880,7 @@ impl SessionManager {
       .get("pendingHotkey")
       .and_then(|v| v.as_u64())
       .map(|n| n as u8);
+    let obs = val.get("obs").filter(|v| v.is_object()).cloned();
 
     Some(DesktopProbeResult {
       is_auth,
@@ -17597,6 +17896,7 @@ impl SessionManager {
       quota_pct,
       quota_detail,
       pending_hotkey,
+      obs,
     })
   }
 
@@ -17766,6 +18066,13 @@ impl SessionManager {
       (token, fingerprint, if immediate { 0 } else { delay_secs })
     };
     let (token, fingerprint, delay_secs) = scheduled;
+    crate::page_obs::record_key(
+      &key,
+      Some(view_instance_id),
+      "life",
+      "page_error_retry_scheduled",
+      serde_json::json!({ "delay_s": delay_secs, "immediate": immediate }),
+    );
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
       if delay_secs > 0 {
@@ -17798,6 +18105,13 @@ impl SessionManager {
     token: u64,
     fingerprint: &Option<String>,
   ) {
+    crate::page_obs::record_key(
+      key,
+      Some(view_instance_id),
+      "life",
+      "page_error_retry_run",
+      serde_json::json!({}),
+    );
     let label = {
       let locked = self.inner.lock().await;
       let pending_ok = locked.warm_pool.get(key).is_some_and(|e| {
@@ -17819,7 +18133,7 @@ impl SessionManager {
       self.clear_page_error_retry_pending(key, view_instance_id, token).await;
       return;
     };
-    let still_error = Self::eval_identity_probe(&webview).await.is_some_and(|probe| {
+    let still_error = Self::eval_identity_probe(&webview, false).await.is_some_and(|probe| {
       !probe.is_auth && !probe.logged_out && is_retryable_page_error(key, &probe.page_error)
     });
     if !still_error {
@@ -17845,6 +18159,13 @@ impl SessionManager {
       locked.account_page_error_summaries.remove(key);
       Self::snapshot_from_locked(&locked)
     };
+    crate::page_obs::record_key(
+      key,
+      Some(view_instance_id),
+      "life",
+      "page_error_reload",
+      serde_json::json!({}),
+    );
     let _ = webview.eval("window.location.reload()");
     self.emit_snapshot(app, &snap);
   }
@@ -23025,6 +23346,13 @@ impl SessionManager {
           )
           .await;
         if app.get_webview(wv.label()).is_some() {
+          crate::page_obs::record_key(
+            member_key,
+            Some(view_instance_id),
+            "life",
+            "group_reload",
+            serde_json::json!({}),
+          );
           let _ = wv.eval("window.location.reload()");
           Self::wait_webview_settled(&wv, 18).await;
           tokio::time::sleep(std::time::Duration::from_millis(900)).await;
@@ -23500,6 +23828,8 @@ struct DesktopProbeResult {
   quota_pct: Option<u8>,
   quota_detail: Option<QuotaDetail>,
   pending_hotkey: Option<u8>,
+  /// 页面状态观测 drain（不可信，page_obs 白名单校验后才落盘）。
+  obs: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

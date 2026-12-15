@@ -39,6 +39,60 @@ struct PoolListenerEntry {
 }
 static POOL_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, PoolListenerEntry>>> = OnceLock::new();
 
+/// 页面状态观测的隧道上下文：只有池路由拿得到账号；非池桥（带账密
+/// http / socks 的本地转发）与直连没有账号归属，是日志盲区。
+struct TunnelObs {
+  acct: String,
+  host: &'static str,
+  req: &'static str,
+}
+
+/// 上游指纹前缀（与代理池节点指纹同源），绝不记代理 URL / 凭据。
+fn upstream_fp(upstream: &url::Url) -> String {
+  crate::proxy_pool::manual_fingerprint(upstream.as_str())[..8].to_string()
+}
+
+fn log_upstream_changed(acct: &Option<String>, old: &url::Url, new: &url::Url) {
+  if let Some(acct) = acct {
+    if old != new {
+      crate::page_obs::record_acct(
+        acct,
+        None,
+        "bridge",
+        "upstream_changed",
+        serde_json::json!({ "from_fp": upstream_fp(old), "to_fp": upstream_fp(new) }),
+      );
+    }
+  }
+}
+
+/// 连接失败原文可能带上游状态行 / 地址，只压成错误类别。
+fn classify_bridge_error(err: &str) -> &'static str {
+  let s = err.to_ascii_lowercase();
+  if s.contains("超时") || s.contains("timeout") || s.contains("timed out") {
+    "timeout"
+  } else if s.contains("socks5") {
+    "socks"
+  } else if s.contains("certificate") || s.contains("tls") || s.contains("ssl") {
+    "tls"
+  } else if s.contains("拒绝 connect") || s.contains("状态码") {
+    "rejected"
+  } else if s.contains("refused") || s.contains("10061") {
+    "refused"
+  } else if s.contains("dns")
+    || s.contains("lookup")
+    || s.contains("11001")
+    || s.contains("name or service")
+    || s.contains("no such host")
+  {
+    "dns"
+  } else if s.contains("reset") || s.contains("10054") {
+    "reset"
+  } else {
+    "other"
+  }
+}
+
 pub fn resolve_pool_http_proxy(
   account_key: &str,
   pool_id: &str,
@@ -46,11 +100,13 @@ pub fn resolve_pool_http_proxy(
 ) -> Result<url::Url, String> {
   let map = POOL_ACCOUNT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理池路由锁异常".to_string())?;
+  let obs_acct = crate::page_obs::acct_for_route_key(account_key);
   if let Some(entry) = guard.get(account_key) {
     let url_clone = entry.local_url.clone();
     let pid = pool_id.to_string();
     match entry.state.try_write() {
       Ok(mut w) => {
+        log_upstream_changed(&obs_acct, &w.upstream, &upstream);
         w.pool_id = pid;
         w.upstream = upstream;
       }
@@ -58,6 +114,7 @@ pub fn resolve_pool_http_proxy(
         let state_clone = Arc::clone(&entry.state);
         tauri::async_runtime::spawn(async move {
           let mut w = state_clone.write().await;
+          log_upstream_changed(&obs_acct, &w.upstream, &upstream);
           w.pool_id = pid;
           w.upstream = upstream;
         });
@@ -77,11 +134,21 @@ pub fn resolve_pool_http_proxy(
   let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
     .map_err(|e| format!("生成代理池地址失败: {e}"))?;
 
+  if let Some(acct) = &obs_acct {
+    crate::page_obs::record_acct(
+      acct,
+      None,
+      "bridge",
+      "route_created",
+      serde_json::json!({ "fp": upstream_fp(&upstream) }),
+    );
+  }
   let state_arc = Arc::new(RwLock::new(PoolRouteState {
     pool_id: pool_id.to_string(),
     upstream,
   }));
   let state_for_task = Arc::clone(&state_arc);
+  let route_key_for_task: Arc<str> = Arc::from(account_key);
   let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
@@ -93,8 +160,9 @@ pub fn resolve_pool_http_proxy(
         accepted = listener.accept() => {
           let Ok((stream, _)) = accepted else { break };
           let st = Arc::clone(&state_for_task);
+          let route_key = Arc::clone(&route_key_for_task);
           tauri::async_runtime::spawn(async move {
-            let _ = handle_pool_client(stream, st).await;
+            let _ = handle_pool_client(stream, st, route_key).await;
           });
         }
       }
@@ -117,6 +185,15 @@ pub fn remove_account_route(account_key: &str) {
   if let Some(map) = POOL_ACCOUNT_MAP.get() {
     if let Ok(mut guard) = map.lock() {
       if let Some(mut entry) = guard.remove(account_key) {
+        if let Some(acct) = crate::page_obs::acct_for_route_key(account_key) {
+          crate::page_obs::record_acct(
+            &acct,
+            None,
+            "bridge",
+            "route_removed",
+            serde_json::json!({}),
+          );
+        }
         if let Some(tx) = entry.shutdown.take() {
           let _ = tx.send(());
         }
@@ -608,7 +685,9 @@ async fn finish_tunnel(
   send_200: bool,
   extra_downstream: Vec<u8>,
   extra_upstream: &[u8],
+  obs: Option<TunnelObs>,
 ) -> Result<(), String> {
+  let started = std::time::Instant::now();
   if send_200 {
     client
       .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -621,7 +700,57 @@ async fn finish_tunnel(
   if !extra_downstream.is_empty() {
     client.write_all(&extra_downstream).await.map_err(|e| e.to_string())?;
   }
-  let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+  let result = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+  if let Some(obs) = obs {
+    // 只记长隧道（≥60 秒，实时通道量级）或 copy 出错的关闭：
+    // 普通请求隧道高频短命，记了只会淹掉时间线。
+    let ms = started.elapsed().as_millis() as u64;
+    let (up, down, copy_err, err) = match &result {
+      Ok((up, down)) => (*up, *down, false, "none"),
+      Err(e) => (
+        0,
+        0,
+        true,
+        match e.kind() {
+          std::io::ErrorKind::ConnectionReset => "reset",
+          std::io::ErrorKind::ConnectionAborted => "abort",
+          std::io::ErrorKind::BrokenPipe => "broken_pipe",
+          std::io::ErrorKind::TimedOut => "timeout",
+          _ => "other",
+        },
+      ),
+    };
+    // 长隧道关闭永不去抖（关键时间线）；短隧道 copy 出错可能是
+    // 浏览器批量 abort，同类 30 秒去抖带计数。
+    let tunnel_n = if ms >= 60_000 {
+      Some(1)
+    } else if copy_err {
+      crate::page_obs::bridge_error_debounce(&format!(
+        "tunnel|{}|{}|{err}",
+        obs.acct, obs.host
+      ))
+    } else {
+      None
+    };
+    if let Some(tunnel_n) = tunnel_n {
+      crate::page_obs::record_acct(
+        &obs.acct,
+        None,
+        "bridge",
+        "tunnel_close",
+        serde_json::json!({
+          "host": obs.host,
+          "req": obs.req,
+          "ms": ms,
+          "up": up,
+          "down": down,
+          "copy_err": copy_err,
+          "err": err,
+          "n": tunnel_n
+        }),
+      );
+    }
+  }
   Ok(())
 }
 
@@ -642,7 +771,7 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
 
   match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
     Ok((remote, send_200, extra_downstream)) => {
-      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await
+      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes, None).await
     }
     Err(err) => {
       if method.eq_ignore_ascii_case("CONNECT") {
@@ -653,7 +782,11 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
   }
 }
 
-async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteState>>) -> Result<(), String> {
+async fn handle_pool_client(
+  mut client: TcpStream,
+  state: Arc<RwLock<PoolRouteState>>,
+  account_key: Arc<str>,
+) -> Result<(), String> {
   let _ = client.set_nodelay(true);
   // 读请求头 10s 超时：客户端连上不发头不能永久挂一个 task。
   // 只包请求头，不动 read_http_head 本体（它还读上游 CONNECT 响应头）。
@@ -668,12 +801,39 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
 
+  // 目标只压主机类别（CONNECT 权威 / 明文 URL 本身不落盘）。
+  let obs = crate::page_obs::acct_for_route_key(&account_key).map(|acct| {
+    let (host, req) = if method.eq_ignore_ascii_case("CONNECT") {
+      (
+        split_host_port(target, 443)
+          .map(|(h, _)| crate::page_obs::host_cat(Some(&h)))
+          .unwrap_or("unknown"),
+        "connect",
+      )
+    } else {
+      (
+        url::Url::parse(target)
+          .map(|u| crate::page_obs::url_host_cat(&u))
+          .unwrap_or("unknown"),
+        "plain",
+      )
+    };
+    TunnelObs { acct, host, req }
+  });
   let upstream = { state.read().await.upstream.clone() };
   match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
     Ok((remote, send_200, extra_downstream)) => {
-      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await
+      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes, obs).await
     }
-    Err(_) => {
+    Err(err) => {
+      if let Some(obs) = &obs {
+        crate::page_obs::record_bridge_connect_fail(
+          &obs.acct,
+          obs.host,
+          obs.req,
+          classify_bridge_error(&err),
+        );
+      }
       let _ = client
         .write_all(
           b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: assigned-node-unavailable\r\n\r\n",

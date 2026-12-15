@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-muse-page-state-log-enabled"
+description = "Enables the set_muse_page_state_log_enabled command without any pre-configured scope."
+commands.allow = ["set_muse_page_state_log_enabled"]
+
+[[permission]]
+identifier = "deny-set-muse-page-state-log-enabled"
+description = "Denies the set_muse_page_state_log_enabled command without any pre-configured scope."
+commands.deny = ["set_muse_page_state_log_enabled"]

@@ -205,6 +205,11 @@ pub struct AppSettings {
   /// Ctrl/Cmd+1~9 与 Ctrl/Cmd+↑↓/[ ] 快捷切号；旧数据无此字段时默认开。
   #[serde(default = "default_true")]
   pub account_hotkeys_enabled: bool,
+  /// Muse 页面状态观测日志（本机脱敏诊断，见 page_obs.rs）；旧数据默认开。
+  /// 只由 set_muse_page_state_log_enabled 改，update_app_settings 不携带
+  /// 此字段、保存设置时必须保留已有值。
+  #[serde(default = "default_true")]
+  pub muse_page_state_log_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -221,6 +226,7 @@ impl Default for AppSettings {
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
       account_hotkeys_enabled: true,
+      muse_page_state_log_enabled: true,
     }
   }
 }
@@ -1292,6 +1298,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       settings.account_hotkeys_enabled = v;
     }
     if let Some(v) = settings_obj
+      .get("musePageStateLogEnabled")
+      .or_else(|| settings_obj.get("muse_page_state_log_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.muse_page_state_log_enabled = v;
+    }
+    if let Some(v) = settings_obj
       .get("idleReclaimMins")
       .or_else(|| settings_obj.get("idle_reclaim_mins"))
       .and_then(|v| v.as_u64())
@@ -2345,6 +2358,25 @@ mod tests {
     assert!(!store.settings.minimize_to_tray);
     assert_eq!(store.settings.global_shortcut, "Alt+Space");
     assert!(!store.settings.account_hotkeys_enabled);
+    assert!(
+      store.settings.muse_page_state_log_enabled,
+      "旧数据无页面状态日志字段时默认开"
+    );
+  }
+
+  #[test]
+  fn page_state_log_setting_round_trips() {
+    // 手动迁移路径必须读回显式关闭，否则重启又默认开。
+    let raw = json!({
+      "version": 2,
+      "settings": { "musePageStateLogEnabled": false },
+      "accounts": []
+    });
+    let (store, _) = migrate_from_value(raw).expect("migrate should succeed");
+    assert!(!store.settings.muse_page_state_log_enabled);
+    let serialized = serde_json::to_value(&store.settings).unwrap();
+    assert_eq!(serialized["musePageStateLogEnabled"], false);
+    assert!(super::AppSettings::default().muse_page_state_log_enabled);
   }
 
   #[test]

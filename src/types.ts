@@ -67,7 +67,17 @@ export interface AppSettings {
   maxWarmDesktopViews?: number;
   idleReclaimMins?: number;
   accountHotkeysEnabled?: boolean;
+  // Muse 页面状态观测日志（本机排查用）；缺省按开启处理
+  musePageStateLogEnabled?: boolean;
   webdav?: WebDavConfig;
+}
+
+export interface MusePageStateLogExport {
+  text: string;
+  entryCount: number;
+  truncated: boolean;
+  oldestAtMs: number | null;
+  newestAtMs: number | null;
 }
 
 export interface ProxyTestResult {

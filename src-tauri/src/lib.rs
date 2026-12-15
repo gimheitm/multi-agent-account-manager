@@ -3,6 +3,8 @@ mod browser_bridge;
 mod group_attachments;
 mod group_context;
 mod group_transport;
+#[cfg_attr(not(desktop), allow(dead_code))]
+mod page_obs;
 mod platform;
 mod protocol_client;
 mod protocol_hark;
@@ -686,6 +688,41 @@ async fn export_protocol_capture(
     return Err("仅账号管理页可以导出协议抓包日志".to_string());
   }
   mgr.export_protocol_capture(&app).await
+}
+
+#[tauri::command]
+async fn set_muse_page_state_log_enabled(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换页面状态日志".to_string());
+  }
+  mgr.set_muse_page_state_log_enabled(&app, enabled).await
+}
+
+#[tauri::command]
+async fn get_muse_page_state_log_recent(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<page_obs::PageStateLogRecent, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取页面状态日志".to_string());
+  }
+  Ok(mgr.muse_page_state_log_recent().await)
+}
+
+#[tauri::command]
+async fn clear_muse_page_state_log(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<page_obs::PageStateLogCleared, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以清空页面状态日志".to_string());
+  }
+  Ok(mgr.clear_muse_page_state_log().await)
 }
 
 #[tauri::command]
@@ -1972,6 +2009,9 @@ pub fn run() {
       export_chat_markdown,
       set_protocol_capture_enabled,
       export_protocol_capture,
+      set_muse_page_state_log_enabled,
+      get_muse_page_state_log_recent,
+      clear_muse_page_state_log,
       remove_account,
       reorder_accounts,
       reload_account,

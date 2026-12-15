@@ -25,6 +25,7 @@ import type {
   InstallUpdateOutcome,
   LanSyncShareInfo,
   ManagerSnapshot,
+  MusePageStateLogExport,
   ProviderId,
   ProviderInfo,
   ProxyPool,
@@ -465,6 +466,10 @@ type ModalMode =
       bridgeRequireApproval: boolean;
       bridgeStatus?: BrowserBridgeStatus | null;
       bridgeBusy?: boolean;
+      // Muse 页面状态日志节的瞬时状态（不持久化；开关本身读 snapshot 设置）
+      pageStateLogBusy?: boolean;
+      pageStateLogHint?: string;
+      pageStateLogConfirmClear?: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -2857,6 +2862,7 @@ async function callCommand(
       ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
         modal.kind === "external-agents") ||
       (cmd === "update_app_settings" && modal.kind === "settings") ||
+      (cmd === "set_muse_page_state_log_enabled" && modal.kind === "settings") ||
       ((cmd === "save_proxy_pool" ||
         cmd === "delete_proxy_pool" ||
         cmd === "proxy_assignment_action" ||
@@ -3580,6 +3586,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button id="settings-open-proxy-pool-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>管理代理池 (${(state.proxyPools ?? []).length})</button>
             </div>
             <div class="modal-hint">也可在账号列表顶部工具栏直接点击「代理池」，支持 HTTP / HTTPS / SOCKS5（含账密）、现有独立代理收池与故障切换。</div>
+          </div>
+          ` : ""}
+          ${!isMobile ? `
+          <div class="setting-field">
+            <label class="setting-row" for="modal-page-state-log-checkbox">
+              <span class="setting-label">记录 Muse 页面状态（排查头像消失、粘贴与授权卡失效）</span>
+              <input id="modal-page-state-log-checkbox" class="setting-checkbox" type="checkbox" ${(state.settings.musePageStateLogEnabled ?? true) ? "checked" : ""} ${saving || modal.pageStateLogBusy ? "disabled" : ""} />
+            </label>
+            <div class="modal-hint">只保存在本机，记录页面状态变化与时间，不记录聊天内容、Cookie 或密钥。出现异常后点「复制最近记录」，内容已脱敏，可直接发来排查。开关即时生效。</div>
+            <div class="preset-chips">
+              <button id="modal-page-state-log-copy-btn" class="btn mini-test-btn" type="button" ${saving || modal.pageStateLogBusy ? "disabled" : ""}>复制最近记录</button>
+              <button id="modal-page-state-log-clear-btn" class="btn mini-test-btn danger-outline" type="button" ${saving || modal.pageStateLogBusy ? "disabled" : ""}>${modal.pageStateLogConfirmClear ? "确认清空？" : "清空记录"}</button>
+            </div>
+            ${modal.pageStateLogHint ? `<div class="modal-hint" role="status">${escapeHtml(modal.pageStateLogHint)}</div>` : ""}
           </div>
           ` : ""}
           ${!isMobile ? `
@@ -10900,6 +10920,89 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.idleReclaimMins = Number.isFinite(parsed)
         ? Math.min(180, Math.max(0, parsed))
         : 10;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-page-state-log-checkbox")?.addEventListener("change", async (ev) => {
+    const currentModal = modal;
+    if (currentModal.kind !== "settings" || currentModal.saving || currentModal.pageStateLogBusy) return;
+    const enabled = (ev.currentTarget as HTMLInputElement).checked;
+    currentModal.error = undefined;
+    currentModal.pageStateLogHint = undefined;
+    currentModal.pageStateLogConfirmClear = false;
+    // 即时生效，不等弹窗「保存」；失败（含全局 busy 早退）时重渲染把勾选还原成 snapshot 的真实值，
+    // 错误信息由 callCommand 白名单写进本弹窗。
+    const ok = await callCommand("set_muse_page_state_log_enabled", { enabled });
+    if (!ok && modal === currentModal) {
+      rerenderPreservingScroll();
+    }
+  });
+  document.querySelector("#modal-page-state-log-copy-btn")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "settings" || currentModal.saving || currentModal.pageStateLogBusy) return;
+    currentModal.error = undefined;
+    currentModal.pageStateLogHint = undefined;
+    currentModal.pageStateLogConfirmClear = false;
+    currentModal.pageStateLogBusy = true;
+    rerenderPreservingScroll();
+    try {
+      const res = await invoke<MusePageStateLogExport>("get_muse_page_state_log_recent");
+      if (modal !== currentModal) return;
+      if (res.entryCount === 0 || !res.text) {
+        // 无记录时不碰剪贴板，免得把用户原来复制的内容冲掉
+        currentModal.pageStateLogHint = "暂无记录";
+      } else {
+        try {
+          await navigator.clipboard.writeText(res.text);
+        } catch {
+          if (modal === currentModal) {
+            currentModal.error = "复制失败，请重试";
+          }
+          return;
+        }
+        if (modal === currentModal) {
+          currentModal.pageStateLogHint = res.truncated
+            ? `已复制最近 ${res.entryCount} 条记录（记录较多，更早的已截断）`
+            : `已复制最近 ${res.entryCount} 条记录`;
+        }
+      }
+    } catch (err) {
+      if (modal === currentModal) {
+        currentModal.error = String(err);
+      }
+    } finally {
+      if (modal === currentModal) {
+        currentModal.pageStateLogBusy = false;
+        rerenderPreservingScroll();
+      }
+    }
+  });
+  document.querySelector("#modal-page-state-log-clear-btn")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "settings" || currentModal.saving || currentModal.pageStateLogBusy) return;
+    if (!currentModal.pageStateLogConfirmClear) {
+      currentModal.pageStateLogConfirmClear = true;
+      currentModal.pageStateLogHint = undefined;
+      rerenderPreservingScroll();
+      return;
+    }
+    currentModal.error = undefined;
+    currentModal.pageStateLogBusy = true;
+    rerenderPreservingScroll();
+    try {
+      const res = await invoke<{ removedCount: number }>("clear_muse_page_state_log");
+      if (modal === currentModal) {
+        currentModal.pageStateLogHint = `已清空 ${res.removedCount} 条`;
+      }
+    } catch (err) {
+      if (modal === currentModal) {
+        currentModal.error = String(err);
+      }
+    } finally {
+      if (modal === currentModal) {
+        currentModal.pageStateLogBusy = false;
+        currentModal.pageStateLogConfirmClear = false;
+        rerenderPreservingScroll();
+      }
     }
   });
   document.querySelector<HTMLInputElement>("#modal-proto-capture-checkbox")?.addEventListener("change", async (ev) => {
