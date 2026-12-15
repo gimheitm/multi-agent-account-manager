@@ -7648,6 +7648,10 @@ impl SessionManager {
         proxy_assignment_shared: false,
         proxy_assignment_pinned: false,
         proxy_assigned_at_ms: 0,
+        proxy_home_node_id: None,
+        proxy_home_node_fingerprint: None,
+        proxy_home_shared: false,
+        proxy_home_assigned_at_ms: 0,
         timezone,
         avatar_url: None,
         custom_avatar_url: None,
@@ -7816,6 +7820,7 @@ impl SessionManager {
         updated.proxy_node_fingerprint = None;
         updated.proxy_assignment_shared = false;
         updated.proxy_assignment_pinned = false;
+        crate::proxy_pool::clear_home_node(&mut updated);
       }
     }
     if let Some(tz) = timezone_update {
@@ -8132,6 +8137,7 @@ impl SessionManager {
           acc.proxy_node_fingerprint = None;
           acc.proxy_assignment_shared = false;
           acc.proxy_assignment_pinned = false;
+          crate::proxy_pool::clear_home_node(acc);
           if acc.timezone.is_none() {
             acc.timezone = timezone.clone();
           }
@@ -8141,6 +8147,7 @@ impl SessionManager {
           acc.proxy_node_fingerprint = None;
           acc.proxy_assignment_shared = false;
           acc.proxy_assignment_pinned = false;
+          crate::proxy_pool::clear_home_node(acc);
           crate::proxy_bridge::remove_account_route(&Self::account_route_key(acc));
           unbound_keys.push(AccountKey {
             provider_id: acc.provider_id.clone(),
@@ -8213,6 +8220,7 @@ impl SessionManager {
         acc.proxy_node_fingerprint = None;
         acc.proxy_assignment_shared = false;
         acc.proxy_assignment_pinned = false;
+        crate::proxy_pool::clear_home_node(acc);
         crate::proxy_bridge::remove_account_route(&Self::account_route_key(acc));
         affected.push(AccountKey {
           provider_id: acc.provider_id.clone(),
@@ -12242,6 +12250,7 @@ impl SessionManager {
             cloned.proxy_node_fingerprint = None;
             cloned.proxy_assignment_shared = false;
             cloned.proxy_assignment_pinned = false;
+            crate::proxy_pool::clear_home_node(&mut cloned);
           }
           // MP4 动态头像只存本机，不进入同步包，避免包体膨胀。
           if cloned
@@ -12591,6 +12600,11 @@ impl SessionManager {
               existing.proxy_assignment_shared = incoming.proxy_assignment_shared;
               existing.proxy_assignment_pinned = incoming.proxy_assignment_pinned;
               existing.proxy_assigned_at_ms = incoming.proxy_assigned_at_ms;
+              existing.proxy_home_node_id = incoming.proxy_home_node_id.clone();
+              existing.proxy_home_node_fingerprint =
+                incoming.proxy_home_node_fingerprint.clone();
+              existing.proxy_home_shared = incoming.proxy_home_shared;
+              existing.proxy_home_assigned_at_ms = incoming.proxy_home_assigned_at_ms;
             } else if proxy_valid.is_some() {
               existing.proxy_url = proxy_valid;
               existing.proxy_pool_id = None;
@@ -12598,6 +12612,7 @@ impl SessionManager {
               existing.proxy_node_fingerprint = None;
               existing.proxy_assignment_shared = false;
               existing.proxy_assignment_pinned = false;
+              crate::proxy_pool::clear_home_node(existing);
             }
             // 两边都没有有效代理时不动本地：保持「不传播删除代理」的现状。
             if (existing.proxy_url.clone(), existing.proxy_pool_id.clone()) != prev_proxy_state {
@@ -12633,6 +12648,7 @@ impl SessionManager {
               rec.proxy_node_fingerprint = None;
               rec.proxy_assignment_shared = false;
               rec.proxy_assignment_pinned = false;
+              crate::proxy_pool::clear_home_node(&mut rec);
             }
           } else {
             rec.proxy_url = None;
@@ -12641,6 +12657,7 @@ impl SessionManager {
             rec.proxy_node_fingerprint = None;
             rec.proxy_assignment_shared = false;
             rec.proxy_assignment_pinned = false;
+            crate::proxy_pool::clear_home_node(&mut rec);
           }
           rec.timezone = tz_valid;
           rec.auth_state = AuthState::Unknown;
@@ -12878,6 +12895,7 @@ impl SessionManager {
             acc.proxy_node_fingerprint = None;
             acc.proxy_assignment_shared = false;
             acc.proxy_assignment_pinned = false;
+            crate::proxy_pool::clear_home_node(acc);
             crate::proxy_bridge::remove_account_route(&Self::account_route_key(acc));
           }
         }
@@ -14096,7 +14114,8 @@ impl SessionManager {
           && a.uuid == key.uuid
           && a.proxy_pool_id.is_some()
           && (a.proxy_pool_node_id.is_none()
-            || (a.proxy_assignment_shared && !a.proxy_assignment_pinned))
+            || (a.proxy_assignment_shared && !a.proxy_assignment_pinned)
+            || (!a.proxy_assignment_pinned && a.proxy_home_node_fingerprint.is_some()))
       });
       if needs_rebalance {
         let _ = Self::rebalance_locked_if_changed(app, &mut locked, true);
@@ -23069,6 +23088,10 @@ mod tests {
       proxy_assignment_shared: false,
       proxy_assignment_pinned: false,
       proxy_assigned_at_ms: 0,
+      proxy_home_node_id: None,
+      proxy_home_node_fingerprint: None,
+      proxy_home_shared: false,
+      proxy_home_assigned_at_ms: 0,
       timezone: None,
       avatar_url: None,
       custom_avatar_url: None,

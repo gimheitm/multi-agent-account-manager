@@ -154,6 +154,10 @@ export interface AccountRecord {
   proxyAssignmentShared?: boolean;
   proxyAssignmentPinned?: boolean;
   proxyAssignedAtMs?: number;
+  proxyHomeNodeId?: string | null;
+  proxyHomeNodeFingerprint?: string | null;
+  proxyHomeShared?: boolean;
+  proxyHomeAssignedAtMs?: number;
   timezone: string | null;
   avatarUrl: string | null;
   customAvatarUrl: string | null;

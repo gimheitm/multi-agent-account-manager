@@ -259,8 +259,28 @@ function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord
   const node = (state.proxyPoolNodes ?? []).find(
     (n) => n.poolId === pool.id && n.nodeId === acc.proxyPoolNodeId
   );
-  if (!node) return "无可用节点";
-  if (node.templated) return node.backup ? "备用·模板会话" : "模板会话";
+  const home = (state.proxyPoolNodes ?? []).find(
+    (n) =>
+      n.poolId === pool.id &&
+      (acc.proxyHomeNodeFingerprint
+        ? n.fingerprint === acc.proxyHomeNodeFingerprint
+        : n.nodeId === acc.proxyHomeNodeId)
+  );
+  let homeSuffix = "";
+  if (home && acc.proxyNodeFingerprint !== home.fingerprint) {
+    const homeHealth = (state.proxyNodeHealth ?? []).find(
+      (h) => h.fingerprint === home.fingerprint && h.providerId === acc.providerId
+    );
+    const occupied = state.accounts.some(
+      (a) =>
+        a.providerId === acc.providerId &&
+        a.uuid !== acc.uuid &&
+        a.proxyNodeFingerprint === home.fingerprint
+    );
+    homeSuffix = ` · 等待原节点 ${home.label}${homeHealth?.ok ? (occupied && !home.templated ? "空闲" : "，空闲时返回") : "恢复"}`;
+  }
+  if (!node) return `无可用节点${homeSuffix}`;
+  if (node.templated) return `${node.backup ? "备用·模板会话" : "模板会话"}${homeSuffix}`;
   const peers = state.accounts.filter(
     (a) =>
       a.providerId === acc.providerId &&
@@ -268,7 +288,7 @@ function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord
       a.proxyNodeFingerprint === node.fingerprint
   );
   // 钉住 = 收池时的原节点、手工改派或手工共用：不参与自动拆分/均衡，冲突裁决优先；
-  // 节点确认坏了仍会切换，恢复后不保证回原节点。自动 = 池分配的，同样粘性。
+  // 节点确认坏了仍会切换并记住老家，确认恢复且空闲后优先回去。自动 = 池分配的，同样粘性。
   const kind = peers.length === 0
     ? acc.proxyAssignmentPinned
       ? "钉住·独占"
@@ -281,7 +301,7 @@ function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord
         ? "钉住·主号"
         : "自动·主号";
   const label = node.backup ? `备用·${kind}` : kind;
-  return peers.length > 0 ? `${label} · 与 ${peers.map((a) => a.alias).join("、")} 共用` : label;
+  return `${peers.length > 0 ? `${label} · 与 ${peers.map((a) => a.alias).join("、")} 共用` : label}${homeSuffix}`;
 }
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
@@ -3892,13 +3912,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         </select>
                         <button class="mini-btn" data-assignment-action="assign_node" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""}>改派</button>
                         <button class="mini-btn" data-assignment-action="share_node" type="button" ${saving || savedNodes.length === 0 ? "disabled" : ""} title="手工强制共用所选节点并钉住；有空闲节点也不会被自动拆走">共用</button>
-                        <button class="mini-btn" data-assignment-action="return_auto" type="button" ${saving || !acc.proxyAssignmentPinned ? "disabled" : ""} title="清掉钉住，退回池自动分配">自动</button>
+                        <button class="mini-btn" data-assignment-action="return_auto" type="button" ${saving || (!acc.proxyAssignmentPinned && !acc.proxyHomeNodeFingerprint) ? "disabled" : ""} title="清掉钉住/原节点记忆，退回池自动分配">自动</button>
                       </div>`
                     )
                     .join("")
             }
           </div>
-          <div class="modal-hint">钉住 = 收池原节点、手工改派或手工共用，不参与自动拆分/均衡；点「自动」退回池分配。两者节点坏了都会切换，恢复不保证回原节点。自动分配先主节点排他、共用到 2 号/节点，再挤才启用健康备用；主节点恢复后备用自动号空闲时迁回，全坏才报错，永不直连。</div>
+          <div class="modal-hint">钉住 = 收池原节点、手工改派或手工共用，不参与自动拆分/均衡；点「自动」退回池分配。节点坏了都会切换；钉住号会记住原节点，确认恢复且空闲后优先回去并恢复钉住，被占用不挤占。自动分配先主节点排他、共用到 2 号/节点，再挤才启用健康备用；主节点恢复后备用自动号空闲时迁回，全坏才报错，永不直连。</div>
         </div>`
       : `<div class="pool-assignment-panel pool-assignment-main pool-assignment-empty">
           <div class="modal-desc">实际分配</div>

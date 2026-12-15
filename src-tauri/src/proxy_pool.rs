@@ -17,6 +17,9 @@
 //! - 手工共用/抢占仍是逃生口：手工共用会钉住所选节点，即使另有空闲
 //!   节点也不被自动拆分/均衡挪走，直到退回自动或节点确认不可用；
 //!   只有池自动产生的临时共用才在有空闲可用节点时自动回排他。
+//! - 钉住节点确认不可用被释放时记住原节点（老家）。它对该平台
+//!   重新确认健康且空闲后，原账号排在普通分配前面认领并恢复钉住；
+//!   活动中的账号延迟但保留该节点，被合法占用时不挤占。
 //! - 模板节点（{account}/{uuid} 等）按账号展开会话，视为
 //!   会话隔离、可多号使用，但排在物理节点之后分配。
 //!
@@ -213,6 +216,22 @@ fn clear_assignment(a: &mut AccountRecord) {
   a.proxy_assignment_pinned = false;
 }
 
+pub fn clear_home_node(a: &mut AccountRecord) {
+  a.proxy_home_node_id = None;
+  a.proxy_home_node_fingerprint = None;
+  a.proxy_home_shared = false;
+  a.proxy_home_assigned_at_ms = 0;
+}
+
+fn record_home_node(a: &mut AccountRecord) {
+  if a.proxy_assignment_pinned && a.proxy_node_fingerprint.is_some() {
+    a.proxy_home_node_id = a.proxy_pool_node_id.clone();
+    a.proxy_home_node_fingerprint = a.proxy_node_fingerprint.clone();
+    a.proxy_home_shared = a.proxy_assignment_shared;
+    a.proxy_home_assigned_at_ms = a.proxy_assigned_at_ms;
+  }
+}
+
 fn set_assignment(a: &mut AccountRecord, node: &PoolNode, shared: bool, now_ms: u64) {
   a.proxy_pool_node_id = Some(node.node_id.clone());
   a.proxy_node_fingerprint = Some(node.fingerprint.clone());
@@ -264,6 +283,21 @@ fn current_pool_node(
     .cloned()
 }
 
+fn home_pool_node(
+  a: &AccountRecord,
+  nodes_by_pool: &HashMap<String, Vec<PoolNode>>,
+) -> Option<PoolNode> {
+  let nodes = nodes_by_pool.get(a.proxy_pool_id.as_deref()?)?;
+  // 指纹为主：指纹在场却找不到就是节点已删/凭据已换，不拿旧 id 猜。
+  if let Some(fp) = a.proxy_home_node_fingerprint.as_deref() {
+    return nodes.iter().find(|n| n.fingerprint == fp).cloned();
+  }
+  a.proxy_home_node_id
+    .as_deref()
+    .and_then(|id| nodes.iter().find(|n| n.node_id == id))
+    .cloned()
+}
+
 fn is_bound_account(a: &AccountRecord, nodes_by_pool: &HashMap<String, Vec<PoolNode>>) -> bool {
   a.proxy_pool_id
     .as_deref()
@@ -310,6 +344,7 @@ fn pick_free_node(
   now_ms: u64,
   backup: bool,
   allow_template: bool,
+  reserved_homes: &HashSet<NodeKey>,
 ) -> Option<PoolNode> {
   let templated_options: &[bool] = if allow_template { &[false, true] } else { &[false] };
   templated_options.iter().find_map(|&templated| {
@@ -323,7 +358,9 @@ fn pick_free_node(
               && n.templated == templated
               && automatic_node_usable(n, provider_id, health, now_ms)
               && health_state(health, provider_id, &n.fingerprint, now_ms) == want
-              && (templated || node_load(accounts, provider_id, &n.fingerprint) == 0)
+              && (templated
+                || (node_load(accounts, provider_id, &n.fingerprint) == 0
+                  && !reserved_homes.contains(&node_key(provider_id, &n.fingerprint))))
           })
           .cloned()
       })
@@ -403,7 +440,7 @@ pub fn rebalance_deferring(
   release_bad: bool,
   busy_indices: &HashSet<usize>,
 ) -> RebalanceReport {
-  let before: Vec<(Option<String>, Option<String>, bool, bool)> = accounts
+  let before: Vec<_> = accounts
     .iter()
     .map(|a| {
       (
@@ -411,26 +448,52 @@ pub fn rebalance_deferring(
         a.proxy_node_fingerprint.clone(),
         a.proxy_assignment_shared,
         a.proxy_assignment_pinned,
+        a.proxy_home_node_id.clone(),
+        a.proxy_home_node_fingerprint.clone(),
+        a.proxy_home_shared,
+        a.proxy_home_assigned_at_ms,
       )
     })
     .collect();
   let nodes_by_pool: HashMap<String, Vec<PoolNode>> =
     pools.iter().map(|p| (p.id.clone(), pool_nodes(p))).collect();
 
-  // 1) 校验现有分配：池没了保留绑定但清分配（解析层报错）；节点按 id 优先、指纹次之。
+  // 1) 校验现有分配与老家：池没了保留绑定但清分配/老家（解析层
+  //    报错）；当前节点按 id 优先、指纹次之，老家指纹为主。普通保存
+  //    只要节点指纹还在就不会误清；删节点/换凭据则清失效老家。
   for a in accounts.iter_mut() {
     let Some(pool_id) = a.proxy_pool_id.clone() else {
       clear_assignment(a);
+      clear_home_node(a);
       continue;
     };
-    let Some(_pool) = pools.iter().find(|p| p.id == pool_id) else {
+    let Some(nodes) = nodes_by_pool.get(&pool_id) else {
       clear_assignment(a);
+      clear_home_node(a);
       continue;
     };
+    if a.proxy_home_node_id.is_some() || a.proxy_home_node_fingerprint.is_some() {
+      let home = if let Some(fp) = a.proxy_home_node_fingerprint.as_deref() {
+        nodes.iter().find(|n| n.fingerprint == fp)
+      } else {
+        a.proxy_home_node_id
+          .as_deref()
+          .and_then(|id| nodes.iter().find(|n| n.node_id == id))
+      };
+      match home {
+        Some(node) => {
+          a.proxy_home_node_id = Some(node.node_id.clone());
+          a.proxy_home_node_fingerprint = Some(node.fingerprint.clone());
+        }
+        None => clear_home_node(a),
+      }
+    }
     if a.proxy_pool_node_id.is_none() {
+      a.proxy_node_fingerprint = None;
+      a.proxy_assignment_shared = false;
+      a.proxy_assignment_pinned = false;
       continue;
     }
-    let nodes = &nodes_by_pool[&pool_id];
     let found = a
       .proxy_pool_node_id
       .as_deref()
@@ -445,6 +508,10 @@ pub fn rebalance_deferring(
         let node = node.clone();
         a.proxy_pool_node_id = Some(node.node_id);
         a.proxy_node_fingerprint = Some(node.fingerprint);
+        // 当前钉住就是最新意图：同节点已到家，异节点是同步留下的旧老家。
+        if a.proxy_assignment_pinned {
+          clear_home_node(a);
+        }
       }
       None => clear_assignment(a),
     }
@@ -455,6 +522,8 @@ pub fn rebalance_deferring(
     for a in accounts.iter_mut() {
       if let Some(fp) = a.proxy_node_fingerprint.clone() {
         if health_state(health, a.provider_id.as_str(), &fp, now_ms) == HealthState::Cooldown {
+          // 只有确认不可用才记老家；自动临时节点再坏时保留原老家。
+          record_home_node(a);
           clear_assignment(a);
         }
       }
@@ -534,6 +603,93 @@ pub fn rebalance_deferring(
       && accounts[idx].proxy_pool_node_id.is_none()
   };
 
+  // 4.0) 老家优先认领：原钉住节点对本平台确认健康（未知不算）且
+  //      空闲时，排在待分配/备用迁回/临时拆分前面。活动页有可用
+  //      当前节点时不硬切，但把健康老家保留下来，免得本轮被别人抢走；
+  //      已被同平台合法占用则不挤、不强共用。模板会话可多号回家。
+  let mut reserved_homes: HashSet<NodeKey> = HashSet::new();
+  {
+    let mut groups: HashMap<NodeKey, Vec<usize>> = HashMap::new();
+    for idx in 0..accounts.len() {
+      if !is_bound_account(&accounts[idx], &nodes_by_pool)
+        || accounts[idx].proxy_assignment_pinned
+      {
+        continue;
+      }
+      let Some(node) = home_pool_node(&accounts[idx], &nodes_by_pool) else {
+        continue;
+      };
+      if health_state(health, accounts[idx].provider_id.as_str(), &node.fingerprint, now_ms)
+        != HealthState::Healthy
+      {
+        continue;
+      }
+      if node.templated {
+        let at_home =
+          accounts[idx].proxy_node_fingerprint.as_deref() == Some(node.fingerprint.as_str());
+        if !busy_indices.contains(&idx) || accounts[idx].proxy_pool_node_id.is_none() || at_home {
+          set_assignment(&mut accounts[idx], &node, false, now_ms);
+          accounts[idx].proxy_assignment_pinned = true;
+          clear_home_node(&mut accounts[idx]);
+        }
+        continue;
+      }
+      groups
+        .entry(account_node_key(&accounts[idx], &node.fingerprint))
+        .or_default()
+        .push(idx);
+    }
+    let mut keys: Vec<_> = groups.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+      let mut idxs = groups.remove(&key).unwrap_or_default();
+      let occupants: Vec<usize> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+          a.provider_id.as_str() == key.0
+            && a.proxy_node_fingerprint.as_deref() == Some(key.1.as_str())
+        })
+        .map(|(i, _)| i)
+        .collect();
+      // 有别人、或多号正挤着，都是合法占用：等空闲，不挤占。
+      if occupants.len() > 1
+        || occupants.first().is_some_and(|i| !idxs.contains(i))
+      {
+        continue;
+      }
+      // 确定性裁决：已独占在老家者、原独占/主号、较新钉住、账号键。
+      idxs.sort_by(|&x, &y| {
+        occupants
+          .contains(&y)
+          .cmp(&occupants.contains(&x))
+          .then_with(|| accounts[x].proxy_home_shared.cmp(&accounts[y].proxy_home_shared))
+          .then_with(|| {
+            accounts[y]
+              .proxy_home_assigned_at_ms
+              .cmp(&accounts[x].proxy_home_assigned_at_ms)
+          })
+          .then_with(|| account_sort_key(&accounts[x]).cmp(&account_sort_key(&accounts[y])))
+      });
+      let winner = idxs[0];
+      let Some(node) = home_pool_node(&accounts[winner], &nodes_by_pool) else {
+        continue;
+      };
+      let at_home =
+        accounts[winner].proxy_node_fingerprint.as_deref() == Some(node.fingerprint.as_str());
+      if busy_indices.contains(&winner)
+        && accounts[winner].proxy_pool_node_id.is_some()
+        && !at_home
+      {
+        reserved_homes.insert(key);
+        continue;
+      }
+      set_assignment(&mut accounts[winner], &node, false, now_ms);
+      accounts[winner].proxy_assignment_pinned = true;
+      clear_home_node(&mut accounts[winner]);
+    }
+  }
+
   // 4.1) 主节点空闲排他：待分配、备用上的自动号（恢复迁回）、
   //      主节点临时共用号。共用号只拆到真正空闲的物理节点，
   //      不被模板会话勾走（既有语义）。
@@ -588,6 +744,7 @@ pub fn rebalance_deferring(
         now_ms,
         false,
         !shared_main,
+        &reserved_homes,
       ) {
         set_assignment(&mut accounts[idx], &node, false, now_ms);
       }
@@ -684,6 +841,7 @@ pub fn rebalance_deferring(
         now_ms,
         true,
         !shared_backup,
+        &reserved_homes,
       ) {
         set_assignment(&mut accounts[idx], &node, false, now_ms);
       }
@@ -816,6 +974,10 @@ pub fn rebalance_deferring(
         a.proxy_node_fingerprint.clone(),
         a.proxy_assignment_shared,
         a.proxy_assignment_pinned,
+        a.proxy_home_node_id.clone(),
+        a.proxy_home_node_fingerprint.clone(),
+        a.proxy_home_shared,
+        a.proxy_home_assigned_at_ms,
       )
     {
       report.changed = true;
@@ -876,6 +1038,7 @@ pub fn assign_specific(
   }
   set_assignment(&mut accounts[account_idx], &node, false, now_ms);
   accounts[account_idx].proxy_assignment_pinned = true;
+  clear_home_node(&mut accounts[account_idx]);
   Ok(evicted)
 }
 
@@ -930,6 +1093,7 @@ pub fn share_manually(
   let label = node.label.clone();
   set_assignment(&mut accounts[account_idx], &node, shared, now_ms);
   accounts[account_idx].proxy_assignment_pinned = true;
+  clear_home_node(&mut accounts[account_idx]);
   Ok(label)
 }
 
@@ -944,6 +1108,7 @@ pub fn return_to_automatic(
     return Err("账号未绑定代理池".to_string());
   }
   accounts[account_idx].proxy_assignment_pinned = false;
+  clear_home_node(&mut accounts[account_idx]);
   Ok(())
 }
 
@@ -978,6 +1143,7 @@ pub fn pin_original_proxy(
       .is_some_and(|&occupant| occupant != account_idx);
   set_assignment(&mut accounts[account_idx], &node, shared, now_ms);
   accounts[account_idx].proxy_assignment_pinned = true;
+  clear_home_node(&mut accounts[account_idx]);
   true
 }
 
@@ -1144,6 +1310,7 @@ pub fn apply_existing_proxy_migration(
     account.proxy_url = None;
     set_assignment(account, node, entry.assignment_shared, now_ms);
     account.proxy_assignment_pinned = true;
+    clear_home_node(account);
   }
   Ok(pool)
 }
@@ -1235,6 +1402,10 @@ mod tests {
       proxy_assignment_shared: false,
       proxy_assignment_pinned: false,
       proxy_assigned_at_ms: 0,
+      proxy_home_node_id: None,
+      proxy_home_node_fingerprint: None,
+      proxy_home_shared: false,
+      proxy_home_assigned_at_ms: 0,
       timezone: None,
       avatar_url: None,
       custom_avatar_url: None,
@@ -1985,6 +2156,131 @@ mod tests {
       a.proxy_node_fingerprint.as_deref() == Some(manual_fingerprint(N1).as_str())
     }));
     assert!(accounts[0].proxy_assignment_pinned);
+  }
+
+  fn place(a: &mut AccountRecord, url: &str, shared: bool, pinned: bool) {
+    a.proxy_pool_node_id = Some(manual_node_id(url));
+    a.proxy_node_fingerprint = Some(manual_fingerprint(url));
+    a.proxy_assignment_shared = shared;
+    a.proxy_assignment_pinned = pinned;
+    a.proxy_assigned_at_ms = 1_000;
+  }
+  fn remember(a: &mut AccountRecord, url: &str, shared: bool) {
+    a.proxy_home_node_id = Some(manual_node_id(url));
+    a.proxy_home_node_fingerprint = Some(manual_fingerprint(url));
+    a.proxy_home_shared = shared;
+    a.proxy_home_assigned_at_ms = 1_000;
+  }
+  fn at(a: &AccountRecord, url: &str) -> bool {
+    a.proxy_node_fingerprint.as_deref() == Some(manual_fingerprint(url).as_str())
+  }
+
+  #[test]
+  fn pinned_home_returns_from_temp_share_and_other_exclusive() {
+    let pools = vec![pool("p", &[N1, N2])];
+    let mut accounts = vec![account("a1", "p"), account("a2", "p")];
+    place(&mut accounts[0], N1, false, false);
+    place(&mut accounts[1], N2, false, true);
+    rebalance(&mut accounts, &pools, &[health(N1,true,0),health(N2,false,90_000)], 5_000, true);
+    assert!(at(&accounts[1], N1) && accounts[1].proxy_assignment_shared);
+    assert_eq!(accounts[1].proxy_home_node_fingerprint.as_deref(), Some(manual_fingerprint(N2).as_str()));
+    rebalance(&mut accounts, &pools, &[health(N1,true,0),health(N2,true,0)], 20_000, true);
+    assert!(at(&accounts[1], N2) && accounts[1].proxy_assignment_pinned && !accounts[1].proxy_assignment_shared);
+    assert!(accounts[1].proxy_home_node_fingerprint.is_none());
+
+    let pools = vec![pool("p", &[N1, N2, N3])];
+    let mut accounts = vec![account("a1", "p")];
+    place(&mut accounts[0], N1, false, true);
+    rebalance(&mut accounts, &pools, &[health(N1,false,90_000),health(N2,true,0),health(N3,true,0)], 5_000, true);
+    assert!(at(&accounts[0], N2) && !accounts[0].proxy_assignment_shared);
+    rebalance(&mut accounts, &pools, &[health(N1,true,0),health(N2,true,0),health(N3,true,0)], 20_000, true);
+    assert!(at(&accounts[0], N1) && accounts[0].proxy_assignment_pinned);
+  }
+
+  #[test]
+  fn home_beats_waiting_and_busy_home_is_reserved() {
+    let pools = vec![pool("p", &[N1, N2, N3])];
+    let good = [health(N1,true,0),health(N2,true,0),health(N3,true,0)];
+    let make = || {
+      let mut v = vec![account("a1","p"),account("a2","p"),account("a3","p")];
+      place(&mut v[1], N1, false, false);
+      place(&mut v[2], N1, true, false);
+      remember(&mut v[2], N2, false);
+      v
+    };
+    let mut accounts = make();
+    rebalance(&mut accounts, &pools, &good, 5_000, true);
+    assert!(at(&accounts[2], N2) && accounts[2].proxy_assignment_pinned);
+    assert!(at(&accounts[0], N3));
+
+    let mut accounts = make();
+    rebalance_deferring(&mut accounts, &pools, &good, 5_000, true, &HashSet::from([2]));
+    assert!(at(&accounts[2], N1), "活动页不硬切");
+    assert!(at(&accounts[0], N3), "等待号不能抢保留的老家");
+    rebalance(&mut accounts, &pools, &good, 6_000, true);
+    assert!(at(&accounts[2], N2) && accounts[2].proxy_assignment_pinned);
+  }
+
+  #[test]
+  fn occupied_or_unknown_home_is_not_forced_and_same_home_is_deterministic() {
+    let pools = vec![pool("p", &[N1, N2])];
+    let mut accounts = vec![account("a1","p"),account("a2","p"),account("a3","p")];
+    place(&mut accounts[0], N1, false, false);
+    place(&mut accounts[1], N1, true, false); remember(&mut accounts[1], N2, false);
+    place(&mut accounts[2], N2, false, false);
+    rebalance(&mut accounts, &pools, &[health(N1,true,0),health(N2,true,0)], 5_000, true);
+    assert!(at(&accounts[1], N1) && accounts[1].proxy_home_node_fingerprint.is_some());
+    assert!(at(&accounts[2], N2));
+    // 未知不回家。
+    accounts[2].proxy_pool_node_id = None; accounts[2].proxy_node_fingerprint = None;
+    accounts.truncate(2);
+    rebalance(&mut accounts, &pools, &[health(N1,true,0)], 6_000, true);
+    // 普通临时拆分可用未知主节点，但不能冒充确认恢复而恢复钉住。
+    assert!(!accounts[1].proxy_assignment_pinned);
+
+    // 原主号与钉住共用号同老家：主号先回，共用号保留老家等空闲。
+    let mut accounts = vec![account("a1","p"),account("a2","p")];
+    place(&mut accounts[0], N1, false, true);
+    place(&mut accounts[1], N1, true, true);
+    rebalance(&mut accounts, &pools, &[health(N1,false,90_000),health(N2,true,0)], 5_000, true);
+    rebalance(&mut accounts, &pools, &[health(N1,true,0),health(N2,true,0)], 20_000, true);
+    assert!(at(&accounts[0], N1) && accounts[0].proxy_assignment_pinned);
+    assert!(at(&accounts[1], N2) && accounts[1].proxy_home_node_fingerprint.is_some());
+  }
+
+  #[test]
+  fn manual_intent_clears_home_and_platforms_are_isolated() {
+    let pools = vec![pool("p", &[N1, N2, N3])];
+    let mut accounts = vec![account("a1","p")];
+    place(&mut accounts[0], N2, false, false); remember(&mut accounts[0], N1, false);
+    assign_specific(&mut accounts, &pools, 0, &manual_node_id(N3), false, 5_000).unwrap();
+    assert!(accounts[0].proxy_home_node_fingerprint.is_none() && accounts[0].proxy_assignment_pinned);
+    remember(&mut accounts[0], N1, false);
+    return_to_automatic(&mut accounts, 0).unwrap();
+    assert!(accounts[0].proxy_home_node_fingerprint.is_none());
+
+    let pools = vec![pool("p", &[N1, N2])];
+    let mut accounts = vec![account("m1","p"), account_as(ProviderId::hark(), "h1", "p")];
+    place(&mut accounts[0], N1, false, true);
+    place(&mut accounts[1], N1, false, true);
+    let hark_bad = [health(N1,true,0),health(N2,true,0),health_as(ProviderId::hark(),N1,false,90_000),health_as(ProviderId::hark(),N2,true,0)];
+    rebalance(&mut accounts, &pools, &hark_bad, 5_000, true);
+    assert!(at(&accounts[0], N1) && accounts[0].proxy_assignment_pinned);
+    assert!(at(&accounts[1], N2));
+    let good = [health(N1,true,0),health(N2,true,0),health_as(ProviderId::hark(),N1,true,0),health_as(ProviderId::hark(),N2,true,0)];
+    rebalance(&mut accounts, &pools, &good, 20_000, true);
+    assert!(at(&accounts[1], N1) && accounts[1].proxy_assignment_pinned, "跨平台占用不挡回家");
+  }
+
+  #[test]
+  fn legacy_account_without_home_fields_stays_without_home() {
+    let a: AccountRecord = serde_json::from_value(serde_json::json!({
+      "providerId": "muse", "uuid": "a1", "alias": "a1", "createdAtMs": 1,
+      "proxyPoolId": "p", "proxyPoolNodeId": manual_node_id(N1),
+      "proxyNodeFingerprint": manual_fingerprint(N1), "proxyAssignmentShared": true
+    })).unwrap();
+    assert!(a.proxy_home_node_id.is_none() && a.proxy_home_node_fingerprint.is_none());
+    assert!(!a.proxy_home_shared && a.proxy_home_assigned_at_ms == 0);
   }
 
 }

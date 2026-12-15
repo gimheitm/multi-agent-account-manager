@@ -338,6 +338,17 @@ pub struct AccountRecord {
   pub proxy_assignment_pinned: bool,
   #[serde(default)]
   pub proxy_assigned_at_ms: u64,
+  /// 钉住节点确认不可用被释放时记住的原节点 id（指纹为主、id 辅助）。
+  /// 字段存在即表示它原是钉住分配；恢复认领、手工改意图或节点失效后清除。
+  #[serde(default)]
+  pub proxy_home_node_id: Option<String>,
+  #[serde(default)]
+  pub proxy_home_node_fingerprint: Option<String>,
+  /// 原钉住分配是否共用：同老家冲突时原独占/主号优先于钉住共用。
+  #[serde(default)]
+  pub proxy_home_shared: bool,
+  #[serde(default)]
+  pub proxy_home_assigned_at_ms: u64,
   #[serde(default)]
   pub timezone: Option<String>,
   #[serde(default)]
@@ -1115,6 +1126,33 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .get("proxyAssignedAtMs")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+      // 旧数据没有老家字段时就是无老家，不猜原节点。
+      let proxy_home_node_id = if proxy_pool_id.is_some() {
+        opt_str("proxyHomeNodeId", "proxy_home_node_id")
+      } else {
+        None
+      };
+      let proxy_home_node_fingerprint = if proxy_pool_id.is_some() {
+        opt_str("proxyHomeNodeFingerprint", "proxy_home_node_fingerprint")
+      } else {
+        None
+      };
+      let has_home = proxy_home_node_id.is_some() || proxy_home_node_fingerprint.is_some();
+      let proxy_home_shared = has_home
+        && item_obj
+          .get("proxyHomeShared")
+          .or_else(|| item_obj.get("proxy_home_shared"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false);
+      let proxy_home_assigned_at_ms = if has_home {
+        item_obj
+          .get("proxyHomeAssignedAtMs")
+          .or_else(|| item_obj.get("proxy_home_assigned_at_ms"))
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0)
+      } else {
+        0
+      };
 
       accounts.push(AccountRecord {
         provider_id,
@@ -1129,6 +1167,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         proxy_assignment_shared,
         proxy_assignment_pinned,
         proxy_assigned_at_ms,
+        proxy_home_node_id,
+        proxy_home_node_fingerprint,
+        proxy_home_shared,
+        proxy_home_assigned_at_ms,
         timezone,
         avatar_url,
         custom_avatar_url,
