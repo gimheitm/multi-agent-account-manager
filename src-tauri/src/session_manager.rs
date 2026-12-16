@@ -5675,6 +5675,83 @@ fn select_idle_reclaim_victims<K: Clone + PartialEq>(
   victims
 }
 
+/// 自动链式预热的纯选择逻辑：`eligible` 已包含轻量/禁用/已在池中/
+/// 失败/外部浏览器/同代理隔离等调用方闸门。这里再硬性限定当前
+/// 平台，当前平台没有候选就停，绝不拿其他平台填池子。
+#[cfg(desktop)]
+#[derive(Debug, Clone)]
+struct AutoPrewarmCandidate {
+  provider_id: ProviderId,
+  authenticated: bool,
+  eligible: bool,
+}
+
+#[cfg(desktop)]
+fn select_auto_prewarm_candidate(
+  candidates: &[AutoPrewarmCandidate],
+  selected_provider_id: &ProviderId,
+) -> Option<usize> {
+  let current = |c: &&AutoPrewarmCandidate| {
+    c.eligible && &c.provider_id == selected_provider_id
+  };
+  candidates
+    .iter()
+    .position(|c| current(&c) && c.authenticated)
+    .or_else(|| candidates.iter().position(|c| current(&c)))
+}
+
+/// 池满时可为当前平台让位的页。`protected` = 当前号 / 群聊在飞 /
+/// 待授权；加载中与真正用过的页另有硬闸，永远不在这里回收。
+#[cfg(desktop)]
+#[derive(Debug, Clone)]
+struct UnusedPrewarmEntry<K> {
+  key: K,
+  provider_id: ProviderId,
+  paint_ready: bool,
+  last_used_ms: u64,
+  created_ms: u64,
+  view_instance_id: u64,
+  protected: bool,
+}
+
+/// 切平台本身不清上一平台页面；只有池子确实没有空位时才计算
+/// 建一个当前平台页所必需的最小让位数量。有空位恒为 0。
+#[cfg(desktop)]
+fn auto_prewarm_slots_needed(pool_len: usize, max_warm: usize) -> usize {
+  pool_len.saturating_add(1).saturating_sub(max_warm)
+}
+
+#[cfg(desktop)]
+fn select_other_provider_unused_prewarm_victims<K: Clone>(
+  entries: &[UnusedPrewarmEntry<K>],
+  selected_provider_id: &ProviderId,
+  needed: usize,
+) -> Option<Vec<K>> {
+  if needed == 0 {
+    return Some(Vec::new());
+  }
+  let mut candidates: Vec<&UnusedPrewarmEntry<K>> = entries
+    .iter()
+    .filter(|e| {
+      &e.provider_id != selected_provider_id
+        && e.paint_ready
+        && e.last_used_ms == 0
+        && !e.protected
+    })
+    .collect();
+  if candidates.len() < needed {
+    return None;
+  }
+  candidates.sort_by_key(|e| (e.created_ms, e.view_instance_id));
+  Some(
+    candidates
+      .into_iter()
+      .take(needed)
+      .map(|e| e.key.clone())
+      .collect(),
+  )
+}
+
 struct ActiveSessionSlot {
   account_key: AccountKey,
   view_instance_id: u64,
@@ -8025,8 +8102,21 @@ impl SessionManager {
     };
 
     #[cfg(desktop)]
-    if let Some(restore_key) = warm_restore {
-      return self.switch_account_internal(app, restore_key, false).await;
+    {
+      // 有 warm 页直接恢复、没有就只切列表，两条路原来都不会续自动
+      // 预热。统一在 selected_provider_id 更新后触发；任务醒来时
+      // 重新读当前平台，快速来回切也不会带出旧平台候选。
+      let result = if let Some(restore_key) = warm_restore {
+        self.switch_account_internal(app, restore_key, false).await
+      } else {
+        Ok(self.get_snapshot().await)
+      };
+      let mgr_prewarm = Arc::clone(self);
+      let app_prewarm = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr_prewarm.prewarm_next_cold_account(&app_prewarm).await;
+      });
+      return result;
     }
 
     #[cfg(not(desktop))]
@@ -8039,9 +8129,6 @@ impl SessionManager {
       self.hide_foreground_slot(app, next_seq, &mut locked).await;
       return Ok(Self::snapshot_from_locked(&locked));
     }
-
-    #[cfg(desktop)]
-    Ok(self.get_snapshot().await)
   }
 
   pub async fn add_account(
@@ -16820,7 +16907,7 @@ impl SessionManager {
     account: AccountRecord,
   ) -> Result<(), String> {
     self
-      .prewarm_desktop_account_with_limit(app, account, false)
+      .prewarm_desktop_account_with_limit(app, account, false, true)
       .await
   }
 
@@ -16830,6 +16917,7 @@ impl SessionManager {
     app: &AppHandle,
     account: AccountRecord,
     allow_evict_for_group: bool,
+    automatic_current_provider: bool,
   ) -> Result<(), String> {
     let key = AccountKey {
       provider_id: account.provider_id,
@@ -16838,6 +16926,14 @@ impl SessionManager {
     let app_data_dir = {
       let mut locked = self.inner.lock().await;
       if locked.warm_pool.contains_key(&key) {
+        return Ok(());
+      }
+      // 自动链选完候选后用户可能立刻切平台/进群聊：真正建页前
+      // 再验一次。悬停指定账号与群聊显式建页不走这道闸。
+      if automatic_current_provider
+        && (locked.selected_provider_id != key.provider_id
+          || locked.active_group_id.is_some())
+      {
         return Ok(());
       }
       if !allow_evict_for_group && Self::external_browser_running_for_key(&key) {
@@ -16886,6 +16982,9 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let max_warm = Self::effective_max_warm_views(&locked.store.settings);
       if locked.warm_pool.contains_key(&key)
+        || (automatic_current_provider
+          && (locked.selected_provider_id != key.provider_id
+            || locked.active_group_id.is_some()))
         || locked.store.pending_cleanup.contains(&key)
         || locked.warm_pool.len() >= max_warm
         || (!allow_evict_for_group
@@ -17024,7 +17123,7 @@ impl SessionManager {
         let app_h = app.clone();
         tauri::async_runtime::spawn(async move {
           if mgr
-            .prewarm_desktop_account_with_limit(&app_h, acc, false)
+            .prewarm_desktop_account_with_limit(&app_h, acc, false, false)
             .await
             .is_err()
           {
@@ -17045,15 +17144,12 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_handle = app.clone();
     Box::pin(async move {
-      let next_cold = {
-        let locked = mgr.inner.lock().await;
+      let (next_cold, reclaim_snap) = {
+        let mut locked = mgr.inner.lock().await;
         let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
         let max_warm = Self::effective_max_warm_views(&locked.store.settings);
-        if locked.active_group_id.is_some()
-          || locked.warm_pool.len() >= max_warm
-          || in_flight >= MAX_CONCURRENT_PREWARMS
-        {
-          None
+        if locked.active_group_id.is_some() || in_flight >= MAX_CONCURRENT_PREWARMS {
+          (None, None)
         } else {
           let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
           let occupied_proxy_groups: HashSet<String> = if isolate_same_proxy {
@@ -17069,7 +17165,7 @@ impl SessionManager {
           } else {
             HashSet::new()
           };
-          let is_eligible_cold = |a: &&AccountRecord| {
+          let is_eligible_cold = |a: &AccountRecord| {
             if a.lightweight_chat {
               return false;
             }
@@ -17087,36 +17183,75 @@ impl SessionManager {
               && (!isolate_same_proxy
                 || !occupied_proxy_groups.contains(&Self::normalized_proxy_group(&locked.store, a)))
           };
-          locked
+          let candidates: Vec<AutoPrewarmCandidate> = locked
             .store
             .accounts
             .iter()
-            .filter(is_eligible_cold)
-            .find(|a| {
-              a.auth_state == AuthState::Authenticated
-                && a.provider_id == locked.selected_provider_id
+            .map(|a| AutoPrewarmCandidate {
+              provider_id: a.provider_id.clone(),
+              authenticated: a.auth_state == AuthState::Authenticated,
+              eligible: is_eligible_cold(a),
             })
-            .or_else(|| {
-              locked
-                .store
-                .accounts
+            .collect();
+          let account = select_auto_prewarm_candidate(
+            &candidates,
+            &locked.selected_provider_id,
+          )
+          .and_then(|idx| locked.store.accounts.get(idx).cloned());
+
+          if let Some(account) = account {
+            // 来回切平台时旧页面尽量留着：有空位绝不回收；只有
+            // 池满且当前平台真有候选，才让其他平台未用预热页
+            // 让出建这一页所必需的最小空位，不批量清仓。凑不够
+            // 空位就一页也不关，真正用过的页始终不动。
+            let needed = auto_prewarm_slots_needed(locked.warm_pool.len(), max_warm);
+            if needed == 0 {
+              (Some(account), None)
+            } else {
+              let needs_auth_members = Self::group_needs_auth_members(&locked);
+              let active_key = locked
+                .active_slot
+                .as_ref()
+                .map(|slot| slot.account_key.clone());
+              let entries: Vec<UnusedPrewarmEntry<AccountKey>> = locked
+                .warm_pool
                 .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.auth_state == AuthState::Authenticated)
-            })
-            .or_else(|| {
-              locked
-                .store
-                .accounts
-                .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.provider_id == locked.selected_provider_id)
-            })
-            .or_else(|| locked.store.accounts.iter().find(is_eligible_cold))
-            .cloned()
+                .map(|(k, entry)| UnusedPrewarmEntry {
+                  key: k.clone(),
+                  provider_id: k.provider_id.clone(),
+                  paint_ready: entry.paint_ready,
+                  last_used_ms: entry.last_used_ms,
+                  created_ms: entry.created_ms,
+                  view_instance_id: entry.view_instance_id,
+                  protected: active_key.as_ref() == Some(k)
+                    || locked.in_flight_group_members.get(k).copied().unwrap_or(0) > 0
+                    || needs_auth_members.contains(k),
+                })
+                .collect();
+              match select_other_provider_unused_prewarm_victims(
+                &entries,
+                &locked.selected_provider_id,
+                needed,
+              ) {
+                Some(victims) => {
+                  for victim in victims {
+                    if let Some(entry) = locked.warm_pool.remove(&victim) {
+                      Self::close_warm_entry(&app_handle, entry);
+                    }
+                  }
+                  (Some(account), Some(Self::snapshot_from_locked(&locked)))
+                }
+                None => (None, None),
+              }
+            }
+          } else {
+            (None, None)
+          }
         }
       };
-
+      if let Some(snap) = reclaim_snap {
+        mgr.emit_snapshot(&app_handle, &snap);
+      }
       if let Some(account) = next_cold {
         let failed_key = AccountKey {
           provider_id: account.provider_id.clone(),
@@ -21409,7 +21544,7 @@ impl SessionManager {
 
     if let Some(acc) = account_to_start {
       self
-        .prewarm_desktop_account_with_limit(app, acc, true)
+        .prewarm_desktop_account_with_limit(app, acc, true, false)
         .await?;
       // 建页第二道闸（上限/隔离/账号已删）可能静默跳过：没条目就
       // 直接失败，不进轮询干等。
@@ -26642,6 +26777,104 @@ mod tests {
     stale.proxy_group = "same".into();
     let v = select_idle_reclaim_victims(&[cur, stale], now, idle, 6, true, None);
     assert_eq!(v, vec!["stale"]);
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn auto_prewarm_only_selects_current_provider_authenticated_first() {
+    let candidate = |provider_id: ProviderId, authenticated: bool, eligible: bool| {
+      AutoPrewarmCandidate {
+        provider_id,
+        authenticated,
+        eligible,
+      }
+    };
+    let muse = ProviderId::muse();
+    let hark = ProviderId::hark();
+
+    // 当前平台无候选就停，其他平台已登录号也不能拿来填池子。
+    let only_hark = vec![
+      candidate(hark.clone(), true, true),
+      candidate(muse.clone(), true, false),
+    ];
+    assert_eq!(select_auto_prewarm_candidate(&only_hark, &muse), None);
+
+    // 当前平台内已登录优先；排在前面的其他平台与未登录号都跳过。
+    let mixed = vec![
+      candidate(hark.clone(), true, true),
+      candidate(muse.clone(), false, true),
+      candidate(muse.clone(), true, true),
+    ];
+    assert_eq!(select_auto_prewarm_candidate(&mixed, &muse), Some(2));
+    // 切到 Hark 后同一组候选按醒来时的当前平台重新选。
+    assert_eq!(select_auto_prewarm_candidate(&mixed, &hark), Some(0));
+
+    // 当前平台只有未登录候选时保留原语义，仍可预热它。
+    let logged_out = vec![
+      candidate(hark, true, true),
+      candidate(muse.clone(), false, true),
+    ];
+    assert_eq!(select_auto_prewarm_candidate(&logged_out, &muse), Some(1));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn auto_prewarm_keeps_pages_until_full_then_reclaims_minimum_unused_other() {
+    let muse = ProviderId::muse();
+    let hark = ProviderId::hark();
+    let entry = |key: &str,
+                 provider_id: ProviderId,
+                 paint_ready: bool,
+                 last_used_ms: u64,
+                 created_ms: u64,
+                 view_instance_id: u64,
+                 protected: bool| UnusedPrewarmEntry {
+      key: key.to_string(),
+      provider_id,
+      paint_ready,
+      last_used_ms,
+      created_ms,
+      view_instance_id,
+      protected,
+    };
+    let pool = vec![
+      entry("hark-unused-old", hark.clone(), true, 0, 10, 1, false),
+      entry("hark-unused-new", hark.clone(), true, 0, 20, 2, false),
+      entry("hark-used", hark.clone(), true, 50, 1, 3, false),
+      entry("hark-loading", hark.clone(), false, 0, 1, 4, false),
+      // protected 在调用方合并当前号 / 群聊在飞 / 待授权。
+      entry("hark-group", hark.clone(), true, 0, 1, 5, true),
+      entry("muse-unused", muse.clone(), true, 0, 1, 6, false),
+    ];
+
+    // 切平台本身不清页：池子有空位时 needed=0，一页也不回收。
+    assert_eq!(auto_prewarm_slots_needed(9, 10), 0);
+    assert_eq!(
+      select_other_provider_unused_prewarm_victims(
+        &pool,
+        &muse,
+        auto_prewarm_slots_needed(9, 10),
+      ),
+      Some(Vec::<String>::new())
+    );
+
+    // 确实满额才让必要空位：10/10 建一页只回收最旧的一页其他
+    // 平台未用预热页，不批量清仓；用过/加载中/受保护/当前平台不动。
+    assert_eq!(auto_prewarm_slots_needed(10, 10), 1);
+    assert_eq!(
+      select_other_provider_unused_prewarm_victims(
+        &pool,
+        &muse,
+        auto_prewarm_slots_needed(10, 10),
+      ),
+      Some(vec!["hark-unused-old".to_string()])
+    );
+
+    // 只有两页可让位却需要三页时整次放弃，不先关掉一部分。
+    assert_eq!(
+      select_other_provider_unused_prewarm_victims(&pool, &muse, 3),
+      None
+    );
   }
 
   #[cfg(desktop)]
