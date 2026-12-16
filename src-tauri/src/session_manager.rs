@@ -9169,6 +9169,13 @@ impl SessionManager {
           outcome.skipped
         ));
       }
+      if outcome.system_proxy_used {
+        message.push_str("；其余网站走系统代理（CVR 规则）");
+      } else if outcome.system_proxy_unsupported {
+        message.push_str("；系统代理是 PAC 形式，实验版不支持，其余网站直连");
+      } else {
+        message.push_str("；未检测到系统代理，其余网站直连");
+      }
       message.push_str("。看它是否免登录进 Muse");
       Ok(message)
     }

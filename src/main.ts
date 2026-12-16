@@ -4442,8 +4442,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-title">外部浏览器打开「${escapeHtml(modal.account.alias)}」（实验）</div>
           <div class="modal-desc">这是实验：用本机 Chrome 的独立配置打开该 Muse 账号，尝试免重新登录。建议先用不重要的号试。</div>
           <div class="modal-desc"><strong>双处活跃：</strong>打开时会关闭叠号内该账号页面并暂停其预热。外部浏览器开着时你再点该账号，就是双处活跃测试，可能互相踢下线。</div>
-          <div class="modal-desc"><strong>网络分流：</strong>默认直连，只有 Muse（及 Meta、Chrome 商店）走该账号节点；其余网站（淘宝等国内站）全部直连本机网络，不会漏到美国节点。淘宝首次登录建议本人手动登，新环境本身可能触发验证。</div>
-          <div class="modal-desc"><strong>调试端口与退出：</strong>外部浏览器运行期间，本机随机调试端口常开（无认证，仅本机）；用完关掉该浏览器即可。叠号退出后，Muse 会因代理桥失效报错（不会直连），国内站直连不受影响。</div>
+          <div class="modal-desc"><strong>网络分流：</strong>只有 Muse（及 Meta、Chrome 商店）走该账号节点；其余网站走系统代理（CVR 规则照常分流），无系统代理时直连。淘宝首次登录建议本人手动登，新环境本身可能触发验证。</div>
+          <div class="modal-desc"><strong>调试端口与退出：</strong>外部浏览器运行期间，本机随机调试端口常开（无认证，仅本机）；用完关掉该浏览器即可。叠号退出后，Muse 会因代理桥失效报错（不会直连），其余网站不受影响。</div>
           <div class="modal-hint">官方 Muse 扩展需在该浏览器里手动从商店装一次。</div>
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
           <div class="modal-footer">

@@ -14,9 +14,11 @@
 // 浏览器就能保住 session cookie（重启会丢 session cookie，免登也就没意义了）。
 // 端口只绑 127.0.0.1，不对局域网暴露。
 //
-// 分流方向（Boss 定的）：默认直连，只有 Muse 相关域 + Chrome 商店必需域走账号
-// 代理。代理分支绝不带 ;DIRECT 兜底，代理挂了就报错，Muse 流量不许悄悄直连
-// （fail-closed）；国内站不在名单里，自然直连，不会经美国节点异地登录。
+// 分流方向（Boss 定的）：只有 Muse 相关域 + Chrome 商店必需域走账号代理，
+// 其余交回 Windows 系统代理（CVR 规则模式自己分国内直连/国外代理），无系统
+// 代理才直连。Chrome 的 --proxy-pac-url 会覆盖系统代理，PAC 里写 DIRECT 就
+// 绕过了 CVR——真机 Google 打不开正是这个（2026-12-16）。账号代理分支绝不带
+// ;DIRECT 兜底，代理挂了就报错，Muse 流量不许悄悄直连（fail-closed）。
 //
 // Cookie 值绝不进日志、错误信息或文件；错误里最多报域和数量。
 
@@ -42,6 +44,8 @@ pub struct LaunchOutcome {
   pub session_cookies: usize,
   pub persistent_cookies: usize,
   pub skipped: usize,
+  pub system_proxy_used: bool,
+  pub system_proxy_unsupported: bool,
 }
 
 fn already_running_outcome(browser_name: &str) -> LaunchOutcome {
@@ -52,10 +56,12 @@ fn already_running_outcome(browser_name: &str) -> LaunchOutcome {
     session_cookies: 0,
     persistent_cookies: 0,
     skipped: 0,
+    system_proxy_used: false,
+    system_proxy_unsupported: false,
   }
 }
 
-/// 代理白名单：命中（apex 或任意子域）走账号代理，其余一律直连。
+/// 账号代理白名单：命中（apex 或任意子域）走账号代理，其余交系统代理/直连。
 ///
 /// 前一段与 providers.rs 的 Muse allowed_hosts 同源，另加 facebook.net
 /// （Meta 静态/图床旧域）和 metaaivm.com——后者不在 providers 表里，但
@@ -65,8 +71,9 @@ fn already_running_outcome(browser_name: &str) -> LaunchOutcome {
 /// 但这一点没有真机抓包验证过——如果扩展连不上，先查它到底请求了哪个域，
 /// 再往这里加，不要凭猜扩大名单。whatsapp.net 之类用不上，不加。
 ///
-/// 后一段是 Chrome 商店必需域，克制收录，绝不整域放行 google.com /
-/// googleapis.com：
+/// 后一段是 Chrome 商店必需域，留在账号白名单保底：有 CVR 时商店走账号
+/// 节点也无妨，无系统代理降级直连时仍能装官方扩展。Google 搜索等其余站
+/// 不收录，交 CVR 规则。克制收录，绝不整域放行 google.com / googleapis.com：
 /// - chromewebstore.google.com：商店页面本身
 /// - clients2.google.com：扩展 crx 下载/更新的旧通道
 /// - update.googleapis.com：扩展/组件更新检查
@@ -76,8 +83,7 @@ fn already_running_outcome(browser_name: &str) -> LaunchOutcome {
 /// - gstatic.com：静态资源与字体文件（www.gstatic.com、fonts.gstatic.com）
 /// - fonts.googleapis.com：字体 CSS（只收这个子域，不整域 googleapis.com）
 /// - accounts.google.com / oauth2.googleapis.com：免登失败时手动登 Google、
-///   或扩展走 Google 登录要用；代价是这个 profile 里 Google 账号流量经账号
-///   节点出口，实验版接受，介意可删这两条
+///   或扩展走 Google 登录要用
 const PROXY_DOMAINS: &[&str] = &[
   "muse.ai",
   "metaaivm.com",
@@ -151,11 +157,106 @@ fn validate_proxy(proxy: &url::Url) -> Result<String, String> {
   Ok(format!("{host}:{port}"))
 }
 
-/// 生成 PAC 脚本。代理分支只有 "PROXY host:port"，绝不加 ;DIRECT 兜底；
-/// 默认 "DIRECT"。不用 dnsDomainIs（它对 apex 的行为容易记错），自己写
+/// 系统代理检测结果。Unsupported = 系统配了 PAC（AutoConfigURL）或
+/// ProxyServer 解析不了：实验版不嵌套 PAC，如实降级直连并告诉 Boss。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SystemProxy {
+  Proxy(String),
+  None,
+  Unsupported,
+}
+
+/// 校验一个 host:port 代理地址。注册表内容要进 PAC 脚本，必须严：不收账密、
+/// 路径、空格、引号、分号等任何能逃逸出字符串的东西；host 只认主机名/IP
+/// 字符集，端口 1-65535。IPv6 字面量实验版不收（CVR 系统代理是 127.0.0.1）。
+fn validate_proxy_authority(text: &str) -> Option<String> {
+  let text = text.trim();
+  let text = text.strip_prefix("http://").unwrap_or(text);
+  let text = text.strip_suffix('/').unwrap_or(text);
+  let (host, port) = text.rsplit_once(':')?;
+  if host.is_empty()
+    || host.len() > 253
+    || !host
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    || host.starts_with('.')
+    || host.ends_with('.')
+    || host.contains("..")
+  {
+    return None;
+  }
+  let port: u16 = port.parse().ok()?;
+  if port == 0 {
+    return None;
+  }
+  Some(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
+/// 解析 WinINET ProxyServer：可能是单个 "127.0.0.1:7890"，也可能是
+/// "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=..."。PAC 默认分支只能
+/// 给一个代理，优先 https=、其次 http=，socks/ftp 不认。
+fn parse_proxy_server(text: &str) -> Option<String> {
+  let text = text.trim();
+  if !text.contains('=') {
+    return validate_proxy_authority(text);
+  }
+  let mut http = None;
+  let mut https = None;
+  for part in text.split(';') {
+    if let Some((scheme, value)) = part.split_once('=') {
+      match scheme.trim().to_ascii_lowercase().as_str() {
+        "http" => http = validate_proxy_authority(value),
+        "https" => https = validate_proxy_authority(value),
+        _ => {}
+      }
+    }
+  }
+  https.or(http)
+}
+
+/// 由三项注册表读数判定系统代理，纯函数供测试。
+fn classify_system_proxy(
+  proxy_enable: Option<u32>,
+  proxy_server: Option<&str>,
+  auto_config_url: Option<&str>,
+) -> SystemProxy {
+  if proxy_enable == Some(1) {
+    return match proxy_server.and_then(parse_proxy_server) {
+      Some(authority) => SystemProxy::Proxy(authority),
+      None => SystemProxy::Unsupported,
+    };
+  }
+  if auto_config_url.is_some_and(|u| !u.trim().is_empty()) {
+    return SystemProxy::Unsupported;
+  }
+  SystemProxy::None
+}
+
+/// 解析 `reg query ... /v ProxyEnable` 输出里的 REG_DWORD（0x1 形式）。
+fn parse_reg_dword_value(output: &str) -> Option<u32> {
+  for line in output.lines() {
+    if let Some(idx) = line.find("REG_DWORD") {
+      let value = line[idx + "REG_DWORD".len()..].trim();
+      if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+      }
+      return value.parse().ok();
+    }
+  }
+  None
+}
+
+/// 生成 PAC 脚本。账号代理分支只有 "PROXY host:port"，绝不加 ;DIRECT 兜底；
+/// 默认走系统代理（CVR 规则），无系统代理才 "DIRECT"。不用 dnsDomainIs（它对 apex 的行为容易记错），自己写
 /// 等于/后缀判定；脚本里不调 dnsResolve，免得代理域先在本机解析一遍泄漏
 /// 查询——代理站的 DNS 由代理远端解析，直连站本机解析，正是想要的。
-fn build_pac_script(proxy_authority: &str) -> String {
+fn build_pac_script(proxy_authority: &str, system_proxy: Option<&str>) -> String {
+  // 默认分支：有系统代理就整段交回 CVR 规则（它自己分国内直连/国外代理），
+  // 同样不带 ;DIRECT 兜底——CVR 没开时报错，和日常浏览器行为一致。
+  let default_route = match system_proxy {
+    Some(authority) => format!("PROXY {authority}"),
+    None => "DIRECT".to_string(),
+  };
   let domains = PROXY_DOMAINS
     .iter()
     .map(|d| format!("\"{d}\""))
@@ -170,7 +271,7 @@ fn build_pac_script(proxy_authority: &str) -> String {
      var d = domains[i];\n\
      if (host === d || (host.length > d.length && host.slice(host.length - d.length - 1) === \".\" + d)) return \"PROXY {proxy_authority}\";\n\
      }}\n\
-     return \"DIRECT\";\n\
+     return \"{default_route}\";\n\
      }}\n"
   )
 }
@@ -533,6 +634,37 @@ mod imp {
     None
   }
 
+  fn registry_value(key: &str, name: &str) -> Option<String> {
+    let output = Command::new("reg.exe")
+      .args(["query", key, "/v", name])
+      .stdin(Stdio::null())
+      .creation_flags(CREATE_NO_WINDOW)
+      .output()
+      .ok()?;
+    if !output.status.success() {
+      return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+  }
+
+  /// 读 WinINET 系统代理（CVR 系统代理模式写这里）。不假设 Boss 是系统代理
+  /// 还是 TUN：TUN 下这里多半没开，PAC 默认 DIRECT 后流量仍被 TUN 截获；
+  /// 系统代理模式下把默认分支指回 CVR，规则照常生效。
+  fn detect_system_proxy() -> SystemProxy {
+    const KEY: &str =
+      r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let enable = registry_value(KEY, "ProxyEnable")
+      .as_deref()
+      .and_then(parse_reg_dword_value);
+    let server = registry_value(KEY, "ProxyServer")
+      .as_deref()
+      .and_then(parse_reg_default_value);
+    let auto_config = registry_value(KEY, "AutoConfigURL")
+      .as_deref()
+      .and_then(parse_reg_default_value);
+    classify_system_proxy(enable, server.as_deref(), auto_config.as_deref())
+  }
+
   fn locate(kind: BrowserKind) -> Option<PathBuf> {
     if let Some(path) = registry_app_path(kind.exe_name) {
       return Some(path);
@@ -855,7 +987,12 @@ mod imp {
     // 删旧端口文件，免得轮询读到上次实例的残留端口。
     let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
 
-    let pac_url = pac_data_url(&build_pac_script(&proxy_authority));
+    let system_proxy = detect_system_proxy();
+    let system_authority = match &system_proxy {
+      SystemProxy::Proxy(authority) => Some(authority.as_str()),
+      _ => None,
+    };
+    let pac_url = pac_data_url(&build_pac_script(&proxy_authority, system_authority));
     let mut child = Command::new(&exe)
       .args(build_launch_args(&profile_dir, &pac_url))
       .stdin(Stdio::null())
@@ -891,6 +1028,8 @@ mod imp {
       session_cookies: counts.session_cookies,
       persistent_cookies: counts.persistent_cookies,
       skipped: counts.skipped,
+      system_proxy_used: matches!(system_proxy, SystemProxy::Proxy(_)),
+      system_proxy_unsupported: matches!(system_proxy, SystemProxy::Unsupported),
     })
   }
 }
@@ -936,13 +1075,14 @@ mod tests {
     assert!(host_goes_proxy("accounts.google.com"));
     assert!(host_goes_proxy("lh3.googleusercontent.com"));
     assert!(host_goes_proxy("fonts.gstatic.com"));
-    // 默认直连：国内站、任意 .cn、未收录 .com、整域 google 都不进代理。
+    assert!(host_goes_proxy("fonts.googleapis.com"));
+    // 其余交系统代理/直连：国内站、Google 搜索、未收录国外站都不进账号代理。
     assert!(!host_goes_proxy("www.taobao.com"));
     assert!(!host_goes_proxy("anything.cn"));
     assert!(!host_goes_proxy("example.com"));
     assert!(!host_goes_proxy("www.google.com"));
     assert!(!host_goes_proxy("google.com"));
-    assert!(!host_goes_proxy("maps.googleapis.com"));
+    assert!(!host_goes_proxy("www.youtube.com"));
     assert!(!host_goes_proxy("www.alibaba.com"));
     // 后缀伪装不算命中。
     assert!(!host_goes_proxy("fakemuse.ai"));
@@ -953,7 +1093,8 @@ mod tests {
 
   #[test]
   fn pac_is_fail_closed_with_direct_default() {
-    let script = build_pac_script("127.0.0.1:18080");
+    // 无系统代理：Muse 走账号桥，其余 DIRECT。
+    let script = build_pac_script("127.0.0.1:18080", None);
     assert!(script.contains("return \"PROXY 127.0.0.1:18080\";"));
     assert!(!script.contains(";DIRECT"));
     assert!(!script.contains("; DIRECT"));
@@ -961,6 +1102,15 @@ mod tests {
     assert!(script.contains("\"muse.ai\""));
     assert!(!script.contains("taobao"));
     assert!(!script.contains("dnsResolve"));
+
+    // 有系统代理（CVR）：默认分支交回 CVR，账号分支仍 fail-closed，
+    // 两处都不带 DIRECT 兜底。taobao/google 不在名单，自然落默认分支。
+    let script = build_pac_script("127.0.0.1:18080", Some("127.0.0.1:7890"));
+    assert!(script.contains("return \"PROXY 127.0.0.1:18080\";"));
+    assert!(script.contains("return \"PROXY 127.0.0.1:7890\";"));
+    assert!(!script.contains("DIRECT"));
+    assert!(!script.contains("taobao"));
+    assert!(!script.contains("\"google.com\""));
 
     let url = pac_data_url(&script);
     let encoded = url
@@ -986,7 +1136,7 @@ mod tests {
 
   #[test]
   fn launch_flags() {
-    let pac = pac_data_url(&build_pac_script("127.0.0.1:18080"));
+    let pac = pac_data_url(&build_pac_script("127.0.0.1:18080", Some("127.0.0.1:7890")));
     let args = build_launch_args(Path::new(r"C:\fake\profile"), &pac);
     assert!(args
       .iter()
@@ -1077,6 +1227,52 @@ mod tests {
     assert_eq!(parse_devtools_active_port("0\n/devtools/browser/x\n"), None);
     assert_eq!(parse_devtools_active_port("54321\n"), None);
     assert_eq!(parse_devtools_active_port("abc\n/devtools/browser/x\n"), None);
+  }
+
+  #[test]
+  fn system_proxy_parsing() {
+    // 两种 ProxyServer 格式。
+    assert_eq!(
+      parse_proxy_server("127.0.0.1:7890").as_deref(),
+      Some("127.0.0.1:7890")
+    );
+    assert_eq!(
+      parse_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892")
+        .as_deref(),
+      Some("127.0.0.1:7891")
+    );
+    assert_eq!(
+      parse_proxy_server("http=127.0.0.1:7890").as_deref(),
+      Some("127.0.0.1:7890")
+    );
+    // 注入/账密/非法一律拒绝。
+    assert_eq!(parse_proxy_server("127.0.0.1:7890\"; return \"DIRECT"), None);
+    assert_eq!(parse_proxy_server("user:pass@127.0.0.1:7890"), None);
+    assert_eq!(parse_proxy_server("127.0.0.1:0"), None);
+    assert_eq!(parse_proxy_server("127.0.0.1:99999"), None);
+    assert_eq!(parse_proxy_server("socks=127.0.0.1:7890"), None);
+    assert_eq!(parse_proxy_server(""), None);
+
+    assert_eq!(
+      classify_system_proxy(Some(1), Some("127.0.0.1:7890"), None),
+      SystemProxy::Proxy("127.0.0.1:7890".to_string())
+    );
+    assert_eq!(classify_system_proxy(Some(0), Some("127.0.0.1:7890"), None), SystemProxy::None);
+    assert_eq!(classify_system_proxy(None, None, None), SystemProxy::None);
+    assert_eq!(
+      classify_system_proxy(Some(0), None, Some("http://127.0.0.1:7890/pac")),
+      SystemProxy::Unsupported
+    );
+    assert_eq!(classify_system_proxy(Some(1), Some("garbage"), None), SystemProxy::Unsupported);
+
+    assert_eq!(
+      parse_reg_dword_value("    ProxyEnable    REG_DWORD    0x1\n"),
+      Some(1)
+    );
+    assert_eq!(
+      parse_reg_dword_value("    ProxyEnable    REG_DWORD    0x0\n"),
+      Some(0)
+    );
   }
 
   #[test]
