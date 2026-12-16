@@ -837,7 +837,9 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       status: 'unknown',
       reason: '',
       checkedAt: 0,
-      inflight: false
+      inflight: false,
+      inflightSince: 0,
+      seq: 0
     };
     window.__maamAuthCheck = authCheck;
     const pageErrors = window.__maamPageErrors || [];
@@ -1205,13 +1207,32 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     }
 
     window.__maamVerifySession = async (force) => {
-      if (authCheck.inflight) return;
       const now = Date.now();
+      // 卡死的校验（请求挂起）不许把 inflight 永久占住：探针会一直
+      // 报 loading，错误页重试也被吞。15 秒未归就当它死了。
+      if (authCheck.inflight && now - (authCheck.inflightSince || 0) >= 15000) {
+        authCheck.inflight = false;
+        authCheck.inflightSince = 0;
+      }
+      if (authCheck.inflight) return;
       if (!force && authCheck.checkedAt && now - authCheck.checkedAt < 12000) return;
       const curHost = (location.hostname || '').toLowerCase();
-      const fetchFn = typeof origFetch === 'function' ? origFetch : window.fetch;
-      if (typeof fetchFn !== 'function') return;
+      const rawFetch = typeof origFetch === 'function' ? origFetch : window.fetch;
+      if (typeof rawFetch !== 'function') return;
+      const fetchFn = function (url, init) {
+        try {
+          const ctl = new AbortController();
+          const timer = setTimeout(() => { try { ctl.abort(); } catch (_) {} }, 10000);
+          const p = rawFetch.call(window, url, Object.assign({}, init || {}, { signal: ctl.signal }));
+          return p.finally(() => clearTimeout(timer));
+        } catch (_) {
+          return rawFetch.call(window, url, init);
+        }
+      };
+      const verifySeq = (authCheck.seq || 0) + 1;
+      authCheck.seq = verifySeq;
       authCheck.inflight = true;
+      authCheck.inflightSince = now;
       try {
         if (curHost === 'muse.ai' || curHost.endsWith('.muse.ai')) {
           const r1 = await fetchFn.call(window, '/api/client-version', {
@@ -1290,7 +1311,10 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       } catch (_) {
         authCheck.checkedAt = Date.now();
       } finally {
-        authCheck.inflight = false;
+        if (authCheck.seq === verifySeq) {
+          authCheck.inflight = false;
+          authCheck.inflightSince = 0;
+        }
       }
     };
 
@@ -2069,15 +2093,28 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
     const makePageError = (msg) => {
       let pageDiag = '';
       try {
-        const net = (window.__maamNet && Array.isArray(window.__maamNet.entries))
-          ? window.__maamNet.entries.slice(-18).map((e) => ({
-              m: e.method,
-              u: e.url,
-              s: e.status,
-              ct: e.contentType,
-              err: e.errorSnippet
-            }))
-          : [];
+        const allNet = (window.__maamNet && Array.isArray(window.__maamNet.entries))
+          ? window.__maamNet.entries : [];
+        // 最近 18 条 + 全窗口 VM 类子集（按 id 去重）：坏配对证据要
+        // 同 document 的 wake 与两条令牌 401，只带尾巴常被噪音挤掉；
+        // VM 子集封顶，诊断日志不整包带 40 条。
+        const vmNet = allNet.filter((e) => /\/vm\/wake|lease-vm|\/hatch\/token|noise-notary/.test(String(e.url || ''))).slice(-16);
+        const seenNet = new Set();
+        const net = allNet.slice(-18).concat(vmNet).filter((e) => {
+          if (!e || seenNet.has(e.id)) return false;
+          seenNet.add(e.id);
+          return true;
+        }).sort((a, b) => (a.id || 0) - (b.id || 0)).map((e) => ({
+          id: e.id,
+          m: e.method,
+          u: e.url,
+          s: e.status,
+          ct: e.contentType,
+          err: e.errorSnippet,
+          startedAt: e.startedAt,
+          updatedAt: e.updatedAt,
+          done: e.done === true
+        }));
         const perfFailed = (performance && typeof performance.getEntriesByType === 'function')
           ? performance.getEntriesByType('resource')
               .filter((r) => typeof r.responseStatus === 'number' && r.responseStatus >= 400)
@@ -2094,6 +2131,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
         });
         pageDiag = JSON.stringify({
           url: location.href,
+          bootTs: (window.__maamNet && window.__maamNet.bootTs) || 0,
           auth: window.__maamAuthCheck || null,
           errors: (window.__maamPageErrors || []).slice(-10),
           ws: (window.__maamNet && window.__maamNet.wsEvents) ? window.__maamNet.wsEvents.slice(-8) : [],
@@ -5267,24 +5305,55 @@ const MUSE_GENERIC_PAGE_ERROR: &str = "页面出错，请检查代理或清理�
 /// 类别：完整 URL、查询参数、token、Cookie、响应正文、JS 错误
 /// 原文一律不进摘要。Muse 长连接不挂钩子，诊断里没证据就不
 /// 声称长连接失败；没证据就「原因不明」，不编造。
+/// 相对/绝对 URL 都只取路径：页面 fetch 常记相对 URL，旧实现
+/// `Url::parse` 直接失败，VM 接口全被压成「页面请求」。
+#[cfg(desktop)]
+fn diag_url_path(raw_url: &str) -> String {
+  Url::parse(raw_url)
+    .ok()
+    .or_else(|| Url::parse("https://muse.ai/").ok()?.join(raw_url).ok())
+    .map(|u| u.path().to_string())
+    .unwrap_or_default()
+}
+
+#[cfg(desktop)]
+fn vm_token_kind(path: &str) -> Option<&'static str> {
+  if path.contains("noise-notary") {
+    Some("notary_token")
+  } else if path.contains("/hatch/token") {
+    Some("gateway_token")
+  } else {
+    None
+  }
+}
+
 #[cfg(desktop)]
 fn summarize_page_error_diag(diag: &str) -> String {
   let Ok(val) = serde_json::from_str::<serde_json::Value>(diag) else {
     return "原因不明".to_string();
   };
+  let auth_invalid = val
+    .get("auth")
+    .and_then(|a| a.get("status"))
+    .and_then(|v| v.as_str())
+    == Some("invalid");
   let category = |raw_url: &str| -> String {
-    let parsed = Url::parse(raw_url).ok();
-    let path = parsed.as_ref().map(|u| u.path().to_string()).unwrap_or_default();
+    let path = diag_url_path(raw_url);
     if path.contains("/vm/wake") {
       "VM 唤醒接口".to_string()
     } else if path.contains("lease-vm") {
       "VM 分配接口".to_string()
-    } else if path.contains("/hatch/token") || path.contains("noise-notary") {
-      "VM 令牌接口".to_string()
+    } else if let Some(kind) = vm_token_kind(&path) {
+      if kind == "notary_token" {
+        "VM 令牌接口（notary）".to_string()
+      } else {
+        "VM 令牌接口（gateway）".to_string()
+      }
     } else if path.starts_with("/api/") {
       "接口".to_string()
     } else {
-      parsed
+      Url::parse(raw_url)
+        .ok()
         .as_ref()
         .and_then(|u| u.host_str())
         .map(|h| format!("{h} 请求"))
@@ -5292,10 +5361,25 @@ fn summarize_page_error_diag(diag: &str) -> String {
     }
   };
   let is_vm = |raw_url: &str| {
-    raw_url.contains("/vm/wake")
-      || raw_url.contains("lease-vm")
-      || raw_url.contains("/hatch/token")
-      || raw_url.contains("noise-notary")
+    let path = diag_url_path(raw_url);
+    path.contains("/vm/wake")
+      || path.contains("lease-vm")
+      || vm_token_kind(&path).is_some()
+  };
+  let status_text = |raw_url: &str, status: u64| -> String {
+    let note = match status {
+      429 => "（限流）",
+      403 => "（被拒绝）",
+      500..=599 => "（服务端错误）",
+      _ => "",
+    };
+    let mut text = format!("{}返回 {status}{note}", category(raw_url));
+    // 令牌 401 不等于主会话失效：wake/主会话还活着时更像出口不适配，
+    // 文案不能把人推去清理重登。
+    if status == 401 && vm_token_kind(&diag_url_path(raw_url)).is_some() && !auth_invalid {
+      text.push_str("；主会话未判失效，当前出口可能不适配");
+    }
+    text
   };
   // 最近网络条目里的失败：VM 类优先，其次限流/拒绝/5xx，再网络失败。
   let mut failures: Vec<(u8, String)> = Vec::new();
@@ -5306,13 +5390,7 @@ fn summarize_page_error_diag(diag: &str) -> String {
       let err = entry.get("err").and_then(|v| v.as_str()).unwrap_or("");
       if status >= 400 {
         let rank = if is_vm(url) { 0 } else if status == 429 || status == 403 { 1 } else { 2 };
-        let note = match status {
-          429 => "（限流）",
-          403 => "（被拒绝）",
-          500..=599 => "（服务端错误）",
-          _ => "",
-        };
-        failures.push((rank, format!("{}返回 {status}{note}", category(url))));
+        failures.push((rank, status_text(url, status)));
       } else if status == 0 && !err.trim().is_empty() {
         let lower = err.to_ascii_lowercase();
         let kind = if lower.contains("timeout") || lower.contains("timed out") {
@@ -5337,7 +5415,7 @@ fn summarize_page_error_diag(diag: &str) -> String {
     }) {
       let url = entry.get("u").and_then(|v| v.as_str()).unwrap_or("");
       let status = entry.get("s").and_then(|v| v.as_u64()).unwrap_or(0);
-      return format!("{}返回 {status}", category(url));
+      return status_text(url, status);
     }
   }
   if val
@@ -5348,6 +5426,116 @@ fn summarize_page_error_diag(diag: &str) -> String {
     return "前端脚本错误".to_string();
   }
   "原因不明".to_string()
+}
+
+/// 坏配对证据门槛（纯逻辑）：只在证据齐全时返回令牌类别。
+/// 调用方另行保证 Muse 通用错误页连续确认与当前池指纹未变；
+/// 这里保证主会话 ok、同 document wake 200、同一种令牌在最近一次
+/// 成功之后至少两条已完成 401，且条目不早于 document 启动、
+/// 分配晚于启动时只收分配之后的（防旧出口证据算到新节点头上）。
+#[cfg(desktop)]
+fn bad_pairing_evidence(diag: &str, assigned_at_ms: u64) -> Option<&'static str> {
+  let val = serde_json::from_str::<serde_json::Value>(diag).ok()?;
+  if val.get("auth")?.get("status")?.as_str()? != "ok" {
+    return None;
+  }
+  let boot = val.get("bootTs").and_then(|v| v.as_u64()).filter(|b| *b > 0)?;
+  let threshold = boot.max(assigned_at_ms);
+  let net = val.get("net").and_then(|v| v.as_array())?;
+  // (路径, 状态, done, 排序键)；时间缺失的旧条目一律不算证据。
+  let entries: Vec<(String, u64, bool, (u64, u64))> = net
+    .iter()
+    .filter_map(|e| {
+      let started = e.get("startedAt").and_then(|v| v.as_u64())?;
+      if started < threshold {
+        return None;
+      }
+      Some((
+        diag_url_path(e.get("u").and_then(|v| v.as_str()).unwrap_or("")),
+        e.get("s").and_then(|v| v.as_u64()).unwrap_or(0),
+        e.get("done").and_then(|v| v.as_bool()).unwrap_or(false),
+        (
+          e.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(started),
+          e.get("id").and_then(|v| v.as_u64()).unwrap_or(0),
+        ),
+      ))
+    })
+    .collect();
+  if !entries
+    .iter()
+    .any(|(path, status, _, _)| path.contains("/vm/wake") && *status == 200)
+  {
+    return None;
+  }
+  for kind in ["gateway_token", "notary_token"] {
+    let mine: Vec<_> = entries
+      .iter()
+      .filter(|(path, _, _, _)| vm_token_kind(path) == Some(kind))
+      .collect();
+    let last_success = mine
+      .iter()
+      .filter(|(_, status, _, _)| (200..300).contains(status))
+      .map(|(_, _, _, key)| *key)
+      .max();
+    let fails = mine
+      .iter()
+      .filter(|(_, status, done, key)| {
+        *status == 401 && *done && last_success.is_none_or(|s| *key > s)
+      })
+      .count();
+    if fails >= 2 {
+      return Some(kind);
+    }
+  }
+  None
+}
+
+/// 连续自动避开上限：6 小时内已新记 3 个仍生效的指纹时，第 4 个
+/// 不再自动记录/换（更像账号或服务侧整体问题，继续换只会烧节点；
+/// 前三个坏节点仍可依次换到第四个）。当前指纹本身不计数。
+#[cfg(desktop)]
+fn pairing_cap_reached(
+  blocks: &[crate::storage::ProxyPairingBlock],
+  current_fingerprint: &str,
+  now: u64,
+) -> bool {
+  blocks
+    .iter()
+    .filter(|b| {
+      !b.manual_override
+        && b.blocked_until_ms > now
+        && b.fingerprint != current_fingerprint
+        && now.saturating_sub(b.updated_at_ms) < 6 * 60 * 60 * 1000
+    })
+    .count()
+    >= 3
+}
+
+/// 错误页重试复探的纯决策：loading 多半是会话校验 inflight，
+/// 有界再探而不是一次吞掉整轮重试；其余状态立即定性。
+#[cfg(desktop)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageErrorRetryDecision {
+  Reload,
+  Reprobe,
+  Skip(&'static str),
+}
+
+#[cfg(desktop)]
+fn page_error_retry_decision(
+  // (is_auth, logged_out, is_generic_error, has_other_error)
+  probe: Option<(bool, bool, bool, bool)>,
+  reprobes_done: u8,
+) -> PageErrorRetryDecision {
+  match probe {
+    Some((true, _, _, _)) => PageErrorRetryDecision::Skip("skipped_auth"),
+    Some((_, true, _, _)) => PageErrorRetryDecision::Skip("skipped_logged_out"),
+    Some((_, _, true, _)) => PageErrorRetryDecision::Reload,
+    Some((_, _, _, true)) => PageErrorRetryDecision::Skip("skipped_other"),
+    // loading 或探针失败：约 600ms 一次、最多再探 3 次。
+    _ if reprobes_done < 3 => PageErrorRetryDecision::Reprobe,
+    _ => PageErrorRetryDecision::Skip("skipped_loading"),
+  }
 }
 
 #[cfg(desktop)]
@@ -6448,10 +6636,22 @@ impl SessionManager {
         .find(|p| p.id == pool_id)
         .ok_or_else(|| "账号绑定的代理池已不存在，已阻止直连；请在代理池里重新配置".to_string())?;
       let node_id = account.proxy_pool_node_id.as_deref().ok_or_else(|| {
-        format!(
-          "代理池「{}」当前无任何可用节点（待分配），已阻止直连；节点恢复后会自动分配",
-          pool.name
-        )
+        let avoided = account
+          .proxy_pairing_blocks
+          .iter()
+          .filter(|b| !b.manual_override && b.blocked_until_ms > now_ms())
+          .count();
+        if avoided > 0 {
+          format!(
+            "代理池「{}」待分配：本号暂时避开 {avoided} 个曾 VM 令牌 401 的节点，其余暂无可用节点，已阻止直连；可手工选节点或清除避开记录",
+            pool.name
+          )
+        } else {
+          format!(
+            "代理池「{}」当前无任何可用节点（待分配），已阻止直连；节点恢复后会自动分配",
+            pool.name
+          )
+        }
       })?;
       let node = crate::proxy_pool::pool_nodes(pool)
         .into_iter()
@@ -6670,14 +6870,16 @@ impl SessionManager {
       .iter()
       .map(|slot| slot.account_key.clone())
       .collect();
+    let mut group_busy_keys: HashSet<AccountKey> = HashSet::new();
     #[cfg(desktop)]
-    busy_keys.extend(
+    group_busy_keys.extend(
       locked
         .in_flight_group_members
         .iter()
         .filter(|(_, count)| **count > 0)
         .map(|(key, _)| key.clone()),
     );
+    busy_keys.extend(group_busy_keys.iter().cloned());
     let busy_indices: HashSet<usize> = locked
       .store
       .accounts
@@ -6691,13 +6893,27 @@ impl SessionManager {
       })
       .map(|(idx, _)| idx)
       .collect();
-    let report = crate::proxy_pool::rebalance_deferring(
+    let group_busy_indices: HashSet<usize> = locked
+      .store
+      .accounts
+      .iter()
+      .enumerate()
+      .filter(|(_, a)| {
+        group_busy_keys.contains(&AccountKey {
+          provider_id: a.provider_id.clone(),
+          uuid: a.uuid.clone(),
+        })
+      })
+      .map(|(idx, _)| idx)
+      .collect();
+    let report = crate::proxy_pool::rebalance_deferring_group(
       &mut locked.store.accounts,
       &pools,
       &health,
       now_ms(),
       release_bad,
       &busy_indices,
+      &group_busy_indices,
     );
     let fingerprint_changed = locked.store.accounts.iter().any(|a| {
       let key = AccountKey {
@@ -7904,6 +8120,7 @@ impl SessionManager {
         proxy_home_node_fingerprint: None,
         proxy_home_shared: false,
         proxy_home_assigned_at_ms: 0,
+        proxy_pairing_blocks: Vec::new(),
         timezone,
         avatar_url: None,
         custom_avatar_url: None,
@@ -8623,6 +8840,15 @@ impl SessionManager {
         )?;
         Some(format!("已手工钉住 {label}；不会被自动拆分或均衡挪走，点「自动」可退回池分配"))
       }
+      "clear_pairing_blocks" => {
+        let cleared =
+          crate::proxy_pool::clear_pairing_blocks(&mut locked.store.accounts[idx], now_ms());
+        Some(if cleared > 0 {
+          format!("已清除本号 {cleared} 个节点的暂时避开记录，自动分配可再选它们")
+        } else {
+          "本号没有生效中的节点避开记录".to_string()
+        })
+      }
       "return_auto" => {
         crate::proxy_pool::return_to_automatic(&mut locked.store.accounts, idx)?;
         Some("已退回自动分配".to_string())
@@ -8712,7 +8938,15 @@ impl SessionManager {
         match store.proxy_pools.iter().find(|p| p.id == pool_id) {
           None => result.message = "绑定的代理池已不存在，已阻止直连".to_string(),
           Some(pool) => match acc.proxy_pool_node_id.as_deref() {
-            None => result.message = format!("代理池「{}」无任何可用节点（待分配）", pool.name),
+            None => {
+              let avoided = acc.proxy_pairing_blocks.iter()
+                .filter(|b| !b.manual_override && b.blocked_until_ms > now_ms()).count();
+              result.message = if avoided > 0 {
+                format!("代理池「{}」待分配：本号暂时避开 {avoided} 个曾 VM 令牌 401 节点，其余暂无可用（不直连）", pool.name)
+              } else {
+                format!("代理池「{}」无任何可用节点（待分配）", pool.name)
+              };
+            }
             Some(node_id) => {
               match crate::proxy_pool::pool_nodes(pool)
                 .into_iter()
@@ -12556,6 +12790,7 @@ impl SessionManager {
             cloned.proxy_node_fingerprint = None;
             cloned.proxy_assignment_shared = false;
             cloned.proxy_assignment_pinned = false;
+            cloned.proxy_pairing_blocks = Vec::new();
             crate::proxy_pool::clear_home_node(&mut cloned);
           }
           // MP4 动态头像只存本机，不进入同步包，避免包体膨胀。
@@ -12895,6 +13130,13 @@ impl SessionManager {
             existing.created_at_ms = incoming.created_at_ms;
           }
           if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
+            // 配对记录条目级并集 LWW（旧包无字段=空集，不清本地；
+            // 手工墓碑靠更新戳压住对端旧避开）。
+            existing.proxy_pairing_blocks = crate::storage::merge_proxy_pairing_blocks(
+              std::mem::take(&mut existing.proxy_pairing_blocks),
+              incoming.proxy_pairing_blocks.clone(),
+              now_ms(),
+            );
             // 池/直连互斥：resolve 是池优先，只写直连不清池的话新代理根本不生效。
             let prev_proxy_state = (
               existing.proxy_url.clone(),
@@ -12952,6 +13194,14 @@ impl SessionManager {
           updated_accounts += 1;
         } else {
           let mut rec = incoming;
+          rec.proxy_pairing_blocks = if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
+            crate::storage::sanitize_proxy_pairing_blocks(
+              std::mem::take(&mut rec.proxy_pairing_blocks),
+              now_ms(),
+            )
+          } else {
+            Vec::new()
+          };
           if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
             if pool_id_valid.is_some() {
               rec.proxy_pool_id = pool_id_valid;
@@ -17440,6 +17690,7 @@ impl SessionManager {
       let mut obs_prev_state: Option<&'static str> = None;
       let mut obs_probe_fail_streak: u64 = 0;
       let mut obs_probe_fail_since: u64 = 0;
+      let mut pairing_signal: Option<String> = None;
       loop {
         if let Some(delay_ms) = next_delay_ms.take() {
           if consecutive_logged_out == 1 || consecutive_page_error == 1 {
@@ -17618,6 +17869,7 @@ impl SessionManager {
         };
 
         if probe.is_auth {
+          pairing_signal = None;
           has_confirmed_auth = true;
           consecutive_auth_ticks = consecutive_auth_ticks.saturating_add(1);
           consecutive_logged_out = 0;
@@ -17726,6 +17978,7 @@ impl SessionManager {
                 serde_json::json!({ "summary": class, "status": status.unwrap_or(0) }),
               );
             }
+            let generic_error = is_retryable_page_error(&key, &probe.page_error);
             mgr
               .apply_page_error_state(&app, key.clone(), view_instance_id, probe.page_error)
               .await;
@@ -17734,10 +17987,30 @@ impl SessionManager {
               let snap = mgr.get_snapshot().await;
               mgr.emit_snapshot(&app, &snap);
             }
-            // Muse 冷唤醒瞬时失败会被缓存成「已预热」的错误页：
-            // 通用错误页延迟自动刷新（封顶/排除条件在调度里把关）。
-            mgr.schedule_page_error_retry(app.clone(), key.clone(), view_instance_id, false)
-              .await;
+            // 坏配对先于普通重试：证据齐全就记避开并换节点（每轮
+            // 幂等，群聊忙延后、无替代不循环）；没处理才走普通重试。
+            let mut suppress_retry = false;
+            if generic_error {
+              let (suppress, signal) = mgr
+                .handle_bad_pairing(
+                  &app,
+                  &key,
+                  view_instance_id,
+                  &probe.page_diag,
+                  pairing_signal.as_deref(),
+                )
+                .await;
+              suppress_retry = suppress;
+              if signal.is_some() {
+                pairing_signal = signal;
+              }
+            }
+            if !suppress_retry {
+              // Muse 冷唤醒瞬时失败会被缓存成「已预热」的错误页：
+              // 通用错误页延迟自动刷新（封顶/排除条件在调度里把关）。
+              mgr.schedule_page_error_retry(app.clone(), key.clone(), view_instance_id, false)
+                .await;
+            }
             next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
           } else {
             next_delay_ms = Some(400);
@@ -17971,6 +18244,183 @@ impl SessionManager {
     }
   }
 
+  /// 坏配对（账号×节点 VM 令牌 401）确认后的自动处理，watcher 每轮
+  /// 幂等调用、在普通错误页重试之前。返回 (是否压住本轮普通重试,
+  /// 去重信号)。只动本号自动分配：不判节点全局坏、不清 profile/
+  /// Cookie、不直连；群聊回合中只记记录延后，活动错误页换节点后
+  /// 整页重建（旧隧道/旧 document 一并丢弃），后台热页由路由收尾
+  /// 关闭再触发既有预热链，正常页根本走不到这里（通用错误页门槛）。
+  #[cfg(desktop)]
+  async fn handle_bad_pairing(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+    view_instance_id: u64,
+    diag: &str,
+    last_signal: Option<&str>,
+  ) -> (bool, Option<String>) {
+    enum Done {
+      Signal(&'static str, String, &'static str, bool), // ev, fp, kind, suppress
+      Switched { from: String, to: String, kind: &'static str, newly: bool, active: bool, had_warm: bool },
+      NoNode { from: String, kind: &'static str, newly: bool },
+      Deferred { from: String, kind: &'static str, newly: bool },
+    }
+    let now = now_ms();
+    let (done, snap) = {
+      let mut locked = self.inner.lock().await;
+      let valid_page = Self::is_view_instance_valid(&locked, key, view_instance_id)
+        && locked
+          .account_page_errors
+          .get(key)
+          .is_some_and(|msg| is_retryable_page_error(key, msg));
+      let Some(idx) = locked
+        .store
+        .accounts
+        .iter()
+        .position(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      else {
+        return (false, None);
+      };
+      let account = locked.store.accounts[idx].clone();
+      let (Some(pool_id), Some(fp)) = (account.proxy_pool_id.clone(), account.proxy_node_fingerprint.clone())
+      else {
+        return (false, None);
+      };
+      // 当前池里指纹仍同：池已改/节点已删时证据不落到别的节点头上。
+      let in_pool = locked
+        .store
+        .proxy_pools
+        .iter()
+        .find(|p| p.id == pool_id)
+        .is_some_and(|p| crate::proxy_pool::pool_nodes(p).iter().any(|n| n.fingerprint == fp));
+      if !valid_page || !in_pool {
+        return (false, None);
+      }
+      let Some(kind) = bad_pairing_evidence(diag, account.proxy_assigned_at_ms) else {
+        return (false, None);
+      };
+      let override_pinned = account.proxy_assignment_pinned
+        && account
+          .proxy_pairing_blocks
+          .iter()
+          .any(|b| b.fingerprint == fp && b.manual_override);
+      if override_pinned {
+        // 手工强选并钉住：检测不推翻用户选择。
+        (Done::Signal("bad_pairing_override", fp, kind, false), None)
+      } else {
+        let already = crate::storage::proxy_pairing_blocked(&account.proxy_pairing_blocks, &fp, now);
+        if !already && pairing_cap_reached(&account.proxy_pairing_blocks, &fp, now) {
+          (Done::Signal("bad_pairing_cap", fp, kind, false), None)
+        } else {
+          let newly = !already;
+          if newly {
+            crate::storage::upsert_proxy_pairing_block(
+              &mut locked.store.accounts[idx].proxy_pairing_blocks,
+              crate::storage::ProxyPairingBlock {
+                fingerprint: fp.clone(),
+                blocked_until_ms: now.saturating_add(crate::storage::PROXY_PAIRING_BLOCK_TTL_MS),
+                updated_at_ms: now,
+                manual_override: false,
+              },
+              now,
+            );
+          }
+          let group_busy = locked.in_flight_group_members.get(key).copied().unwrap_or(0) > 0;
+          if group_busy {
+            if newly {
+              let _ = save_store_atomic(&locked.store_path, &locked.store);
+            }
+            let snap = newly.then(|| Self::snapshot_from_locked(&locked));
+            (Done::Deferred { from: fp, kind, newly }, snap)
+          } else {
+            let active = locked.active_slot.as_ref().is_some_and(|s| s.account_key == *key);
+            let had_warm = locked.warm_pool.contains_key(key);
+            let before = Self::proxy_fingerprint_snapshot(&locked);
+            if Self::rebalance_locked_inner(app, &mut locked, false, true, Some(before)).is_err() {
+              return (false, None);
+            }
+            // outcome 读账号本身，不看全局 report（waiting 不等于全池坏）。
+            let current = locked.store.accounts[idx].proxy_node_fingerprint.clone();
+            match current {
+              Some(to) if to != fp => {
+                locked.notice = Some(
+                  "本号在原节点 VM 令牌反复 401，已暂时避开该节点并自动换节点；可在换节点弹窗手工选回或清除记录"
+                    .to_string(),
+                );
+                let snap = Self::snapshot_from_locked(&locked);
+                (Done::Switched { from: fp, to, kind, newly, active, had_warm }, Some(snap))
+              }
+              None => {
+                locked.notice = Some(
+                  "本号在原节点 VM 令牌反复 401，已暂时避开该节点；其余暂无可用节点，待分配且不直连，可手工选节点或清除避开记录"
+                    .to_string(),
+                );
+                let snap = Self::snapshot_from_locked(&locked);
+                (Done::NoNode { from: fp, kind, newly }, Some(snap))
+              }
+              _ => (Done::Deferred { from: fp, kind, newly }, None),
+            }
+          }
+        }
+      }
+    };
+    if let Some(snap) = &snap {
+      self.emit_snapshot(app, snap);
+    }
+    let fp8 = |fp: &str| fp.chars().take(8).collect::<String>();
+    let record = |ev: &str, kind: &str, from: &str, to: Option<&str>| {
+      let mut d = serde_json::json!({ "api": kind, "from_fp": fp8(from) });
+      if let Some(to) = to {
+        d["to_fp"] = serde_json::Value::String(fp8(to));
+      }
+      crate::page_obs::record_key(key, Some(view_instance_id), "life", ev, d);
+    };
+    match done {
+      Done::Signal(ev, fp, kind, suppress) => {
+        let signal = format!("{ev}:{fp}");
+        if last_signal != Some(signal.as_str()) {
+          record(ev, kind, &fp, None);
+        }
+        (suppress, Some(signal))
+      }
+      Done::Deferred { from, kind, newly } => {
+        let signal = format!("deferred:{from}");
+        if newly {
+          record("bad_pairing_confirmed", kind, &from, None);
+        }
+        if last_signal != Some(signal.as_str()) {
+          record("bad_pairing_deferred", kind, &from, None);
+        }
+        (true, Some(signal))
+      }
+      Done::NoNode { from, kind, newly } => {
+        if newly {
+          record("bad_pairing_confirmed", kind, &from, None);
+        }
+        record("bad_pairing_no_node", kind, &from, None);
+        (true, Some(format!("no_node:{from}")))
+      }
+      Done::Switched { from, to, kind, newly, active, had_warm } => {
+        if newly {
+          record("bad_pairing_confirmed", kind, &from, None);
+        }
+        record("bad_pairing_switch", kind, &from, Some(&to));
+        if active {
+          // 活动错误页整页重建：桥上游已切，但旧 keepalive 隧道与
+          // 旧 document 的失败状态不该留着赌 reload。
+          let _ = self.reload_account(app, key.provider_id.as_str(), &key.uuid).await;
+        } else if had_warm {
+          let mgr = Arc::clone(self);
+          let app_h = app.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr.prewarm_next_cold_account(&app_h).await;
+          });
+        }
+        (true, Some(format!("switch:{from}")))
+      }
+    }
+  }
+
   /// 错误页重试目标复核：Muse 通用错误页、同一张活页面、群聊
   /// 回合没在跑。返回 (webview label, 当前出口指纹)。
   #[cfg(desktop)]
@@ -18101,12 +18551,36 @@ impl SessionManager {
       self.clear_page_error_retry_pending(key, view_instance_id, token).await;
       return;
     };
-    let still_error = Self::eval_identity_probe(&webview, false).await.is_some_and(|probe| {
-      !probe.is_auth && !probe.logged_out && is_retryable_page_error(key, &probe.page_error)
-    });
-    if !still_error {
-      self.clear_page_error_retry_pending(key, view_instance_id, token).await;
-      return;
+    // 会话校验 inflight 时探针报 loading：旧实现只探一次就吞掉整轮
+    // （含切号 immediate）。有界复探，正常/掉登录/受限立即定性不刷。
+    let mut reprobes: u8 = 0;
+    loop {
+      let probe = Self::eval_identity_probe(&webview, false).await.map(|p| {
+        (
+          p.is_auth,
+          p.logged_out,
+          is_retryable_page_error(key, &p.page_error),
+          !p.page_error.is_empty(),
+        )
+      });
+      match page_error_retry_decision(probe, reprobes) {
+        PageErrorRetryDecision::Reload => break,
+        PageErrorRetryDecision::Reprobe => {
+          reprobes += 1;
+          tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        }
+        PageErrorRetryDecision::Skip(outcome) => {
+          crate::page_obs::record_key(
+            key,
+            Some(view_instance_id),
+            "life",
+            "page_error_retry_outcome",
+            serde_json::json!({ "outcome": outcome, "n": reprobes }),
+          );
+          self.clear_page_error_retry_pending(key, view_instance_id, token).await;
+          return;
+        }
+      }
     }
     let snap = {
       let mut locked = self.inner.lock().await;
@@ -18117,6 +18591,22 @@ impl SessionManager {
         Some((_, current)) if &current == fingerprint
       );
       if !valid {
+        // 最后复核失败也要清 pending，否则本页再也调度不了重试。
+        if let Some(entry) = locked.warm_pool.get_mut(key) {
+          if entry.view_instance_id == view_instance_id
+            && entry.page_error_retry_pending == Some(token)
+          {
+            entry.page_error_retry_pending = None;
+          }
+        }
+        drop(locked);
+        crate::page_obs::record_key(
+          key,
+          Some(view_instance_id),
+          "life",
+          "page_error_retry_outcome",
+          serde_json::json!({ "outcome": "skipped_stale" }),
+        );
         return;
       }
       if let Some(entry) = locked.warm_pool.get_mut(key) {
@@ -18132,7 +18622,7 @@ impl SessionManager {
       Some(view_instance_id),
       "life",
       "page_error_reload",
-      serde_json::json!({}),
+      serde_json::json!({ "outcome": "reloaded", "n": reprobes }),
     );
     let _ = webview.eval("window.location.reload()");
     self.emit_snapshot(app, &snap);
@@ -23849,6 +24339,7 @@ mod tests {
       proxy_home_node_fingerprint: None,
       proxy_home_shared: false,
       proxy_home_assigned_at_ms: 0,
+      proxy_pairing_blocks: Vec::new(),
       timezone: None,
       avatar_url: None,
       custom_avatar_url: None,
@@ -26052,5 +26543,73 @@ mod tests {
     );
     assert_eq!(summarize_page_error_diag("{}"), "原因不明");
     assert_eq!(summarize_page_error_diag("not json"), "原因不明");
+  }
+  #[cfg(desktop)]
+  #[test]
+  fn pairing_evidence_summary_cap_and_retry_decision() {
+    let net = |entries: serde_json::Value| {
+      serde_json::json!({"auth":{"status":"ok"},"bootTs":1000,"net":entries}).to_string()
+    };
+    let e = |id: u64, u: &str, s: u64, t: u64, done: bool| {
+      serde_json::json!({"id":id,"u":u,"s":s,"startedAt":t,"updatedAt":t+10,"done":done})
+    };
+    let wake = e(1, "/api/vm/wake", 200, 1100, true);
+    let good = net(serde_json::json!([
+      wake.clone(),
+      e(2, "/api/hatch/token?x=secret", 401, 1200, true),
+      e(3, "/api/hatch/token", 401, 1300, true)
+    ]));
+    assert_eq!(bad_pairing_evidence(&good, 0), Some("gateway_token"));
+    // 摘要：相对 URL 认得出、拆 gateway/notary、401 文案准确且不带参数。
+    let summary = summarize_page_error_diag(&good);
+    assert!(summary.contains("VM 令牌接口（gateway）返回 401"), "{summary}");
+    assert!(summary.contains("主会话未判失效，当前出口可能不适配"));
+    assert!(!summary.contains("secret"));
+    let notary = net(serde_json::json!([
+      wake.clone(),
+      e(2, "/api/hatch/noise-notary-token", 401, 1200, true),
+      e(3, "/api/hatch/noise-notary-token", 401, 1300, true)
+    ]));
+    assert_eq!(bad_pairing_evidence(&notary, 0), Some("notary_token"));
+    assert!(summarize_page_error_diag(&notary).contains("（notary）"));
+    // 门槛逐项：无 wake / 只有一条 / 未完成 / 成功在后 / 混合类别凑数。
+    for diag in [
+      net(serde_json::json!([e(2,"/api/hatch/token",401,1200,true),e(3,"/api/hatch/token",401,1300,true)])),
+      net(serde_json::json!([wake.clone(),e(2,"/api/hatch/token",401,1200,true)])),
+      net(serde_json::json!([wake.clone(),e(2,"/api/hatch/token",401,1200,true),e(3,"/api/hatch/token",401,1300,false)])),
+      net(serde_json::json!([wake.clone(),e(2,"/api/hatch/token",401,1200,true),e(3,"/api/hatch/token",401,1300,true),e(4,"/api/hatch/token",200,1400,true)])),
+      net(serde_json::json!([wake.clone(),e(2,"/api/hatch/token",401,1200,true),e(3,"/api/hatch/noise-notary-token",401,1300,true)])),
+    ] {
+      assert_eq!(bad_pairing_evidence(&diag, 0), None, "{diag}");
+    }
+    // 主会话非 ok、条目早于 boot、分配晚于 boot 时只收分配后。
+    let bad_auth = serde_json::json!({"auth":{"status":"unknown"},"bootTs":1000,"net":[
+      wake.clone(), e(2,"/api/hatch/token",401,1200,true), e(3,"/api/hatch/token",401,1300,true)
+    ]}).to_string();
+    assert_eq!(bad_pairing_evidence(&bad_auth, 0), None);
+    assert_eq!(bad_pairing_evidence(&good, 1250), None, "分配后只剩一条 401 且 wake 在分配前");
+    // 上限：6 小时内 3 个生效指纹后第 4 个不再自动；当前指纹/墓碑/旧记录不计数。
+    let now = 100 * 60 * 60 * 1000u64;
+    let b = |c: char, updated: u64, over: bool| crate::storage::ProxyPairingBlock {
+      fingerprint: c.to_string().repeat(64),
+      blocked_until_ms: if over { 0 } else { now + 1000 },
+      updated_at_ms: updated,
+      manual_override: over,
+    };
+    let cur = "d".repeat(64);
+    assert!(!pairing_cap_reached(&[b('a',now,false),b('b',now,false)], &cur, now));
+    assert!(pairing_cap_reached(&[b('a',now,false),b('b',now,false),b('c',now,false)], &cur, now));
+    assert!(!pairing_cap_reached(
+      &[b('a',now,false),b('b',now,true),b('c',now-7*60*60*1000,false),b('d',now,false)],
+      &cur, now
+    ));
+    // 竞态纯决策：loading 有界复探，正常/掉登录/受限立即定性。
+    assert_eq!(page_error_retry_decision(Some((false,false,false,false)), 0), PageErrorRetryDecision::Reprobe);
+    assert_eq!(page_error_retry_decision(None, 2), PageErrorRetryDecision::Reprobe);
+    assert_eq!(page_error_retry_decision(Some((false,false,false,false)), 3), PageErrorRetryDecision::Skip("skipped_loading"));
+    assert_eq!(page_error_retry_decision(Some((false,false,true,true)), 0), PageErrorRetryDecision::Reload);
+    assert_eq!(page_error_retry_decision(Some((true,false,false,false)), 0), PageErrorRetryDecision::Skip("skipped_auth"));
+    assert_eq!(page_error_retry_decision(Some((false,true,false,false)), 0), PageErrorRetryDecision::Skip("skipped_logged_out"));
+    assert_eq!(page_error_retry_decision(Some((false,false,false,true)), 0), PageErrorRetryDecision::Skip("skipped_other"));
   }
 }

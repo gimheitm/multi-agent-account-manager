@@ -27,7 +27,8 @@
 //! 不同域名同 IP、多节点同出口 IP 无法靠指纹识别，不承诺出口唯一。
 
 use crate::storage::{
-  AccountRecord, ProxyNodeHealth, ProxyPool, ProxyPoolTombstone,
+  proxy_pairing_blocked, upsert_proxy_pairing_block, AccountRecord, ProxyNodeHealth,
+  ProxyPairingBlock, ProxyPool, ProxyPoolTombstone,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -327,7 +328,12 @@ fn automatic_node_usable(
   provider_id: &str,
   health: &[ProxyNodeHealth],
   now_ms: u64,
+  pairing_blocks: &[ProxyPairingBlock],
 ) -> bool {
+  // 本号曾 VM 令牌 401 的节点只对本号暂时避开；他号/他平台不受影响。
+  if proxy_pairing_blocked(pairing_blocks, &node.fingerprint, now_ms) {
+    return false;
+  }
   let state = health_state(health, provider_id, &node.fingerprint, now_ms);
   if node.backup {
     state == HealthState::Healthy
@@ -345,6 +351,7 @@ fn pick_free_node(
   backup: bool,
   allow_template: bool,
   reserved_homes: &HashSet<NodeKey>,
+  pairing_blocks: &[ProxyPairingBlock],
 ) -> Option<PoolNode> {
   let templated_options: &[bool] = if allow_template { &[false, true] } else { &[false] };
   templated_options.iter().find_map(|&templated| {
@@ -356,7 +363,7 @@ fn pick_free_node(
           .find(|n| {
             n.backup == backup
               && n.templated == templated
-              && automatic_node_usable(n, provider_id, health, now_ms)
+              && automatic_node_usable(n, provider_id, health, now_ms, pairing_blocks)
               && health_state(health, provider_id, &n.fingerprint, now_ms) == want
               && (templated
                 || (node_load(accounts, provider_id, &n.fingerprint) == 0
@@ -378,6 +385,7 @@ fn pick_shared_node(
   backup: Option<bool>,
   max_load: Option<usize>,
   exclude_fingerprint: Option<&str>,
+  pairing_blocks: &[ProxyPairingBlock],
 ) -> Option<PoolNode> {
   let candidates: Vec<(usize, &PoolNode, usize)> = nodes
     .iter()
@@ -385,7 +393,7 @@ fn pick_shared_node(
     .filter(|(_, n)| {
       !n.templated
         && backup.is_none_or(|want| n.backup == want)
-        && automatic_node_usable(n, provider_id, health, now_ms)
+        && automatic_node_usable(n, provider_id, health, now_ms, pairing_blocks)
         && exclude_fingerprint != Some(n.fingerprint.as_str())
     })
     .map(|(i, n)| (i, n, node_load(accounts, provider_id, &n.fingerprint)))
@@ -439,6 +447,29 @@ pub fn rebalance_deferring(
   now_ms: u64,
   release_bad: bool,
   busy_indices: &HashSet<usize>,
+) -> RebalanceReport {
+  rebalance_deferring_group(
+    accounts,
+    pools,
+    health,
+    now_ms,
+    release_bad,
+    busy_indices,
+    &HashSet::new(),
+  )
+}
+
+/// `group_busy_indices` 是 `busy_indices` 的群聊回合子集：普通活动页
+/// 上的坏配对可以当场释放换节点（错误页随后重建），群聊回合进行中
+/// 绝不硬切，只记记录、回合结束后的再平衡再处理。
+pub fn rebalance_deferring_group(
+  accounts: &mut [AccountRecord],
+  pools: &[ProxyPool],
+  health: &[ProxyNodeHealth],
+  now_ms: u64,
+  release_bad: bool,
+  busy_indices: &HashSet<usize>,
+  group_busy_indices: &HashSet<usize>,
 ) -> RebalanceReport {
   let before: Vec<_> = accounts
     .iter()
@@ -526,6 +557,21 @@ pub fn rebalance_deferring(
           record_home_node(a);
           clear_assignment(a);
         }
+      }
+    }
+  }
+
+  // 2.5) 本号坏配对释放：独立于 release_bad（手工动作后的再平衡也
+  //      不能把刚确认的坏配对留着；手工强选已转墓碑，不在此列）。
+  //      群聊回合进行中不硬切。钉住号记老家，避开过期后可认领回去。
+  for (idx, a) in accounts.iter_mut().enumerate() {
+    if group_busy_indices.contains(&idx) {
+      continue;
+    }
+    if let Some(fp) = a.proxy_node_fingerprint.clone() {
+      if proxy_pairing_blocked(&a.proxy_pairing_blocks, &fp, now_ms) {
+        record_home_node(a);
+        clear_assignment(a);
       }
     }
   }
@@ -621,7 +667,13 @@ pub fn rebalance_deferring(
       };
       if health_state(health, accounts[idx].provider_id.as_str(), &node.fingerprint, now_ms)
         != HealthState::Healthy
+        || proxy_pairing_blocked(
+          &accounts[idx].proxy_pairing_blocks,
+          &node.fingerprint,
+          now_ms,
+        )
       {
+        // 老家正是本号暂时避开的节点：不认领也不保留名额，过期后再说。
         continue;
       }
       if node.templated {
@@ -745,6 +797,7 @@ pub fn rebalance_deferring(
         false,
         !shared_main,
         &reserved_homes,
+        &accounts[idx].proxy_pairing_blocks,
       ) {
         set_assignment(&mut accounts[idx], &node, false, now_ms);
       }
@@ -792,6 +845,7 @@ pub fn rebalance_deferring(
         Some(false),
         Some(1),
         current.as_ref().map(|n| n.fingerprint.as_str()),
+        &accounts[idx].proxy_pairing_blocks,
       ) {
         set_assignment(&mut accounts[idx], &node, true, now_ms);
       }
@@ -842,6 +896,7 @@ pub fn rebalance_deferring(
         true,
         !shared_backup,
         &reserved_homes,
+        &accounts[idx].proxy_pairing_blocks,
       ) {
         set_assignment(&mut accounts[idx], &node, false, now_ms);
       }
@@ -884,6 +939,7 @@ pub fn rebalance_deferring(
         Some(true),
         Some(1),
         current.as_ref().map(|n| n.fingerprint.as_str()),
+        &accounts[idx].proxy_pairing_blocks,
       ) {
         set_assignment(&mut accounts[idx], &node, true, now_ms);
       }
@@ -913,6 +969,7 @@ pub fn rebalance_deferring(
         None,
         None,
         None,
+        &accounts[idx].proxy_pairing_blocks,
       ) {
         set_assignment(&mut accounts[idx], &node, true, now_ms);
       }
@@ -951,6 +1008,7 @@ pub fn rebalance_deferring(
         None,
         None,
         current.as_ref().map(|n| n.fingerprint.as_str()),
+        &accounts[idx].proxy_pairing_blocks,
       ) {
         let target_load =
           node_load(accounts, accounts[idx].provider_id.as_str(), &node.fingerprint);
@@ -996,6 +1054,39 @@ pub fn rebalance_deferring(
     }
   }
   report
+}
+
+fn record_manual_override(a: &mut AccountRecord, fingerprint: &str, now_ms: u64) {
+  // 只有手工选回一个正在避开的节点才写覆盖墓碑。普通手工钉住
+  // 不预先豁免：以后真确认 VM 401 时仍应自动避开，不能卡死。
+  if !proxy_pairing_blocked(&a.proxy_pairing_blocks, fingerprint, now_ms) {
+    return;
+  }
+  upsert_proxy_pairing_block(
+    &mut a.proxy_pairing_blocks,
+    ProxyPairingBlock {
+      fingerprint: fingerprint.to_string(),
+      blocked_until_ms: 0,
+      updated_at_ms: now_ms,
+      manual_override: true,
+    },
+    now_ms,
+  );
+}
+
+/// 清除本号全部生效中的暂时避开：逐条转手工墓碑（同步不复活），
+/// 返回清除条数。不动当前分配，调用方随后 rebalance 补分配。
+pub fn clear_pairing_blocks(a: &mut AccountRecord, now_ms: u64) -> usize {
+  let active: Vec<String> = a
+    .proxy_pairing_blocks
+    .iter()
+    .filter(|b| !b.manual_override && b.blocked_until_ms > now_ms)
+    .map(|b| b.fingerprint.clone())
+    .collect();
+  for fp in &active {
+    record_manual_override(a, fp, now_ms);
+  }
+  active.len()
 }
 
 /// 手工改派/抢占。占用且未确认时报错并点名占用者；force 时挤掉对方
@@ -1047,6 +1138,8 @@ pub fn assign_specific(
   set_assignment(&mut accounts[account_idx], &node, false, now_ms);
   accounts[account_idx].proxy_assignment_pinned = true;
   clear_home_node(&mut accounts[account_idx]);
+  // 只有指定节点真选成功才转手工墓碑；上面的拒绝路径不清记录。
+  record_manual_override(&mut accounts[account_idx], &node.fingerprint, now_ms);
   Ok(evicted)
 }
 
@@ -1073,6 +1166,7 @@ pub fn share_manually(
     .find(|p| p.id == pool_id)
     .ok_or_else(|| "代理池已不存在".to_string())?;
   let nodes = pool_nodes(pool);
+  let specified = node_id.is_some();
   let node = match node_id {
     Some(id) => nodes.into_iter().find(|n| n.node_id == id),
     None => [HealthState::Healthy, HealthState::Unknown]
@@ -1081,8 +1175,16 @@ pub fn share_manually(
         nodes
           .iter()
           .find(|n| {
-            health_state(health, accounts[account_idx].provider_id.as_str(), &n.fingerprint, now_ms)
-              == want
+            !proxy_pairing_blocked(
+              &accounts[account_idx].proxy_pairing_blocks,
+              &n.fingerprint,
+              now_ms,
+            ) && health_state(
+              health,
+              accounts[account_idx].provider_id.as_str(),
+              &n.fingerprint,
+              now_ms,
+            ) == want
           })
           .cloned()
       }),
@@ -1102,6 +1204,9 @@ pub fn share_manually(
   set_assignment(&mut accounts[account_idx], &node, shared, now_ms);
   accounts[account_idx].proxy_assignment_pinned = true;
   clear_home_node(&mut accounts[account_idx]);
+  if specified {
+    record_manual_override(&mut accounts[account_idx], &node.fingerprint, now_ms);
+  }
   Ok(label)
 }
 
@@ -1144,6 +1249,10 @@ pub fn pin_original_proxy(
   else {
     return false;
   };
+  if proxy_pairing_blocked(&accounts[account_idx].proxy_pairing_blocks, &node.fingerprint, now_ms)
+  {
+    return false;
+  }
   let key = account_node_key(&accounts[account_idx], &node.fingerprint);
   let shared = !node.templated
     && exclusive_occupancy(accounts, pools)
@@ -1414,6 +1523,7 @@ mod tests {
       proxy_home_node_fingerprint: None,
       proxy_home_shared: false,
       proxy_home_assigned_at_ms: 0,
+      proxy_pairing_blocks: Vec::new(),
       timezone: None,
       avatar_url: None,
       custom_avatar_url: None,
@@ -2291,4 +2401,82 @@ mod tests {
     assert!(!a.proxy_home_shared && a.proxy_home_assigned_at_ms == 0);
   }
 
+  fn block(a: &mut AccountRecord, url: &str) {
+    a.proxy_pairing_blocks.push(ProxyPairingBlock {
+      fingerprint: manual_fingerprint(url),
+      blocked_until_ms: 1_000_000,
+      updated_at_ms: 1_000,
+      manual_override: false,
+    });
+  }
+
+  #[test]
+  fn pairing_block_excludes_only_that_account_and_platform() {
+    let pools = vec![pool("p", &[N1, N2])];
+    let good = [health(N1,true,0),health(N2,true,0),health_as(ProviderId::hark(),N1,true,0),health_as(ProviderId::hark(),N2,true,0)];
+    let mut accounts = vec![account("a1","p"), account("a2","p"), account_as(ProviderId::hark(),"h1","p")];
+    block(&mut accounts[0], N1);
+    rebalance(&mut accounts, &pools, &good, 5_000, true);
+    assert!(at(&accounts[0], N2), "本号避开");
+    assert!(at(&accounts[1], N1), "同平台他号不受影响");
+    assert!(at(&accounts[2], N1), "他平台不受影响");
+    // 备用：主节点全被本号避开时可用健康备用，不直连不待分配。
+    let pools = vec![pool_with_backup("p", &[N1], &[N2])];
+    let mut accounts = vec![account("a1","p")];
+    block(&mut accounts[0], N1);
+    rebalance(&mut accounts, &pools, &[health(N1,true,0),health(N2,true,0)], 5_000, true);
+    assert!(at(&accounts[0], N2));
+    // 无替代：待分配，绝不回退坏配对。
+    let pools = vec![pool("p", &[N1])];
+    let mut accounts = vec![account("a1","p")];
+    block(&mut accounts[0], N1);
+    let r = rebalance(&mut accounts, &pools, &[health(N1,true,0)], 5_000, true);
+    assert_eq!((r.assigned, r.waiting), (0, 1));
+    assert!(accounts[0].proxy_node_fingerprint.is_none());
+  }
+
+  #[test]
+  fn pairing_block_releases_current_records_home_and_defers_group() {
+    let pools = vec![pool("p", &[N1, N2])];
+    let good = [health(N1,true,0),health(N2,true,0)];
+    let mut accounts = vec![account("a1","p")];
+    place(&mut accounts[0], N1, false, true);
+    block(&mut accounts[0], N1);
+    // 群聊回合中不硬切（release_bad=false 也一样延后）。
+    rebalance_deferring_group(&mut accounts, &pools, &good, 5_000, false, &HashSet::from([0]), &HashSet::from([0]));
+    assert!(at(&accounts[0], N1));
+    // 回合结束：独立于 release_bad 释放，钉住号记老家。
+    rebalance(&mut accounts, &pools, &good, 6_000, false);
+    assert!(at(&accounts[0], N2));
+    assert_eq!(accounts[0].proxy_home_node_fingerprint.as_deref(), Some(manual_fingerprint(N1).as_str()));
+    // 避开期内老家不认领；过期后确认健康可回家。
+    rebalance(&mut accounts, &pools, &good, 7_000, true);
+    assert!(at(&accounts[0], N2));
+    rebalance(&mut accounts, &pools, &good, 1_000_001, true);
+    assert!(at(&accounts[0], N1) && accounts[0].proxy_assignment_pinned);
+  }
+
+  #[test]
+  fn pairing_manual_override_clear_and_failure_paths() {
+    let pools = vec![pool("p", &[N1, N2])];
+    // 手工指定成功转墓碑；之后再平衡不推翻。
+    let mut accounts = vec![account("a1","p")];
+    block(&mut accounts[0], N1);
+    assign_specific(&mut accounts, &pools, &[], 0, &manual_node_id(N1), false, 5_000).unwrap();
+    assert!(accounts[0].proxy_pairing_blocks.iter().all(|b| b.manual_override));
+    rebalance(&mut accounts, &pools, &[health(N1,true,0),health(N2,true,0)], 6_000, true);
+    assert!(at(&accounts[0], N1) && accounts[0].proxy_assignment_pinned);
+    // 手工失败（冷却）不清记录。
+    let mut accounts = vec![account("a1","p")];
+    block(&mut accounts[0], N1);
+    assert!(assign_specific(&mut accounts, &pools, &[health(N1,false,90_000)], 0, &manual_node_id(N1), false, 5_000).is_err());
+    assert!(proxy_pairing_blocked(&accounts[0].proxy_pairing_blocks, &manual_fingerprint(N1), 5_000));
+    // 未指定共用与原节点钉回都避开；清除转墓碑后可再选。
+    share_manually(&mut accounts, &pools, &[health(N1,true,0),health(N2,true,0)], 0, None, 5_000).unwrap();
+    assert!(at(&accounts[0], N2));
+    assert!(!pin_original_proxy(&mut accounts, &pools, 0, N1, 5_000));
+    assert_eq!(clear_pairing_blocks(&mut accounts[0], 6_000), 1);
+    assert!(accounts[0].proxy_pairing_blocks.iter().all(|b| b.manual_override));
+    assert!(pin_original_proxy(&mut accounts, &pools, 0, N1, 6_000));
+  }
 }

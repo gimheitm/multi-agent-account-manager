@@ -347,6 +347,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
     const state = {
       installed: true,
       seq: 0,
+      bootTs: Date.now(),
       entries: [],
       wsLastAt: 0,
       wsText: '',

@@ -22,6 +22,11 @@ pub const MAX_GROUP_MEDIA_DATA_BYTES_TOTAL: usize = 16_000_000;
 /// 删群墓碑保留期与条数上限：超过保留期未同步的机器可能让已删群复活。
 pub const GROUP_TOMBSTONE_RETENTION_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 pub const MAX_GROUP_TOMBSTONES: usize = 1000;
+/// 账号×节点暂时避开（叠号内 VM 令牌 401 证据）：可逆、会过期，
+/// 不是节点全局故障，更不是永久封禁。手工强选/清除转墓碑防同步复活。
+pub const PROXY_PAIRING_BLOCK_TTL_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+pub const PROXY_PAIRING_OVERRIDE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+pub const MAX_PROXY_PAIRING_BLOCKS: usize = 64;
 
 fn is_zero_u64(value: &u64) -> bool {
   *value == 0
@@ -345,6 +350,109 @@ pub struct ProxyPoolTombstone {
   pub deleted_at_ms: u64,
 }
 
+
+/// 单个账号对单个物理节点指纹的暂时避开记录。`manual_override`
+/// 为 true 时是手工强选/清除留下的墓碑（`blocked_until_ms=0`），
+/// 只用于条目级 LWW 同步，不再避开该节点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyPairingBlock {
+  pub fingerprint: String,
+  #[serde(default)]
+  pub blocked_until_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+  #[serde(default)]
+  pub manual_override: bool,
+}
+
+/// 清洗配对记录：只认 64 位 hex 指纹；过期避开与超期墓碑丢弃；
+/// 避开时长封顶 TTL（防坏数据/时钟漂移写出近乎永久的记录）；
+/// 同指纹条目级 LWW（平局手工墓碑胜，再比到期时刻，双机确定性）；
+/// 条数封顶保留最新，最终按指纹排序。
+pub fn sanitize_proxy_pairing_blocks(
+  blocks: Vec<ProxyPairingBlock>,
+  now: u64,
+) -> Vec<ProxyPairingBlock> {
+  let mut by_fp: BTreeMap<String, ProxyPairingBlock> = BTreeMap::new();
+  for mut b in blocks {
+    b.fingerprint = b.fingerprint.trim().to_ascii_lowercase();
+    if b.fingerprint.len() != 64
+      || !b.fingerprint.chars().all(|c| c.is_ascii_hexdigit())
+      || b.updated_at_ms == 0
+    {
+      continue;
+    }
+    // 明显超前的时钟不许长期压住对端新记录。
+    if b.updated_at_ms > now.saturating_add(24 * 60 * 60 * 1000) {
+      b.updated_at_ms = now;
+    }
+    if b.manual_override {
+      b.blocked_until_ms = 0;
+      if b.updated_at_ms.saturating_add(PROXY_PAIRING_OVERRIDE_RETENTION_MS) <= now {
+        continue;
+      }
+    } else {
+      b.blocked_until_ms = b
+        .blocked_until_ms
+        .min(b.updated_at_ms.saturating_add(PROXY_PAIRING_BLOCK_TTL_MS));
+      if b.blocked_until_ms <= now || b.blocked_until_ms <= b.updated_at_ms {
+        continue;
+      }
+    }
+    let wins = match by_fp.get(&b.fingerprint) {
+      None => true,
+      Some(old) => {
+        (b.updated_at_ms, b.manual_override, b.blocked_until_ms)
+          > (old.updated_at_ms, old.manual_override, old.blocked_until_ms)
+      }
+    };
+    if wins {
+      by_fp.insert(b.fingerprint.clone(), b);
+    }
+  }
+  let mut out: Vec<_> = by_fp.into_values().collect();
+  if out.len() > MAX_PROXY_PAIRING_BLOCKS {
+    out.sort_by(|a, b| {
+      b.updated_at_ms
+        .cmp(&a.updated_at_ms)
+        .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+    });
+    out.truncate(MAX_PROXY_PAIRING_BLOCKS);
+    out.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+  }
+  out
+}
+
+/// 同步合并：两边条目并集后走同一套清洗/LWW，旧包无字段即空集。
+pub fn merge_proxy_pairing_blocks(
+  local: Vec<ProxyPairingBlock>,
+  incoming: Vec<ProxyPairingBlock>,
+  now: u64,
+) -> Vec<ProxyPairingBlock> {
+  sanitize_proxy_pairing_blocks(local.into_iter().chain(incoming).collect(), now)
+}
+
+pub fn proxy_pairing_blocked(blocks: &[ProxyPairingBlock], fingerprint: &str, now: u64) -> bool {
+  blocks.iter().any(|b| {
+    b.fingerprint == fingerprint && !b.manual_override && b.blocked_until_ms > now
+  })
+}
+
+/// 写入/更新一条记录（避开或手工墓碑）并重新清洗。
+pub fn upsert_proxy_pairing_block(
+  blocks: &mut Vec<ProxyPairingBlock>,
+  entry: ProxyPairingBlock,
+  now: u64,
+) {
+  let mut all = std::mem::take(blocks);
+  // 同机同毫秒先后动作（如刚避开就手工强选）不能被旧条目平局压住：
+  // 先摘同指纹旧条目，本次动作即真相。
+  all.retain(|b| b.fingerprint != entry.fingerprint);
+  all.push(entry);
+  *blocks = sanitize_proxy_pairing_blocks(all, now);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecord {
@@ -384,6 +492,9 @@ pub struct AccountRecord {
   pub proxy_home_shared: bool,
   #[serde(default)]
   pub proxy_home_assigned_at_ms: u64,
+  /// 本号曾 VM 令牌 401 的节点暂时避开/手工墓碑（只影响本号自动分配）。
+  #[serde(default)]
+  pub proxy_pairing_blocks: Vec<ProxyPairingBlock>,
   #[serde(default)]
   pub timezone: Option<String>,
   #[serde(default)]
@@ -1189,6 +1300,23 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         0
       };
 
+      // 配对记录手工解析必须读回（serde default 只救整包反序列化）；
+      // 旧数据无字段为空，坏条目在清洗里丢弃，不拖垮整份账号文件。
+      let proxy_pairing_blocks = sanitize_proxy_pairing_blocks(
+        item_obj
+          .get("proxyPairingBlocks")
+          .or_else(|| item_obj.get("proxy_pairing_blocks"))
+          .and_then(|v| v.as_array())
+          .map(|arr| {
+            arr
+              .iter()
+              .filter_map(|v| serde_json::from_value::<ProxyPairingBlock>(v.clone()).ok())
+              .collect()
+          })
+          .unwrap_or_default(),
+        now_ms(),
+      );
+
       accounts.push(AccountRecord {
         provider_id,
         uuid,
@@ -1206,6 +1334,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         proxy_home_node_fingerprint,
         proxy_home_shared,
         proxy_home_assigned_at_ms,
+        proxy_pairing_blocks,
         timezone,
         avatar_url,
         custom_avatar_url,
@@ -2932,5 +3061,52 @@ mod tests {
     let (again, dirty2) = migrate_from_value(reserialized).unwrap();
     assert_eq!(again.settings.max_warm_desktop_views, 6);
     assert!(!dirty2);
+  }
+  #[test]
+  fn pairing_blocks_sanitize_merge_and_manual_parse() {
+    use super::{
+      merge_proxy_pairing_blocks, sanitize_proxy_pairing_blocks, ProxyPairingBlock,
+      PROXY_PAIRING_BLOCK_TTL_MS,
+    };
+    let fp = |c: char| c.to_string().repeat(64);
+    let now = 100 * 24 * 60 * 60 * 1000u64;
+    let entry = |f: String, until: u64, updated: u64, over: bool| ProxyPairingBlock {
+      fingerprint: f,
+      blocked_until_ms: until,
+      updated_at_ms: updated,
+      manual_override: over,
+    };
+    let cleaned = sanitize_proxy_pairing_blocks(
+      vec![
+        entry(fp('a'), now + 999 * 24 * 60 * 60 * 1000, now, false), // TTL 封顶
+        entry(fp('b'), now - 1, now - 1000, false),                  // 已过期
+        entry("bad".into(), now + 1000, now, false),
+        entry(fp('c'), 0, now - 31 * 24 * 60 * 60 * 1000, true), // 墓碑超期
+      ],
+      now,
+    );
+    assert_eq!(cleaned.len(), 1);
+    assert_eq!(cleaned[0].blocked_until_ms, now + PROXY_PAIRING_BLOCK_TTL_MS);
+    // 条目级 LWW：新墓碑压旧避开，新避开压旧墓碑，旧包空集不清本地。
+    let local = vec![entry(fp('a'), now + 1000, now - 2000, false)];
+    let merged = merge_proxy_pairing_blocks(local.clone(), vec![entry(fp('a'), 0, now - 1000, true)], now);
+    assert!(merged[0].manual_override);
+    let merged = merge_proxy_pairing_blocks(merged, vec![entry(fp('a'), now + 1000, now, false)], now);
+    assert!(!merged[0].manual_override);
+    assert_eq!(merge_proxy_pairing_blocks(local.clone(), Vec::new(), now).len(), 1);
+    // 手工解析读回 + 旧数据无字段为空。
+    let real_now = now_ms();
+    let (store, _) = migrate_from_value(json!({
+      "version": 2,
+      "accounts": [
+        {"providerId":"muse","uuid":"00000000-0000-4000-8000-000000000021","alias":"a",
+         "proxyPairingBlocks":[{"fingerprint": fp('d'), "blockedUntilMs": real_now + 100000,
+           "updatedAtMs": real_now, "manualOverride": false}, {"fingerprint": 3}]},
+        {"providerId":"muse","uuid":"00000000-0000-4000-8000-000000000022","alias":"b"}
+      ]
+    }))
+    .unwrap();
+    assert_eq!(store.accounts[0].proxy_pairing_blocks.len(), 1);
+    assert!(store.accounts[1].proxy_pairing_blocks.is_empty());
   }
 }

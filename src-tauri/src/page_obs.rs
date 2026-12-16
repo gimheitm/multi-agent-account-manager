@@ -321,8 +321,10 @@ pub fn classify_page_error_summary(summary: &str) -> (&'static str, Option<u64>)
     "vm_wake"
   } else if summary.starts_with("VM 分配") {
     "lease_vm"
+  } else if summary.starts_with("VM 令牌接口（notary）") {
+    "notary_token"
   } else if summary.starts_with("VM 令牌") {
-    "vm_token"
+    "gateway_token"
   } else if summary.starts_with("接口") {
     "api"
   } else if summary.starts_with("前端脚本") {
@@ -377,6 +379,13 @@ fn known_event(cat: &str, ev: &str) -> bool {
       | ("life", "page_error_retry_scheduled")
       | ("life", "page_error_retry_run")
       | ("life", "page_error_reload")
+      | ("life", "page_error_retry_outcome")
+      | ("life", "bad_pairing_confirmed")
+      | ("life", "bad_pairing_switch")
+      | ("life", "bad_pairing_deferred")
+      | ("life", "bad_pairing_no_node")
+      | ("life", "bad_pairing_cap")
+      | ("life", "bad_pairing_override")
       | ("watcher", "state")
       | ("watcher", "probe_fail")
       | ("watcher", "probe_recovered")
@@ -431,9 +440,12 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
       "type_error",
       "other",
     ],
-    "api" => &["vm_wake", "lease_vm", "vm_token", "api", "other"],
+    "api" => &[
+      "vm_wake", "lease_vm", "gateway_token", "notary_token", "api", "other",
+    ],
     "summary" => &[
-      "vm_wake", "lease_vm", "vm_token", "api", "other", "script", "unknown",
+      "vm_wake", "lease_vm", "gateway_token", "notary_token", "api", "other", "script",
+      "unknown",
     ],
     "tag" => &["script", "img", "video", "link", "other"],
     "host" => &["muse", "meta", "google", "other", "unknown", "blank"],
@@ -441,7 +453,10 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
       "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "other",
     ],
     "req" => &["connect", "plain"],
-    "outcome" => &["ok", "no_map", "no_tp", "auth_err", "other_err"],
+    "outcome" => &[
+      "ok", "no_map", "no_tp", "auth_err", "other_err", "reloaded", "skipped_loading",
+      "skipped_auth", "skipped_logged_out", "skipped_other", "skipped_stale",
+    ],
     "decision" => &["allow", "allow_blank", "external_oauth", "deny"],
     "phase" => &["started", "finished"],
     "mode" => &["cold", "prewarm"],
@@ -871,7 +886,8 @@ pub const PAGE_OBS_INIT_JS: &str = r#"(() => {
       try { p = new URL(String(u || ''), location.origin).pathname; } catch (_) { return 'other'; }
       if (p.includes('/vm/wake')) return 'vm_wake';
       if (p.includes('lease-vm')) return 'lease_vm';
-      if (p.includes('/hatch/token') || p.includes('noise-notary')) return 'vm_token';
+      if (p.includes('noise-notary')) return 'notary_token';
+      if (p.includes('/hatch/token')) return 'gateway_token';
       if (p.startsWith('/api/')) return 'api';
       return 'other';
     };
@@ -883,7 +899,7 @@ pub const PAGE_OBS_INIT_JS: &str = r#"(() => {
         const api = apiCat(e.url);
         const status = typeof e.status === 'number' ? e.status : 0;
         const fail = status >= 400 || status === 0;
-        const isVm = api === 'vm_wake' || api === 'lease_vm' || api === 'vm_token';
+        const isVm = api === 'vm_wake' || api === 'lease_vm' || api === 'gateway_token' || api === 'notary_token';
         if (!fail && !isVm) continue;
         if (!fail) {
           const now = Date.now();

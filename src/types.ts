@@ -153,6 +153,13 @@ export interface ExistingProxyMigrationPreview {
   rows: ExistingProxyMigrationRow[];
 }
 
+export interface ProxyPairingBlock {
+  fingerprint: string;
+  blockedUntilMs: number;
+  updatedAtMs: number;
+  manualOverride: boolean;
+}
+
 export interface AccountRecord {
   providerId: ProviderId;
   uuid: string;
@@ -170,6 +177,7 @@ export interface AccountRecord {
   proxyHomeNodeFingerprint?: string | null;
   proxyHomeShared?: boolean;
   proxyHomeAssignedAtMs?: number;
+  proxyPairingBlocks?: ProxyPairingBlock[];
   timezone: string | null;
   avatarUrl: string | null;
   customAvatarUrl: string | null;

@@ -7532,6 +7532,24 @@ button.proxy-status-icon {
   overflow-wrap: anywhere;
 }
 
+.account-proxy-pairing-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.account-proxy-pairing-hint span {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.account-proxy-pairing-hint .mini-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .account-proxy-node-alerts {
   display: flex;
   flex-direction: column;

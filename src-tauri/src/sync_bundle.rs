@@ -1672,6 +1672,7 @@ mod tests {
         proxy_home_node_fingerprint: None,
         proxy_home_shared: false,
         proxy_home_assigned_at_ms: 0,
+        proxy_pairing_blocks: Vec::new(),
         timezone: Some("America/New_York".to_string()),
         avatar_url: None,
         custom_avatar_url: None,

@@ -225,7 +225,7 @@ function poolAccountHealth(
     (n) => n.poolId === pool.id && n.nodeId === acc.proxyPoolNodeId
   );
   if (!node) {
-    return { ...base, ok: false, message: `代理池「${pool.name}」无任何可用节点（待分配，不直连）` };
+    return { ...base, ok: false, message: `代理池「${pool.name}」${waitingReasonText(acc)}` };
   }
   const h = (state.proxyNodeHealth ?? []).find(
     (x) => x.fingerprint === node.fingerprint && x.providerId === acc.providerId
@@ -239,6 +239,26 @@ function poolAccountHealth(
   };
 }
 
+function activePairingBlocks(acc: AccountRecord) {
+  return (acc.proxyPairingBlocks ?? []).filter(
+    (b) => !b.manualOverride && b.blockedUntilMs > Date.now()
+  );
+}
+
+function pairingBlockText(acc: AccountRecord, fingerprint: string): string {
+  const block = activePairingBlocks(acc).find((b) => b.fingerprint === fingerprint);
+  if (!block) return "";
+  const until = new Date(block.blockedUntilMs).toLocaleDateString();
+  return `本号曾 VM 401，暂时避开至 ${until}，手工可选`;
+}
+
+function waitingReasonText(acc: AccountRecord): string {
+  const avoided = activePairingBlocks(acc).length;
+  return avoided > 0
+    ? `待分配：本号暂时避开 ${avoided} 个曾 VM 401 节点，其余暂无可用节点（不直连）；可手工选或清除避开记录`
+    : "无可用节点（待分配，不直连）";
+}
+
 /// 账号实际出口一句话：排他/临时共用（与谁）/原出口钉住/待分配/悬空。
 function accountProxySummary(state: ManagerSnapshot, acc: AccountRecord): string {
   if (!acc.proxyPoolId) {
@@ -249,7 +269,7 @@ function accountProxySummary(state: ManagerSnapshot, acc: AccountRecord): string
   const node = (state.proxyPoolNodes ?? []).find(
     (n) => n.poolId === pool.id && n.nodeId === acc.proxyPoolNodeId
   );
-  if (!node) return `池「${pool.name}」· 无可用节点（待分配，不直连）`;
+  if (!node) return `池「${pool.name}」· ${waitingReasonText(acc)}`;
   const health = proxyNodeHealthText(state, acc.providerId, node.fingerprint);
   return `池「${pool.name}」· ${node.label} · ${accountProxyAssignmentStatus(state, acc)} · ${health}`;
 }
@@ -282,7 +302,7 @@ function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord
     );
     homeSuffix = ` · 等待原节点 ${home.label}${homeHealth?.ok ? (occupied && !home.templated ? "空闲" : "，空闲时返回") : "恢复"}`;
   }
-  if (!node) return `无可用节点${homeSuffix}`;
+  if (!node) return `${waitingReasonText(acc)}${homeSuffix}`;
   if (node.templated) return `${node.backup ? "备用·模板会话" : "模板会话"}${homeSuffix}`;
   const peers = state.accounts.filter(
     (a) =>
@@ -346,7 +366,8 @@ function proxyAssignmentNodeText(
   acc: AccountRecord,
   node: ProxyPoolNodeView
 ): string {
-  return `${node.backup ? "备用" : "主"} · ${node.label} · ${proxyNodeHealthText(state, acc.providerId, node.fingerprint)} · ${proxyNodeOccupancyText(state, acc, node)}`;
+  const avoided = pairingBlockText(acc, node.fingerprint);
+  return `${node.backup ? "备用" : "主"} · ${node.label} · ${proxyNodeHealthText(state, acc.providerId, node.fingerprint)} · ${proxyNodeOccupancyText(state, acc, node)}${avoided ? ` · ${avoided}` : ""}`;
 }
 
 function proxyAssignmentNodeOptionsHtml(
@@ -3157,6 +3178,11 @@ function renderAccountProxyNodeModal(
             : "池里暂无节点，先到代理池里补节点。"
         }</div>
       </div>
+      ${
+        activePairingBlocks(acc).length > 0
+          ? `<div class="modal-hint account-proxy-pairing-hint"><span>本号暂时避开 ${activePairingBlocks(acc).length} 个曾 VM 401 节点（到期自动失效，手工仍可选，选成功即解除该节点）。</span><button class="mini-btn" data-account-proxy-node-action="clear_pairing_blocks" type="button" ${saving ? "disabled" : ""}>清除避开记录</button></div>`
+          : ""
+      }
       <div class="modal-hint">改派会钉住所选节点；同平台已被排他占用时会先让你选共用或抢占。共用会手工钉住且不被自动拆走；自动会清掉钉住/原节点记忆，退回池分配。冷却中的节点会直接拒绝。</div>`;
     footerHtml = `
       <button class="btn account-proxy-node-auto" data-account-proxy-node-action="return_auto" type="button" ${saving || (!acc.proxyAssignmentPinned && !acc.proxyHomeNodeFingerprint) ? "disabled" : ""} title="清掉钉住/原节点记忆，退回池自动分配">自动</button>
@@ -9794,14 +9820,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           const select = document.querySelector<HTMLSelectElement>(
             "#account-proxy-node-select"
           );
+          const action = btn.dataset.accountProxyNodeAction ?? "";
           await runProxyAssignmentAction(
             nodeModal,
-            btn.dataset.accountProxyNodeAction ?? "",
+            action,
             nodeModal.providerId,
             nodeModal.uuid,
             select ? select.value : nodeModal.selectedNodeId,
             false,
-            true
+            action !== "clear_pairing_blocks"
           );
         });
       });
