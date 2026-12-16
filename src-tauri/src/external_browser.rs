@@ -295,10 +295,13 @@ fn build_launch_args(profile_dir: &Path, pac_url: &str) -> Vec<String> {
     // 疑点；代价是直连站也走 TCP，慢一点而已。
     "--disable-quic".to_string(),
     // 禁非代理 UDP：防页面用 WebRTC 探本机真实 IP（Muse 页面若能探到，
-    // 代理就白走了）。代价如实记下：默认直连下国内站的 WebRTC 音视频
-    // UDP 也会被禁，可能退 TCP 或不可用；优先防泄漏，Boss 真碰到
-    // 国内站音视频需求再议。
-    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+    // 代理就白走了）。代价如实记下：其他网站的 WebRTC 音视频 UDP 也会
+    // 被禁，可能退 TCP 或不可用；优先防泄漏，Boss 真碰到音视频需求再议。
+    // 开关名按 Chromium 源码：完整 Chrome 是 chrome/common/chrome_switches.cc
+    // 的 --webrtc-ip-handling-policy；--force- 变体是 content shell/headless
+    // 的 content switch，完整 Chrome 很可能忽略，故只传正式名、不留双份。
+    // 真机尚未做 WebRTC leak test 验证。
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
     "--disk-cache-size=268435456".to_string(),
     "about:blank".to_string(),
   ]
@@ -1114,7 +1117,8 @@ mod tests {
     assert!(args.iter().any(|a| a == "--disable-quic"));
     assert!(args
       .iter()
-      .any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+      .any(|a| a == "--webrtc-ip-handling-policy=disable_non_proxied_udp"));
+    assert!(!args.iter().any(|a| a.starts_with("--force-webrtc")));
     assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
     assert!(args.iter().any(|a| a == "--remote-debugging-address=127.0.0.1"));
     assert!(args.iter().any(|a| a == "--disk-cache-size=268435456"));
