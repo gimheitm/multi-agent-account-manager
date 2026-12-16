@@ -321,10 +321,12 @@ const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
 const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
   try {
     if (window.__maamRafInstalled) return;
-    // Today 的侧栏收放动画会被 RAF 劫持卡住（浏览器里是原生 RAF）：Today 不装这个，
-    // 恢复原生 requestAnimationFrame；Muse/Hark 后台保活仍需要它。
+    // Today 的侧栏收放动画会被 RAF 劫持卡住（浏览器里是原生 RAF）。
+    // Muse 也先恢复原生做单一变量对照：隐藏假帧/编号转接疑似卡住其动画层
+    // （头像变白/错位、附件预览隐形但可发送），尚未证实；需要时可随时撤掉 Muse 判断回退。
     const rafHost = (location.hostname || '').toLowerCase();
     if (rafHost === 'todayai.cn' || rafHost.endsWith('.todayai.cn')) return;
+    if (rafHost === 'muse.ai' || rafHost.endsWith('.muse.ai')) return;
     window.__maamRafInstalled = true;
     const origRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
     const origCancel = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
