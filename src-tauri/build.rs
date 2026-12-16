@@ -16,6 +16,7 @@ const APP_COMMANDS: &[&str] = &[
   "set_desktop_left_pane_width",
   "window_control",
   "copy_account_cookie",
+  "open_external_browser_experiment",
   "import_account_cookies",
   "reopen_hark_browser_login",
   "cancel_hark_browser_waiting",

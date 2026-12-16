@@ -405,6 +405,12 @@ type ModalMode =
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
   | { kind: "remove"; account: AccountRecord }
   | {
+      kind: "external-browser";
+      account: AccountRecord;
+      saving?: boolean;
+      error?: string;
+    }
+  | {
       kind: "proxy-pool";
       poolId: string | null;
       nameDraft: string;
@@ -2747,6 +2753,9 @@ async function setModal(next: ModalMode): Promise<void> {
     document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus({ preventScroll: true });
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
+  } else if (next.kind === "external-browser") {
+    // 实验确认不默认聚焦确认键，避免回车误开；先落取消。
+    document.querySelector<HTMLButtonElement>("#modal-cancel-btn")?.focus();
   } else if (next.kind === "account-proxy-node") {
     document
       .querySelector<HTMLSelectElement>("#account-proxy-node-select")
@@ -4425,6 +4434,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "external-browser") {
+    const saving = Boolean(modal.saving);
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">外部浏览器打开「${escapeHtml(modal.account.alias)}」（实验）</div>
+          <div class="modal-desc">这是实验：用本机 Chrome 的独立配置打开该 Muse 账号，尝试免重新登录。建议先用不重要的号试。</div>
+          <div class="modal-desc"><strong>双处活跃：</strong>打开时会关闭叠号内该账号页面并暂停其预热。外部浏览器开着时你再点该账号，就是双处活跃测试，可能互相踢下线。</div>
+          <div class="modal-desc"><strong>网络分流：</strong>默认直连，只有 Muse（及 Meta、Chrome 商店）走该账号节点；其余网站（淘宝等国内站）全部直连本机网络，不会漏到美国节点。淘宝首次登录建议本人手动登，新环境本身可能触发验证。</div>
+          <div class="modal-desc"><strong>调试端口与退出：</strong>外部浏览器运行期间，本机随机调试端口常开（无认证，仅本机）；用完关掉该浏览器即可。叠号退出后，Muse 会因代理桥失效报错（不会直连），国内站直连不受影响。</div>
+          <div class="modal-hint">官方 Muse 扩展需在该浏览器里手动从商店装一次。</div>
+          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>取消</button>
+            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? "打开中..." : "打开实验浏览器"}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   return `
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
       <div class="modal-card">
@@ -5955,6 +5984,11 @@ function renderDesktopDetailDrawer(
               : ""
           }
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">刷新账号页面</button>
+          ${
+            acc.providerId === "muse" && state.platform === "windows"
+              ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-external-browser-uuid="${escapeHtml(acc.uuid)}" type="button">外部浏览器打开（实验）</button>`
+              : ""
+          }
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">清理会话并重登</button>
           <button class="wx-drawer-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">移除该账号</button>
         </div>
@@ -10483,6 +10517,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLElement>("[data-external-browser-uuid]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const uuid = btn.dataset.externalBrowserUuid;
+      const targetPid = resolveElementProviderId(btn, provider.id);
+      const acc = state.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid);
+      // 渲染已限定 Muse + Windows，这里再核一次，免得旧 DOM 误触发。
+      if (acc && acc.providerId === "muse" && state.platform === "windows") {
+        await setModal({ kind: "external-browser", account: acc });
+      }
+    });
+  });
+
   document.querySelectorAll<HTMLElement>("[data-relogin-uuid]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -11688,6 +11735,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         modal.kind === "group" ||
         modal.kind === "group-knowledge" ||
         modal.kind === "external-agents" ||
+        modal.kind === "external-browser" ||
         modal.kind === "settings") &&
       modal.saving
     ) {
@@ -11943,6 +11991,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         await setModal({ kind: "none" });
         void refreshProxyHealth(provider.id, true);
       }
+    } else if (currentModal.kind === "external-browser") {
+      if (currentModal.saving) return;
+      currentModal.error = undefined;
+      currentModal.saving = true;
+      render();
+      try {
+        const message = await invoke<string>("open_external_browser_experiment", {
+          providerId: currentModal.account.providerId,
+          uuid: currentModal.account.uuid,
+        });
+        currentModal.saving = false;
+        if (modal === currentModal) {
+          await setModal({ kind: "none" });
+        }
+        if (snapshot) {
+          snapshot = { ...snapshot, notice: message };
+          rerenderPreservingScroll();
+        }
+      } catch (err) {
+        currentModal.saving = false;
+        if (modal === currentModal) {
+          currentModal.error = String(err);
+          render();
+        } else if (snapshot) {
+          snapshot = { ...snapshot, notice: String(err) };
+          rerenderPreservingScroll();
+        }
+      }
     } else if (currentModal.kind === "remove") {
       await setModal({ kind: "none" });
       await callCommand("remove_account", {
@@ -12132,6 +12208,7 @@ async function bootstrap(): Promise<void> {
         !(modal.kind === "group" && modal.saving) &&
         !(modal.kind === "group-knowledge" && modal.saving) &&
         !(modal.kind === "external-agents" && modal.saving) &&
+        !(modal.kind === "external-browser" && modal.saving) &&
         !(modal.kind === "settings" && modal.saving) &&
         !(modal.kind === "proxy-pool" && modal.saving) &&
         !(modal.kind === "account-proxy-node" && modal.saving) &&

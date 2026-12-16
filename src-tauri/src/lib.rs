@@ -1,5 +1,6 @@
 #[cfg(desktop)]
 mod browser_bridge;
+mod external_browser;
 mod group_attachments;
 mod group_context;
 mod group_transport;
@@ -506,6 +507,22 @@ async fn copy_account_cookie(
     return Err("仅账号管理页可以复制 Cookie".to_string());
   }
   mgr.copy_account_cookie(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn open_external_browser_experiment(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开实验浏览器".to_string());
+  }
+  mgr
+    .open_external_browser_experiment(&app, &provider_id, &uuid)
+    .await
 }
 
 #[tauri::command]
@@ -1997,6 +2014,7 @@ pub fn run() {
       preview_existing_proxy_migration,
       migrate_existing_proxies_to_pool,
       copy_account_cookie,
+      open_external_browser_experiment,
       import_account_cookies,
       reopen_hark_browser_login,
       cancel_hark_browser_waiting,
