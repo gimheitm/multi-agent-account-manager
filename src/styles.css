@@ -1670,6 +1670,7 @@ body,
 .mobile-shell .group-chat-title {
   flex: 1;
   min-width: 0;
+  flex-shrink: 1;
   font-size: 15px;
 }
 
@@ -6319,9 +6320,11 @@ body,
   display: flex;
   align-items: center;
   gap: 8px;
+  overflow: hidden;
 }
 
 .wx-stage-title {
+  min-width: 0;
   font-size: 15px;
   font-weight: 600;
   color: var(--wx-text);
@@ -6339,6 +6342,10 @@ body,
   background: var(--wx-input-bg);
   color: var(--wx-text-sub);
   white-space: nowrap;
+  min-width: 0;
+  flex-shrink: 4;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .wx-stage-mode-pill.webview {
@@ -6353,6 +6360,7 @@ body,
 }
 
 .wx-stage-actions {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 6px;

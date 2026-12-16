@@ -755,6 +755,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
 ];
 
 const ICON_EXTERNAL = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>`;
+const ICON_BROWSER_WINDOW = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><circle cx="6.5" cy="6.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="10" cy="6.5" r="1.3" fill="currentColor" stroke="none"/></svg>`;
 const ICON_REFRESH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>`;
 const ICON_EDIT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_TRASH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
@@ -2754,7 +2755,7 @@ async function setModal(next: ModalMode): Promise<void> {
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
   } else if (next.kind === "external-browser") {
-    // 实验确认不默认聚焦确认键，避免回车误开；先落取消。
+    // 不默认聚焦确认键，避免回车误开；先落取消。
     document.querySelector<HTMLButtonElement>("#modal-cancel-btn")?.focus();
   } else if (next.kind === "account-proxy-node") {
     document
@@ -3717,7 +3718,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting ? "disabled" : ""}>${proxyTesting ? "测速中..." : "测试连接"}</button>
             </div>
             ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(testRes.message)}</div>` : ""}
-            <div class="modal-hint">仅作用于内嵌页面与协议直连（外部浏览器与更新检查不走此代理）；支持 Resin 粘性模板 <code>{account}</code>、<code>{provider}</code>、<code>{short_uuid}</code>。</div>
+            <div class="modal-hint">作用于内嵌页面、协议直连与外部浏览器的 Muse 流量（更新检查不走此代理）；支持 Resin 粘性模板 <code>{account}</code>、<code>{provider}</code>、<code>{short_uuid}</code>。</div>
           ` : ""}
           <label class="modal-desc" for="modal-timezone-input">自定义时区（留空跟随系统）</label>
           <input id="modal-timezone-input" class="modal-input" maxlength="64" placeholder="IANA 时区（例如 America/New_York、Asia/Tokyo）" value="${escapeHtml(modal.timezoneDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
@@ -4439,16 +4440,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
-          <div class="modal-title">外部浏览器打开「${escapeHtml(modal.account.alias)}」（实验）</div>
-          <div class="modal-desc">这是实验：用本机 Chrome 的独立配置打开该 Muse 账号，尝试免重新登录。建议先用不重要的号试。</div>
-          <div class="modal-desc"><strong>双处活跃：</strong>打开时会关闭叠号内该账号页面并暂停其预热。外部浏览器开着时你再点该账号，就是双处活跃测试，可能互相踢下线。</div>
-          <div class="modal-desc"><strong>网络分流：</strong>只有 Muse（及 Meta、Chrome 商店）走该账号节点；其余网站走系统代理（CVR 规则照常分流），无系统代理时直连。淘宝首次登录建议本人手动登，新环境本身可能触发验证。</div>
-          <div class="modal-desc"><strong>调试端口与退出：</strong>外部浏览器运行期间，本机随机调试端口常开（无认证，仅本机）；用完关掉该浏览器即可。叠号退出后，Muse 会因代理桥失效报错（不会直连），其余网站不受影响。</div>
-          <div class="modal-hint">官方 Muse 扩展需在该浏览器里手动从商店装一次。</div>
+          <div class="modal-title">外部浏览器打开「${escapeHtml(modal.account.alias)}」</div>
+          <div class="modal-desc">用本机 Chrome 的独立配置打开该 Muse 账号，复用叠号里的登录。打开时会关闭叠号内该账号页面并暂停其预热。</div>
+          <div class="modal-desc">Muse 走该账号节点；其余网站走系统代理（CVR 规则照常分流），无系统代理时直连。官方 Muse 扩展需在该配置里手动装一次。</div>
+          <div class="modal-hint">运行期间仅本机随机调试端口常开（无认证）；用完关闭该浏览器即可。</div>
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>取消</button>
-            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? "打开中..." : "打开实验浏览器"}</button>
+            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? "打开中..." : "打开外部浏览器"}</button>
           </div>
         </div>
       </div>
@@ -5986,7 +5985,7 @@ function renderDesktopDetailDrawer(
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">刷新账号页面</button>
           ${
             acc.providerId === "muse" && state.platform === "windows"
-              ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-external-browser-uuid="${escapeHtml(acc.uuid)}" type="button">外部浏览器打开（实验）</button>`
+              ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-external-browser-uuid="${escapeHtml(acc.uuid)}" type="button">外部浏览器打开</button>`
               : ""
           }
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">清理会话并重登</button>
@@ -6059,6 +6058,11 @@ function renderDesktopStageArea(
           </div>
           <div class="wx-stage-actions">
             <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="刷新网页">${ICON_REFRESH}</button>
+            ${
+              activeAcc.providerId === "muse" && state.platform === "windows"
+                ? `<button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-external-browser-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="外部浏览器打开" aria-label="外部浏览器打开">${ICON_BROWSER_WINDOW}</button>`
+                : ""
+            }
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? "收起详情面板" : "展开详情面板"}">${ICON_MORE_DOTS}</button>
             ${winControls}
           </div>
@@ -11997,7 +12001,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       currentModal.saving = true;
       render();
       try {
-        const message = await invoke<string>("open_external_browser_experiment", {
+        const message = await invoke<string>("open_account_external_browser", {
           providerId: currentModal.account.providerId,
           uuid: currentModal.account.uuid,
         });

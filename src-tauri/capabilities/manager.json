@@ -14,7 +14,7 @@
     "allow-get-custom-avatar-video",
     "allow-test-account-proxy",
     "allow-copy-account-cookie",
-    "allow-open-external-browser-experiment",
+    "allow-open-account-external-browser",
     "allow-import-account-cookies",
     "allow-reopen-hark-browser-login",
     "allow-cancel-hark-browser-waiting",

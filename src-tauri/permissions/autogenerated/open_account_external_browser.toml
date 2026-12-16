@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-account-external-browser"
+description = "Enables the open_account_external_browser command without any pre-configured scope."
+commands.allow = ["open_account_external_browser"]
+
+[[permission]]
+identifier = "deny-open-account-external-browser"
+description = "Denies the open_account_external_browser command without any pre-configured scope."
+commands.deny = ["open_account_external_browser"]

@@ -510,7 +510,7 @@ async fn copy_account_cookie(
 }
 
 #[tauri::command]
-async fn open_external_browser_experiment(
+async fn open_account_external_browser(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -518,10 +518,10 @@ async fn open_external_browser_experiment(
   uuid: String,
 ) -> Result<String, String> {
   if webview.label() != "manager" {
-    return Err("仅账号管理页可以打开实验浏览器".to_string());
+    return Err("仅账号管理页可以打开外部浏览器".to_string());
   }
   mgr
-    .open_external_browser_experiment(&app, &provider_id, &uuid)
+    .open_account_external_browser(&app, &provider_id, &uuid)
     .await
 }
 
@@ -2014,7 +2014,7 @@ pub fn run() {
       preview_existing_proxy_migration,
       migrate_existing_proxies_to_pool,
       copy_account_cookie,
-      open_external_browser_experiment,
+      open_account_external_browser,
       import_account_cookies,
       reopen_hark_browser_login,
       cancel_hark_browser_waiting,

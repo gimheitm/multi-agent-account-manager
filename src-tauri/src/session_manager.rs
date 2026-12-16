@@ -6616,9 +6616,9 @@ impl SessionManager {
     format!("{}:{}", account.provider_id.as_str(), account.uuid)
   }
 
-  /// 免登实验浏览器开着的账号暂停后台预热/保活，避免叠号自己把
-  /// 同一份会话又拉活、把实验变量搅乱。Boss 主动点该账号（切号
-  /// 路径不查这里）和群聊显式建页仍允许，那是有意的双开。
+  /// 外部浏览器开着的账号暂停后台预热/保活，避免叠号自己把同一份
+  /// 会话又拉活。Boss 主动点该账号（切号路径不查这里）和群聊显式
+  /// 建页仍允许。
   fn external_browser_running_for_key(key: &AccountKey) -> bool {
     crate::external_browser::is_running(&format!(
       "{}:{}",
@@ -9044,11 +9044,12 @@ impl SessionManager {
     Ok(out)
   }
 
-  /// 免登实验版：现读该 Muse 账号的原生 Cookie，关掉叠号内页面，
-  /// 用本机 Chrome 独立 profile + 账号代理桥（PAC 分流：只有 Muse
-  /// 相关走节点，其余直连）打开。Cookie 值只在内存里经 CDP 注入，
-  /// 不进日志/文件/错误消息。不回写、不同步 profile。
-  pub async fn open_external_browser_experiment(
+  /// 外部浏览器：现读该 Muse 账号的原生 Cookie，关掉叠号内页面，
+  /// 用本机 Chrome 独立 profile + 账号代理桥打开（PAC 分流：只有
+  /// Muse 相关走账号节点，其余走检测到的系统代理/CVR 规则，无系统
+  /// 代理时直连）。Cookie 值只在内存里经 CDP 注入，不进日志/文件/
+  /// 错误消息。不回写、不同步 profile。
+  pub async fn open_account_external_browser(
     &self,
     app: &AppHandle,
     raw_provider: &str,
@@ -9057,14 +9058,14 @@ impl SessionManager {
     #[cfg(not(windows))]
     {
       let _ = (app, raw_provider, raw_uuid);
-      Err("外部浏览器实验版仅支持 Windows".to_string())
+      Err("外部浏览器仅支持 Windows".to_string())
     }
     #[cfg(windows)]
     {
       let provider_id =
         ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
       if !provider_id.is_muse() {
-        return Err("外部浏览器实验版目前只做 Muse 账号".to_string());
+        return Err("外部浏览器仅支持 Muse 账号".to_string());
       }
       let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
       let key = AccountKey {
@@ -9072,7 +9073,7 @@ impl SessionManager {
         uuid: uuid.clone(),
       };
       if Self::external_browser_running_for_key(&key) {
-        return Ok("该账号的实验浏览器已经开着，没有重复启动".to_string());
+        return Ok("该账号的外部浏览器已经开着".to_string());
       }
       let spec = resolve_provider(&provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
@@ -9085,7 +9086,7 @@ impl SessionManager {
           return Err("账号资料正在清理".to_string());
         }
         if locked.in_flight_group_members.get(&key).copied().unwrap_or(0) > 0 {
-          return Err("该账号群聊回合进行中，等它结束再开实验浏览器".to_string());
+          return Err("该账号群聊回合进行中，等它结束再开外部浏览器".to_string());
         }
         let account = locked
           .store
@@ -9096,11 +9097,10 @@ impl SessionManager {
           .ok_or_else(|| "未找到可用的账号".to_string())?;
         // 唯一有效代理入口：池账号是本机桥端口（节点热切换、坏配对
         // 避开都跟上），无可用节点在这里就 Err，不启动、不直连。
-        // 实验版要求有代理：没配代理的号 Muse 直连没有实验意义，
-        // 也防「以为走节点其实直连」。
+        // 要求有代理，防「以为走节点其实直连」。
         let effective = Self::resolve_account_effective_proxy(&locked.store, &account)?
           .ok_or_else(|| {
-            "该账号没配代理/代理池，实验版不启动（Muse 必须走账号节点）".to_string()
+            "该账号没配代理/代理池，无法打开外部浏览器（Muse 必须走账号节点）".to_string()
           })?;
         // 独立代理带账密/SOCKS 时再过一层本机桥，凭据不进命令行/PAC。
         let proxy = crate::proxy_bridge::resolve_local_http_proxy(&effective)?;
@@ -9121,8 +9121,8 @@ impl SessionManager {
       }
 
       // 关闭叠号内该账号页面：当前号先退前台，再关保活页。运行期间
-      // 预热/悬停/链式预热都抑制它；Boss 主动点账号仍能打开（双开
-      // 测试）。启动失败时页面已关，点一下账号即可重开。
+      // 预热/悬停/链式预热都抑制它；Boss 主动点账号仍能打开。
+      // 启动失败时页面已关，点一下账号即可重开。
       {
         let mut locked = self.inner.lock().await;
         if locked
@@ -9152,31 +9152,21 @@ impl SessionManager {
       .await?;
       if outcome.already_running {
         return Ok(format!(
-          "该账号的实验浏览器（{}）已经开着，没有重复启动",
+          "该账号的外部浏览器（{}）已经开着",
           outcome.browser_name
         ));
       }
       let mut message = format!(
-        "实验浏览器已打开（{}）：注入并确认 {} 个 Cookie（会话级 {}、持久 {}）",
-        outcome.browser_name,
-        outcome.injected,
-        outcome.session_cookies,
-        outcome.persistent_cookies
+        "外部浏览器已打开（{}），Muse 走账号节点",
+        outcome.browser_name
       );
-      if outcome.skipped > 0 {
-        message.push_str(&format!(
-          "，{} 个非 Muse 域 Cookie 被浏览器拒绝已跳过",
-          outcome.skipped
-        ));
-      }
       if outcome.system_proxy_used {
-        message.push_str("；其余网站走系统代理（CVR 规则）");
+        message.push_str("，其余网站走系统代理（CVR 规则）");
       } else if outcome.system_proxy_unsupported {
-        message.push_str("；系统代理是 PAC 形式，实验版不支持，其余网站直连");
+        message.push_str("；系统代理是 PAC 形式无法套用，其余网站直连");
       } else {
-        message.push_str("；未检测到系统代理，其余网站直连");
+        message.push_str("，其余网站直连");
       }
-      message.push_str("。看它是否免登录进 Muse");
       Ok(message)
     }
   }

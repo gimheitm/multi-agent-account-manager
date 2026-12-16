@@ -1,6 +1,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
-// 外部浏览器（Chrome/Edge）免登实验版，Windows 专用。
+// 外部浏览器（Chrome/Edge），Windows 专用。2026-12-16 真机验证：复用登录、
+// Muse 走账号节点、其余走 CVR 系统代理规则、官方扩展侧边栏正常。
 //
 // 做法：每个账号一个独立 profile，启动 about:blank 后经 CDP 把叠号里已有的
 // Cookie 逐条注入并读回自检，确认无误才导航到 Muse。浏览器进程独立于叠号
@@ -9,7 +10,7 @@
 // 调试通道取舍：用 --remote-debugging-address=127.0.0.1 --remote-debugging-port=0
 // （系统随机分配端口，写在 profile/DevToolsActivePort）。另一条路
 // --remote-debugging-pipe 在 Windows 上要继承句柄 + STARTUPINFOEX 拼装，本机
-// 没有 Windows 真机可验证，实验版不冒这个险。代价如实记下：这个 CDP 端口在
+// 没有收益足以冒句柄拼装的风险，不采用。代价如实记下：这个 CDP 端口在
 // 本机无认证、浏览器运行期间常开（同机其他进程理论上能连），换来的是不用重启
 // 浏览器就能保住 session cookie（重启会丢 session cookie，免登也就没意义了）。
 // 端口只绑 127.0.0.1，不对局域网暴露。
@@ -40,10 +41,6 @@ pub struct LaunchRequest {
 pub struct LaunchOutcome {
   pub already_running: bool,
   pub browser_name: String,
-  pub injected: usize,
-  pub session_cookies: usize,
-  pub persistent_cookies: usize,
-  pub skipped: usize,
   pub system_proxy_used: bool,
   pub system_proxy_unsupported: bool,
 }
@@ -52,10 +49,6 @@ fn already_running_outcome(browser_name: &str) -> LaunchOutcome {
   LaunchOutcome {
     already_running: true,
     browser_name: browser_name.to_string(),
-    injected: 0,
-    session_cookies: 0,
-    persistent_cookies: 0,
-    skipped: 0,
     system_proxy_used: false,
     system_proxy_unsupported: false,
   }
@@ -158,7 +151,7 @@ fn validate_proxy(proxy: &url::Url) -> Result<String, String> {
 }
 
 /// 系统代理检测结果。Unsupported = 系统配了 PAC（AutoConfigURL）或
-/// ProxyServer 解析不了：实验版不嵌套 PAC，如实降级直连并告诉 Boss。
+/// ProxyServer 解析不了：不嵌套 PAC，如实降级直连并告诉用户。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SystemProxy {
   Proxy(String),
@@ -168,7 +161,7 @@ enum SystemProxy {
 
 /// 校验一个 host:port 代理地址。注册表内容要进 PAC 脚本，必须严：不收账密、
 /// 路径、空格、引号、分号等任何能逃逸出字符串的东西；host 只认主机名/IP
-/// 字符集，端口 1-65535。IPv6 字面量实验版不收（CVR 系统代理是 127.0.0.1）。
+/// 字符集，端口 1-65535。IPv6 字面量不收（CVR 系统代理是 127.0.0.1）。
 fn validate_proxy_authority(text: &str) -> Option<String> {
   let text = text.trim();
   let text = text.strip_prefix("http://").unwrap_or(text);
@@ -298,12 +291,12 @@ fn build_launch_args(profile_dir: &Path, pac_url: &str) -> Vec<String> {
     format!("--proxy-pac-url={pac_url}"),
     "--no-first-run".to_string(),
     "--no-default-browser-check".to_string(),
-    // QUIC 本应遵守代理设置，但实验版关掉省心，杜绝 Muse 流量绕 PAC 的
+    // QUIC 本应遵守代理设置，但关掉省心，杜绝 Muse 流量绕 PAC 的
     // 疑点；代价是直连站也走 TCP，慢一点而已。
     "--disable-quic".to_string(),
     // 禁非代理 UDP：防页面用 WebRTC 探本机真实 IP（Muse 页面若能探到，
     // 代理就白走了）。代价如实记下：默认直连下国内站的 WebRTC 音视频
-    // UDP 也会被禁，可能退 TCP 或不可用；实验版优先防泄漏，Boss 真碰到
+    // UDP 也会被禁，可能退 TCP 或不可用；优先防泄漏，Boss 真碰到
     // 国内站音视频需求再议。
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
     "--disk-cache-size=268435456".to_string(),
@@ -364,7 +357,7 @@ fn cdp_same_site(spec: &ImportedCookieSpec) -> Option<&'static str> {
 /// - 无点 = host-only，不带 domain，改带 url 定位；
 /// - max_age None = session cookie，不带 expires，绝不伪造过期时间。
 /// __Host-/__Secure- 前缀不合规、SameSite=None 非 Secure 之类 Chrome 可能
-/// 拒收的，靠逐条注入 + 读回自检计入 skipped，不在这里改语义蒙混。
+/// 拒收的，靠逐条注入 + 读回自检处理，不在这里改语义蒙混。
 fn cookie_param(spec: &ImportedCookieSpec, now_secs: i64) -> Value {
   let mut obj = serde_json::Map::new();
   obj.insert("name".to_string(), json!(spec.name));
@@ -466,7 +459,7 @@ pub async fn launch(request: LaunchRequest) -> Result<LaunchOutcome, String> {
 
 #[cfg(not(windows))]
 pub async fn launch(_request: LaunchRequest) -> Result<LaunchOutcome, String> {
-  Err("外部浏览器免登实验版仅支持 Windows".to_string())
+  Err("外部浏览器仅支持 Windows".to_string())
 }
 
 #[cfg(windows)]
@@ -809,13 +802,6 @@ mod imp {
     true
   }
 
-  struct InjectCounts {
-    injected: usize,
-    session_cookies: usize,
-    persistent_cookies: usize,
-    skipped: usize,
-  }
-
   async fn wait_for_cdp(child: &mut Child, profile_dir: &Path) -> Result<Cdp, String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let (port, path) = loop {
@@ -850,7 +836,7 @@ mod imp {
     child: &mut Child,
     profile_dir: &Path,
     cookies: Vec<ImportedCookieSpec>,
-  ) -> Result<InjectCounts, String> {
+  ) -> Result<(), String> {
     let mut cdp = wait_for_cdp(child, profile_dir).await?;
     let cookies = dedupe_cookies(cookies);
     let now_secs = SystemTime::now()
@@ -883,27 +869,13 @@ mod imp {
       .cloned()
       .unwrap_or_default();
 
-    let mut counts = InjectCounts {
-      injected: 0,
-      session_cookies: 0,
-      persistent_cookies: 0,
-      skipped: 0,
-    };
     let mut muse_failures: BTreeMap<String, usize> = BTreeMap::new();
     for spec in &cookies {
-      if cookie_readback_confirmed(spec, &readback) {
-        counts.injected += 1;
-        if spec.max_age_secs.is_none() {
-          counts.session_cookies += 1;
-        } else {
-          counts.persistent_cookies += 1;
-        }
-      } else if is_muse_cookie_domain(&spec.domain) {
+      // 非 Muse 域被拒不影响 Muse 登录，静默跳过；Muse 域必须全确认。
+      if !cookie_readback_confirmed(spec, &readback) && is_muse_cookie_domain(&spec.domain) {
         *muse_failures
           .entry(spec.domain.to_ascii_lowercase())
           .or_insert(0) += 1;
-      } else {
-        counts.skipped += 1;
       }
     }
     if !muse_failures.is_empty() {
@@ -940,7 +912,7 @@ mod imp {
       }
     }
     // WS 在此断开（cdp drop），浏览器继续跑，调试端口保持常开（见文件头取舍）。
-    Ok(counts)
+    Ok(())
   }
 
   pub async fn launch(request: LaunchRequest) -> Result<LaunchOutcome, String> {
@@ -1001,8 +973,8 @@ mod imp {
       .spawn()
       .map_err(|e| format!("启动 {} 失败: {e}", kind.name))?;
 
-    let counts = match inject_and_navigate(&mut child, &profile_dir, request.cookies).await {
-      Ok(counts) => counts,
+    match inject_and_navigate(&mut child, &profile_dir, request.cookies).await {
+      Ok(()) => {}
       Err(e) => {
         // 任何一步失败都收干净，不留一个没注好 Cookie 的浏览器在那儿。
         let _ = child.kill();
@@ -1024,10 +996,6 @@ mod imp {
     Ok(LaunchOutcome {
       already_running: false,
       browser_name: kind.name.to_string(),
-      injected: counts.injected,
-      session_cookies: counts.session_cookies,
-      persistent_cookies: counts.persistent_cookies,
-      skipped: counts.skipped,
       system_proxy_used: matches!(system_proxy, SystemProxy::Proxy(_)),
       system_proxy_unsupported: matches!(system_proxy, SystemProxy::Unsupported),
     })
