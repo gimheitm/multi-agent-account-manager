@@ -4656,7 +4656,7 @@ function renderAccountRowHtml(
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(acc.alias)}">${escapeHtml(acc.alias)}</span>
             ${proxyBadgeHtml}
-            ${isGeminiWebExperiment(acc) ? `<span class="proxy-badge lightweight-pill" title="Gemini 网页实验（仅单聊，群聊仍走协议）">网页实验</span>` : acc.providerId === "gemini" ? `<span class="proxy-badge lightweight-pill" title="Gemini 原生协议单聊">协议</span>` : (acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="已开启原生轻量单聊">轻量</span>` : ""}
+            ${acc.providerId === "gemini" && acc.authState === "authenticated" ? (isGeminiWebExperiment(acc) ? `<span class="proxy-badge lightweight-pill" title="Gemini 网页实验（仅单聊，群聊仍走协议）">网页实验</span>` : `<span class="proxy-badge lightweight-pill" title="Gemini 原生协议单聊">协议</span>`) : (acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="已开启原生轻量单聊">轻量</span>` : ""}
             ${shortcutHint}
             ${timezoneBadgeHtml}
             ${alertBadgeHtml}
@@ -5977,7 +5977,7 @@ function renderDesktopDetailDrawer(
             <span class="wx-drawer-name">${escapeHtml(acc.alias)}</span>
             <span class="wx-brand-tag">${escapeHtml(prov?.shortName ?? acc.providerId)}</span>
           </div>
-          <div class="wx-drawer-kv"><span>运行模式</span><strong>${acc.providerId === "gemini" ? (isGeminiWebExperiment(acc) && acc.authState === "authenticated" ? "网页实验（仅单聊）" : "⚡ 原生协议") : lightweight ? "⚡ 轻量原生协议" : "网页隔离模式"}</strong></div>
+          <div class="wx-drawer-kv"><span>运行模式</span><strong>${acc.providerId === "gemini" ? (acc.authState !== "authenticated" ? "待登录" : isGeminiWebExperiment(acc) ? "网页实验（仅单聊）" : "⚡ 原生协议") : lightweight ? "⚡ 轻量原生协议" : "网页隔离模式"}</strong></div>
           <div class="wx-drawer-kv"><span>账号状态</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
           ${errorSummary ? `<div class="wx-drawer-error-summary"><span>异常原因</span><strong>${escapeHtml(errorSummary.full)}</strong></div>` : ""}
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
@@ -6005,7 +6005,7 @@ function renderDesktopDetailDrawer(
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">复制 Cookie</button>`
               : ""
           }
-          ${acc.providerId === "gemini" ? `<button class="wx-drawer-btn" data-gemini-web-toggle-uuid="${escapeHtml(acc.uuid)}" data-gemini-web-enabled="${isGeminiWebExperiment(acc) ? "1" : "0"}" type="button" title="网页与协议单聊记录不互通，群聊仍走原生协议；建议独立代理出口，不要在内嵌页登录 Google">${isGeminiWebExperiment(acc) ? "切回原生协议单聊" : "打开网页实验"}</button><button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${isGeminiWebExperiment(acc) && acc.authState === "authenticated" ? "刷新网页" : "刷新 Gemini 状态"}</button><button id="drawer-gemini-login-btn" class="wx-drawer-btn" data-gemini-login-uuid="${escapeHtml(acc.uuid)}" type="button">系统浏览器登录 / 更新 Cookie</button><button id="drawer-gemini-open-btn" class="wx-drawer-btn" type="button">系统浏览器打开 Gemini</button>` : `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">刷新账号页面</button>`}
+          ${acc.providerId === "gemini" ? `<button class="wx-drawer-btn" ${acc.authState === "authenticated" ? `data-gemini-web-toggle-uuid="${escapeHtml(acc.uuid)}" data-gemini-web-enabled="${isGeminiWebExperiment(acc) ? "1" : "0"}"` : "disabled"} type="button" title="${acc.authState === "authenticated" ? "网页与协议单聊记录不互通，群聊仍走原生协议；建议独立代理出口，不要在内嵌页登录 Google" : "登录 Gemini 后可开启网页实验"}">${acc.authState !== "authenticated" ? "登录后可开网页实验" : isGeminiWebExperiment(acc) ? "切回原生协议单聊" : "打开网页实验"}</button><button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${isGeminiWebExperiment(acc) && acc.authState === "authenticated" ? "刷新网页" : "刷新 Gemini 状态"}</button><button id="drawer-gemini-login-btn" class="wx-drawer-btn" data-gemini-login-uuid="${escapeHtml(acc.uuid)}" type="button">系统浏览器登录 / 更新 Cookie</button><button id="drawer-gemini-open-btn" class="wx-drawer-btn" type="button">系统浏览器打开 Gemini</button>` : `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">刷新账号页面</button>`}
           ${
             acc.providerId === "muse" && state.platform === "windows"
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-external-browser-uuid="${escapeHtml(acc.uuid)}" type="button">外部浏览器打开</button>`
