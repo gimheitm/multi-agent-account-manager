@@ -290,6 +290,22 @@ pub fn clear_persisted_state(profile_dir: &Path, account_uuid: &str) {
   invalidate_account_caches(account_uuid);
   reset_keepalive_backoff(account_uuid);
   let _ = std::fs::remove_file(profile_dir.join(GEMINI_ROTATED_COOKIE_FILE));
+  let _ = std::fs::remove_file(profile_dir.join(GEMINI_AUTH_USER_FILE));
+}
+
+/// 轮换值已注入网页仓后清侧车：网页仓成为唯一真相，避免网页
+/// 自己轮换后旧侧车反过来覆盖新值（崩溃未回写时尤其重要）。
+pub fn clear_rotated_cookie_file(profile_dir: &Path) {
+  let _ = std::fs::remove_file(profile_dir.join(GEMINI_ROTATED_COOKIE_FILE));
+}
+
+/// 持久化的多账号序号（网页入口拼 /u/<n>/app 用）。
+pub fn persisted_auth_user(profile_dir: &Path, cookie_header: &str) -> Option<u32> {
+  load_persisted_auth_user(profile_dir, cookie_header)
+}
+
+pub fn gemini_web_entry_url(auth_user: Option<u32>) -> String {
+  gemini_app_url(auth_user)
 }
 
 /// 读协议侧车里轮换出的 PSIDTS（网页实验导航前注入网页仓用）。

@@ -327,6 +327,8 @@ const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
     const rafHost = (location.hostname || '').toLowerCase();
     if (rafHost === 'todayai.cn' || rafHost.endsWith('.todayai.cn')) return;
     if (rafHost === 'muse.ai' || rafHost.endsWith('.muse.ai')) return;
+    // Gemini 网页实验同样先用原生 RAF，避免动画层被劫持干扰实验判断。
+    if (rafHost === 'gemini.google.com') return;
     window.__maamRafInstalled = true;
     const origRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
     const origCancel = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
@@ -9919,7 +9921,13 @@ impl SessionManager {
       if let Some(web_snap) = self.maybe_reopen_gemini_web_stage(app, &key).await {
         let snap = {
           let mut locked = self.inner.lock().await;
-          locked.notice = Some("已导入 Gemini Cookie 并完成会话校验".to_string());
+          locked.notice = Some(if specs.iter().all(|sp| !sp.domain.starts_with('.')) {
+            // Header 粘贴无 domain 信息、全是 host-only：协议可用，
+            // 但网页侧 .google.com 轮换可能受限，提示用系统浏览器捕获。
+            "已导入 Gemini Cookie 并完成会话校验（提示：本次为 host-only Cookie，网页实验若登录不稳，请改用系统浏览器登录捕获）".to_string()
+          } else {
+            "已导入 Gemini Cookie 并完成会话校验".to_string()
+          });
           Self::snapshot_from_locked(&locked)
         };
         let _ = web_snap;
@@ -9928,7 +9936,13 @@ impl SessionManager {
       }
       let snap = {
         let mut locked = self.inner.lock().await;
-        locked.notice = Some("已导入 Gemini Cookie 并完成会话校验".to_string());
+        locked.notice = Some(if specs.iter().all(|sp| !sp.domain.starts_with('.')) {
+            // Header 粘贴无 domain 信息、全是 host-only：协议可用，
+            // 但网页侧 .google.com 轮换可能受限，提示用系统浏览器捕获。
+            "已导入 Gemini Cookie 并完成会话校验（提示：本次为 host-only Cookie，网页实验若登录不稳，请改用系统浏览器登录捕获）".to_string()
+          } else {
+            "已导入 Gemini Cookie 并完成会话校验".to_string()
+          });
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);
@@ -10823,10 +10837,36 @@ impl SessionManager {
         if !matches {
           None
         } else {
-          locked.notice = Some(
-            "Gemini 网页登录态可能已失效：请打开详情抽屉，用「系统浏览器登录 / 更新 Cookie」重新登录，不要在内嵌页里输入 Google 密码"
-              .to_string(),
-          );
+          // 初始加载就被重定向到 Google 登录：页面永远 paint 不了，
+          // 丢弃视图并把状态打回未知，前端回落登录卡，不永久 loading。
+          let initial_redirect = locked
+            .warm_pool
+            .get(&key)
+            .is_some_and(|entry| !entry.paint_ready && !entry.navigation_reached);
+          if initial_redirect {
+            if let Some(acc) = locked
+              .store
+              .accounts
+              .iter_mut()
+              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            {
+              acc.auth_state = AuthState::Unknown;
+            }
+            let _ = save_store_atomic(&locked.store_path, &locked.store);
+            self.discard_desktop_view_locked(
+              app,
+              &mut locked,
+              &key,
+              view_instance_id,
+              "Gemini 网页登录态已失效，已回落登录卡：请用系统浏览器重新登录或更新 Cookie，不要在内嵌页里输入 Google 密码"
+                .to_string(),
+            );
+          } else {
+            locked.notice = Some(
+              "Gemini 网页登录态可能已失效：请打开详情抽屉，用「系统浏览器登录 / 更新 Cookie」重新登录，不要在内嵌页里输入 Google 密码"
+                .to_string(),
+            );
+          }
           Some(Self::snapshot_from_locked(&locked))
         }
       };
@@ -10955,6 +10995,7 @@ impl SessionManager {
       .find(|s| s.name == "__Secure-1PSIDTS")
       .map(|s| s.value.clone());
     if current.as_deref() == Some(rotated.as_str()) {
+      crate::protocol_gemini::clear_rotated_cookie_file(profile_dir);
       return Ok(());
     }
     let mut spec = specs
@@ -10972,7 +11013,9 @@ impl SessionManager {
         max_age_secs: Some(180 * 86_400),
       });
     spec.value = rotated;
-    platform::write_windows_cookie_specs(webview, &[spec]).await
+    platform::write_windows_cookie_specs(webview, &[spec]).await?;
+    crate::protocol_gemini::clear_rotated_cookie_file(profile_dir);
+    Ok(())
   }
 
   /// 网页热页存在时把协议轮换值回注其 Cookie 仓（群聊/直聊协议
@@ -11094,7 +11137,9 @@ impl SessionManager {
       let (header, _) = self
         .read_windows_cookies_for_url(app, key, url)
         .await?;
-      if !header.trim().is_empty() {
+      // warm 时现读的值不进缓存：网页可能刚轮换，关页后 5 分钟内
+      // 用旧 header 会误判失效。
+      if !in_warm_pool && !header.trim().is_empty() {
         if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
           cache.insert(key.clone(), (header.clone(), now_ms()));
         }
@@ -17344,6 +17389,29 @@ impl SessionManager {
       .await?;
     }
 
+    // Gemini 多 Google 账号：入口带持久化序号 /u/<n>/app，
+    // 避免进默认号或跳账号选择器（与协议侧身份保持一致）。
+    #[cfg(windows)]
+    let entry_url_str = if key.provider_id.is_gemini()
+      && entry_url_str == "https://gemini.google.com/app"
+    {
+      match platform::read_windows_cookie_specs(webview, vec!["google.com".to_string()]).await {
+        Ok(specs) => {
+          let header = specs
+            .iter()
+            .filter(|s| !s.name.trim().is_empty())
+            .map(|s| format!("{}={}", s.name.trim(), s.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+          let auth_user =
+            crate::protocol_gemini::persisted_auth_user(&profile_dir, &header);
+          crate::protocol_gemini::gemini_web_entry_url(auth_user)
+        }
+        Err(_) => entry_url_str,
+      }
+    } else {
+      entry_url_str
+    };
     let entry_url = entry_url_str
       .parse()
       .map_err(|err| format!("服务入口地址错误: {err}"))?;
