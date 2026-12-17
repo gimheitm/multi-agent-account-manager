@@ -1210,11 +1210,12 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("cookie_session_only"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let lightweight_chat = item_obj
-        .get("lightweightChat")
-        .or_else(|| item_obj.get("lightweight_chat"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+      let lightweight_chat = provider_id.is_gemini()
+        || item_obj
+          .get("lightweightChat")
+          .or_else(|| item_obj.get("lightweight_chat"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false);
       let auth_updated_at_ms = item_obj
         .get("authUpdatedAtMs")
         .or_else(|| item_obj.get("auth_updated_at_ms"))

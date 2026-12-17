@@ -2154,6 +2154,249 @@ fn muse_message_done_has_pending_work(payload: &Value) -> bool {
   false
 }
 
+// ---- Muse history recovery by sent_node_id（上游 v0.9.0，只搬文本恢复）----
+// 流结束仍无正文时，按本轮发送的 node_id 在 /chat/history 里定位本轮
+// user 条目，提取其后、下一条 user 之前的 assistant 文本。只读恢复、
+// 不重发，与 SentUnconfirmed 语义兼容。媒体候选/side-chat 不搬。
+
+fn muse_field<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
+  [entry, entry.get("payload").unwrap_or(&Value::Null)]
+    .into_iter()
+    .filter_map(|v| v.get(key)?.as_str().map(str::trim))
+    .find(|s| !s.is_empty())
+}
+
+fn muse_event_name(entry: &Value) -> &str {
+  muse_field(entry, "event")
+    .or_else(|| muse_field(entry, "event_name"))
+    .unwrap_or("")
+}
+
+fn history_entry_role(entry: &Value) -> String {
+  let event = muse_event_name(entry);
+  let role = muse_field(entry, "role")
+    .or_else(|| (!event.is_empty()).then_some(event))
+    .or_else(|| muse_field(entry, "type"))
+    .unwrap_or("")
+    .to_ascii_lowercase();
+  if event.eq_ignore_ascii_case("message.user") || role.ends_with(".user") {
+    "user".to_string()
+  } else if role.ends_with(".assistant") {
+    "assistant".to_string()
+  } else {
+    role
+  }
+}
+
+fn muse_origin(entry: &Value) -> Option<&str> {
+  let payload = entry.get("payload").unwrap_or(entry);
+  payload
+    .pointer("/chat_context/device_id")
+    .or_else(|| payload.pointer("/metadata/client_device_id"))
+    .and_then(Value::as_str)
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+}
+
+fn muse_execution_id(entry: &Value) -> Option<&str> {
+  entry
+    .get("payload")
+    .unwrap_or(entry)
+    .pointer("/metadata/root_message_execution_id")
+    .and_then(Value::as_str)
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+}
+
+fn muse_user_matches(entry: &Value, node: &str) -> bool {
+  !node.is_empty()
+    && [
+      muse_field(entry, "node_id"),
+      muse_origin(entry),
+      muse_field(entry, "message_id"),
+      muse_field(entry, "id"),
+    ]
+    .into_iter()
+    .any(|cand| cand == Some(node))
+}
+
+fn is_muse_subagent_event(ev: &Value, payload: &Value) -> bool {
+  for container in [ev, payload] {
+    for key in ["stream_lane", "transcript_surface"] {
+      if container
+        .get(key)
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("subagent"))
+      {
+        return true;
+      }
+    }
+  }
+  false
+}
+
+/// 本轮窗口：唯一匹配的 user 条目之后、下一条 user 之前，再按
+/// origin/execution/reply_to 过滤。匹配到多条同 node 的 user 时放弃
+/// （防串轮），匹配不到也放弃——绝不拿最后一轮冒充本轮。
+fn muse_history_turn<'a>(hist_val: &'a Value, sent_node_id: &str) -> Vec<&'a Value> {
+  let root = hist_val.get("data").unwrap_or(hist_val);
+  let Some(entries) = root
+    .get("chat_events")
+    .or_else(|| root.get("messages"))
+    .or_else(|| root.get("items"))
+    .unwrap_or(root)
+    .as_array()
+  else {
+    return Vec::new();
+  };
+  let node = sent_node_id.trim();
+  if node.is_empty() {
+    return Vec::new();
+  }
+  let mut matches = entries
+    .iter()
+    .enumerate()
+    .filter(|(_, entry)| history_entry_role(entry) == "user" && muse_user_matches(entry, node));
+  let Some((idx, user)) = matches.next() else {
+    return Vec::new();
+  };
+  if matches.next().is_some() {
+    return Vec::new();
+  }
+  let execution = muse_execution_id(user);
+  entries[idx + 1..]
+    .iter()
+    .take_while(|e| history_entry_role(e) != "user")
+    .filter(|e| {
+      if muse_origin(e).is_some_and(|origin| origin != node)
+        || execution
+          .zip(muse_execution_id(e))
+          .is_some_and(|(a, b)| a != b)
+      {
+        return false;
+      }
+      muse_field(e, "reply_to_message_id").is_none_or(|parent| {
+        parent == node
+          || muse_field(user, "message_id") == Some(parent)
+          || muse_field(user, "id") == Some(parent)
+      })
+    })
+    .collect()
+}
+
+fn extract_muse_value_text(val: &Value) -> Option<String> {
+  if let Some(s) = val.as_str() {
+    let trimmed = s.trim();
+    if !trimmed.is_empty() {
+      return Some(trimmed.to_string());
+    }
+    return None;
+  }
+  if let Some(arr) = val.as_array() {
+    let mut parts = Vec::new();
+    for item in arr {
+      if let Some(obj) = item.as_object() {
+        let block_type = obj
+          .get("type")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .trim()
+          .to_ascii_lowercase();
+        if matches!(
+          block_type.as_str(),
+          "thinking" | "reasoning" | "tool_call" | "tool_use"
+        ) {
+          continue;
+        }
+        if let Some(t) = obj
+          .get("text")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          parts.push(t.to_string());
+        }
+      } else if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(s.to_string());
+      }
+    }
+    if !parts.is_empty() {
+      return Some(parts.join("\n"));
+    }
+  }
+  None
+}
+
+fn extract_current_turn_history_reply_text(hist_val: &Value, sent_node_id: &str) -> String {
+  let mut chunks: Vec<String> = Vec::new();
+  for entry in muse_history_turn(hist_val, sent_node_id) {
+    let payload = entry.get("payload").unwrap_or(entry);
+    if history_entry_role(entry) != "assistant" || is_muse_subagent_event(entry, payload) {
+      continue;
+    }
+    let candidate = entry
+      .get("display_text")
+      .and_then(extract_muse_value_text)
+      .or_else(|| payload.get("display_text").and_then(extract_muse_value_text))
+      .or_else(|| entry.get("content").and_then(extract_muse_value_text))
+      .or_else(|| payload.get("content").and_then(extract_muse_value_text))
+      .or_else(|| entry.get("text").and_then(extract_muse_value_text))
+      .or_else(|| payload.get("text").and_then(extract_muse_value_text));
+    if let Some(txt) = candidate {
+      if !chunks.iter().any(|existing| existing == &txt) {
+        chunks.push(txt);
+      }
+    }
+  }
+  chunks.join("\n\n")
+}
+
+async fn try_recover_muse_reply_from_history(
+  conn: &mut MuseNoiseConn,
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  state: &mut MuseStreamState,
+) {
+  if state.sent_node_id.trim().is_empty() || !state.reply_text.trim().is_empty() {
+    return;
+  }
+  let mut hist_res = conn
+    .unary_json(
+      SERVICE_DAEMON,
+      "GET",
+      "/chat/history?limit=15",
+      &[],
+      Duration::from_secs(8),
+    )
+    .await;
+  if hist_res.is_err() {
+    // 连接可能已死：重连 Noise 再试一次（只读请求，重连安全）。
+    if let ProtocolOutcome::Ok(fresh_conn) =
+      connect_muse_noise(client, proxy_url, cookie_header).await
+    {
+      *conn = fresh_conn;
+      hist_res = conn
+        .unary_json(
+          SERVICE_DAEMON,
+          "GET",
+          "/chat/history?limit=15",
+          &[],
+          Duration::from_secs(8),
+        )
+        .await;
+    }
+  }
+  if let Ok((st, hist_val)) = hist_res {
+    if (200..300).contains(&st) {
+      let recovered = extract_current_turn_history_reply_text(&hist_val, &state.sent_node_id);
+      if !recovered.trim().is_empty() {
+        state.reply_text = recovered;
+      }
+    }
+  }
+}
+
 struct MuseStreamState {
   reply_text: String,
   media: Vec<GroupMediaAttachment>,
@@ -2165,6 +2408,8 @@ struct MuseStreamState {
   saw_message_done: bool,
   last_activity_code: String,
   settle_deadline: Option<tokio::time::Instant>,
+  sent_node_id: String,
+  execution_id: Option<String>,
 }
 
 async fn process_muse_event_line(
@@ -2179,8 +2424,26 @@ async fn process_muse_event_line(
   let Ok(ev) = serde_json::from_str::<Value>(line) else {
     return None;
   };
-  let ev_name = ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
+  let ev_name = muse_event_name(&ev);
   let payload = ev.get("payload").unwrap_or(&Value::Null);
+  // 本轮标识过滤（上游 v0.9.0）：同账号并发/群聊落主聊时，origin 或
+  // execution 明确不属于本轮的事件不进正文；双方都有值且不等才丢。
+  if !state.sent_node_id.is_empty() {
+    if muse_origin(&ev).is_some_and(|id| id != state.sent_node_id)
+      || state
+        .execution_id
+        .as_deref()
+        .zip(muse_execution_id(&ev))
+        .is_some_and(|(a, b)| a != b)
+    {
+      return None;
+    }
+    if ev_name == "message.user" && muse_user_matches(&ev, &state.sent_node_id) {
+      if let Some(id) = muse_execution_id(&ev) {
+        state.execution_id = Some(id.to_owned());
+      }
+    }
+  }
   match ev_name {
     "delta.message_start" => {
       state.cur_msg_has_text = false;
@@ -2509,7 +2772,9 @@ fn take_muse_chat_stream_outcome(
 async fn stream_muse_reply(
   conn: &mut MuseNoiseConn,
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
+  sent_node_id: String,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   ignored_approval_ids: HashSet<String>,
   chat_stream_id: Option<u64>,
@@ -2535,6 +2800,8 @@ async fn stream_muse_reply(
     saw_message_done: false,
     last_activity_code: String::new(),
     settle_deadline: None,
+    sent_node_id,
+    execution_id: None,
   };
 
   if let Some(res) = drain_muse_queued_sub_lines(
@@ -2724,6 +2991,12 @@ async fn stream_muse_reply(
     return res;
   }
 
+  // 空回复先按 sent_node_id 从历史恢复（只读、不重发），恢复不到
+  // 才落 SentUnconfirmed。
+  if state.reply_text.trim().is_empty() && state.media.is_empty() {
+    try_recover_muse_reply_from_history(conn, client, proxy_url, cookie_header, &mut state).await;
+  }
+
   if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
     ProtocolOutcome::Ok(ProtocolReply {
       text: state.reply_text,
@@ -2809,7 +3082,7 @@ pub async fn send_and_stream_reply(
     );
   }
 
-  stream_muse_reply(&mut conn, &client, cookie_header, progress_tx, HashSet::new(), Some(stream_sid)).await
+  stream_muse_reply(&mut conn, &client, proxy_url, cookie_header, node_id, progress_tx, HashSet::new(), Some(stream_sid)).await
 }
 
 pub async fn resolve_approval_and_resume(
@@ -2924,7 +3197,7 @@ pub async fn resolve_approval_and_resume(
 
   let mut ignored_ids = HashSet::new();
   ignored_ids.insert(clean_aid.to_string());
-  stream_muse_reply(&mut conn, &client, cookie_header, progress_tx, ignored_ids, None).await
+  stream_muse_reply(&mut conn, &client, proxy_url, cookie_header, String::new(), progress_tx, ignored_ids, None).await
 }
 
 #[cfg(test)]
@@ -3143,5 +3416,27 @@ mod tests {
     assert_eq!(effective_muse_prompt("  ", true), "请查看并处理我上传的附件。");
     assert_eq!(effective_muse_prompt("看这张图", true), "看这张图");
     assert_eq!(effective_muse_prompt("", false), "");
+  }
+
+  #[test]
+  fn history_recovery_by_sent_node_id() {
+    let hist = serde_json::json!({
+      "data": {"chat_events": [
+        {"event": "message.user", "payload": {"node_id": "other", "content": "旧问题"}},
+        {"event": "message.assistant", "payload": {"content": "旧回复"}},
+        {"event": "message.user", "payload": {"chat_context": {"device_id": "node-1"}, "metadata": {"root_message_execution_id": "exec-1"}, "content": "本轮问题"}},
+        {"event": "message.assistant", "payload": {"metadata": {"root_message_execution_id": "exec-1"}, "content": [{"type": "thinking", "text": "想"}, {"type": "text", "text": "本轮回复"}]}},
+        {"event": "message.assistant", "payload": {"metadata": {"root_message_execution_id": "exec-2"}, "content": "串轮回复"}},
+        {"event": "message.user", "payload": {"node_id": "node-2", "content": "下一轮"}},
+        {"event": "message.assistant", "payload": {"content": "下一轮回复"}}
+      ]}
+    });
+    assert_eq!(
+      extract_current_turn_history_reply_text(&hist, "node-1"),
+      "本轮回复"
+    );
+    // 匹配不到本轮 user：不拿最后一轮冒充。
+    assert_eq!(extract_current_turn_history_reply_text(&hist, "missing"), "");
+    assert_eq!(extract_current_turn_history_reply_text(&hist, ""), "");
   }
 }

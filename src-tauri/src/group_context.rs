@@ -59,7 +59,9 @@ pub fn truncate_head_tail(text: &str, max_chars: usize) -> String {
 
 /// 是否有跨机共享的服务端会话（决定是否参与持久投递）。
 pub fn has_persistent_delivery(member: &AccountKey) -> bool {
-  member.provider_id.is_muse() || member.provider_id.is_hark()
+  // Gemini 线程绑定（cid）随群元数据同步、会话在服务端，与
+  // Muse/Hark 同理参与持久投递。
+  member.provider_id.is_muse() || member.provider_id.is_hark() || member.provider_id.is_gemini()
 }
 
 pub fn delivered_ids_for(group: &GroupChatRecord, member: &AccountKey) -> HashSet<String> {

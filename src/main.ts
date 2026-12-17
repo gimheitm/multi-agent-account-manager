@@ -552,6 +552,9 @@ let directStageError = "";
 let directSending = false;
 let harkStageBusy = false;
 let harkStageError = "";
+let geminiStageBusy = false;
+let geminiStageError = "";
+let geminiCookieDraft = "";
 let directSearchOpen = false;
 let directSearchQuery = "";
 let groupSearchOpen = false;
@@ -677,6 +680,7 @@ type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
 const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   muse: { src: "/logos/muse.png", fullBleed: true },
   hark: { src: "/logos/hark.svg", fullBleed: false, monoDark: true },
+  gemini: { src: "/logos/gemini.svg", fullBleed: false },
   today: { src: "/logos/today.png", fullBleed: true },
 };
 
@@ -3280,7 +3284,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   .map((acc) => {
                     const key = `${acc.providerId}:${acc.uuid}`;
                     const checked = selectedKeySet.has(key.toLowerCase());
-                    const providerLabel = acc.providerId === "muse" ? "Muse" : acc.providerId === "hark" ? "Hark" : acc.providerId === "today" ? "Today" : acc.providerId;
+                    const providerLabel = acc.providerId === "muse" ? "Muse" : acc.providerId === "hark" ? "Hark" : acc.providerId === "gemini" ? "Gemini" : acc.providerId === "today" ? "Today" : acc.providerId;
                     const authLabel = acc.authState === "authenticated" ? "已登录" : "未登录";
                     return `
                       <label class="sync-account-pick-item">
@@ -3526,7 +3530,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-hint">关闭后主界面和账号网页里这些按键都不切号，账号卡上的快捷药丸也隐藏。</div>
           ` : ""}
           <label class="setting-row">
-            <span class="setting-label">启用协议直连加速（Hark / Muse，失败自动回退 WebView）</span>
+            <span class="setting-label">启用协议直连加速（Hark / Muse 失败自动回退 WebView；Gemini 始终纯原生协议）</span>
             <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
           </label>
           <div class="setting-field">
@@ -3693,8 +3697,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card">
           <div class="modal-title">${title}</div>
           <input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="备注名称" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />
-          ${!creating && (currentAcc?.providerId === "muse" || currentAcc?.providerId === "hark" || currentAcc?.providerId === "today") ? `
-            <label class="modal-desc">账号头像（${currentAcc?.providerId === "muse" ? "Muse 可上传图片或 MP4 动态头像" : "Hark / Today 账号可自定义"}）</label>
+          ${!creating && (currentAcc?.providerId === "muse" || currentAcc?.providerId === "hark" || currentAcc?.providerId === "gemini" || currentAcc?.providerId === "today") ? `
+            <label class="modal-desc">账号头像（${currentAcc?.providerId === "muse" ? "Muse 可上传图片或 MP4 动态头像" : "Hark / Gemini / Today 账号可自定义"}）</label>
             <div class="avatar-upload-row">
               ${previewAvatarUrl && currentAcc && isVideoAvatarUrl(previewAvatarUrl)
                 ? (previewAvatarUrl.startsWith("data:video/mp4;base64,")
@@ -4182,7 +4186,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const editing = Boolean(ppModal.poolId);
     const poolAccounts = state.accounts;
     const providerMap = new Map(state.providers.map((p) => [p.id, p.shortName]));
-    // 列表按平台分组（Muse / Hark / Today 顺序），组内保持账号原顺序。
+    // 列表按平台分组（Muse / Hark / Gemini / Today 顺序），组内保持账号原顺序。
     const groupAccounts = (accounts: AccountRecord[]) => {
       const groups = state.providers
         .map((p) => ({
@@ -4259,7 +4263,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const assignmentHtml = savedPool
       ? `<div class="pool-assignment-panel pool-assignment-main">
           <div class="pool-label-row">
-            <span class="modal-desc">实际分配（同平台排他；Muse / Hark 互不影响）</span>
+            <span class="modal-desc">实际分配（同平台排他；不同平台互不影响）</span>
             <button id="pool-recheck-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>重新探测并分配</button>
           </div>
           ${
@@ -4575,7 +4579,7 @@ function renderAccountRowHtml(
   // 不退回迷你行，这样每张卡形状一致，明细同步到后直接补全，不跳变。
   // Today 用量来自探针调 api.todayai.cn/v1/pricing/status：有真实额度数据时显示额度区，
   // 还没拿到数据时不渲染（避免一直显示“正在同步额度…”）；Cookie 只在详情抽屉/账号设置里看。
-  const hasQuotaSection = acc.providerId !== "today" || acc.quotaText != null || acc.quotaDetail != null;
+  const hasQuotaSection = (acc.providerId !== "today" && acc.providerId !== "gemini") || acc.quotaText != null || acc.quotaDetail != null;
   let cardBodyHtml = "";
   if (!isLoggedOut && !hasPageError && acc.quotaDetail) {
     cardBodyHtml = renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted);
@@ -4652,7 +4656,7 @@ function renderAccountRowHtml(
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(acc.alias)}">${escapeHtml(acc.alias)}</span>
             ${proxyBadgeHtml}
-            ${(acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="已开启原生轻量单聊">轻量</span>` : ""}
+            ${(acc.providerId === "hark" || acc.providerId === "muse" || acc.providerId === "gemini") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="已开启原生轻量单聊">轻量</span>` : ""}
             ${shortcutHint}
             ${timezoneBadgeHtml}
             ${alertBadgeHtml}
@@ -5342,7 +5346,9 @@ function renderDownloadToast(): string {
 }
 
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
-  if (!acc || acc.authState !== "authenticated") return false;
+  if (!acc) return false;
+  if (acc.providerId === "gemini") return true;
+  if (acc.authState !== "authenticated") return false;
   return (
     (acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat)
   );
@@ -5475,7 +5481,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const draftKey = `${cfg.providerId}:${cfg.uuid}`;
   const draftVal = directDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
-  const supportsBinaryUpload = cfg.providerId === "hark" || cfg.providerId === "muse";
+  const supportsBinaryUpload =
+    cfg.providerId === "hark" || cfg.providerId === "muse" || cfg.providerId === "gemini";
   const hasBusyMsg = allMessages.some(
     (m) => m.status === "sending" || m.status === "streaming" || m.status === "queued"
   );
@@ -5646,7 +5653,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     : ' accept=".txt,.md,.markdown,.json,.yaml,.yml,.toml,.xml,.csv,.log,.ts,.tsx,.js,.jsx,.rs,.py,.go,.java,.kt,.swift,.c,.cpp,.h,.css,.scss,.html,.sql,.sh,.zsh,.env,.conf,.ini"';
   const attachTitle = supportsBinaryUpload
     ? "附加图片、文件或文本代码（最多 3 个，单文件 ≤ 8MB）"
-    : "附加文本或代码文件（最多 3 个，单文件 ≤ 60KB）";
+    : "附加文本、代码或文档文件（最多 3 个，文本 ≤ 60KB，文档 ≤ 8MB）";
   const inputPlaceholder = isMobile
     ? `给 ${cfg.displayName} 发消息…`
     : supportsBinaryUpload
@@ -5754,7 +5761,7 @@ function renderNativeDirectStageCard(
   const cookieInfo = formatCookieExpiry(acc, true);
   const effectiveProxy =
     acc.proxyPoolId || acc.proxyUrl ? accountProxySummary(state, acc) : "";
-  const authBadge = `<span class="direct-proto-pill ok">轻量协议模式</span>`;
+  const authBadge = `<span class="direct-proto-pill ok">${acc.providerId === "gemini" ? "Gemini 原生协议" : "轻量协议模式"}</span>`;
 
   const headerAvatarUrl = resolveStillAvatarUrl(acc);
   const headerAvatar = isVideoAvatarUrl(acc.customAvatarUrl)
@@ -5792,7 +5799,10 @@ function renderNativeDirectStageCard(
   ]
     .filter(Boolean)
     .join("");
-  const extraActions = `
+  const extraActions = acc.providerId === "gemini" ? `
+    <button id="direct-refresh-status-btn" class="btn" type="button" ${directStageBusy ? "disabled" : ""}>${directStageBusy ? "校验中..." : "刷新状态"}</button>
+    <button id="gemini-open-official-btn" class="btn" type="button">系统浏览器打开 Gemini</button>
+  ` : `
     <button id="direct-refresh-status-btn" class="btn" type="button" ${directStageBusy ? "disabled" : ""}>${directStageBusy ? "校验中..." : "刷新"}</button>
     <button id="direct-switch-webview-btn" class="btn" type="button" ${directStageBusy ? "disabled" : ""}>切回网页端</button>
   `;
@@ -5805,11 +5815,12 @@ function renderNativeDirectStageCard(
     badgeHtml: authBadge,
     subHtml,
     extraHeaderActionsHtml: extraActions,
-    emptyTitle: `${provider.shortName} 原生轻量单聊已就绪`,
-    emptyDesc:
-      "当前已关闭右侧网页视图以节省内存并避免跳转遮挡；涉及授权确认或复杂网页操作时，可随时点击右上角「切回网页端」。",
+    emptyTitle: acc.providerId === "gemini" ? "Gemini 原生协议单聊已就绪" : `${provider.shortName} 原生轻量单聊已就绪`,
+    emptyDesc: acc.providerId === "gemini"
+      ? "Gemini 为纯原生协议账号，不创建内置网页视图；登录与 Cookie 更新请走系统浏览器或账号设置。"
+      : "当前已关闭右侧网页视图以节省内存并避免跳转遮挡；涉及授权确认或复杂网页操作时，可随时点击右上角「切回网页端」。",
     isModal,
-    canSwitchWebView: true,
+    canSwitchWebView: acc.providerId !== "gemini",
   });
 }
 
@@ -5982,13 +5993,13 @@ function renderDesktopDetailDrawer(
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">复制 Cookie</button>`
               : ""
           }
-          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">刷新账号页面</button>
+          ${acc.providerId === "gemini" ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">刷新 Gemini 状态</button><button id="drawer-gemini-login-btn" class="wx-drawer-btn" data-gemini-login-uuid="${escapeHtml(acc.uuid)}" type="button">系统浏览器登录 / 更新 Cookie</button><button id="drawer-gemini-open-btn" class="wx-drawer-btn" type="button">系统浏览器打开 Gemini</button>` : `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">刷新账号页面</button>`}
           ${
             acc.providerId === "muse" && state.platform === "windows"
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-external-browser-uuid="${escapeHtml(acc.uuid)}" type="button">外部浏览器打开</button>`
               : ""
           }
-          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">清理会话并重登</button>
+          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${acc.providerId === "gemini" ? "清理 Gemini 登录态" : "清理会话并重登"}</button>
           <button class="wx-drawer-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">移除该账号</button>
         </div>
       </div>
@@ -6157,6 +6168,52 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
     }
   }
 
+  if (provider.id === "gemini" && state.activeAccount?.providerId === "gemini") {
+    const activeGemini = state.accounts.find(
+      (a) => a.providerId === "gemini" && a.uuid === state.activeAccount?.uuid
+    );
+    if (activeGemini) {
+      if (state.geminiBrowserWaitingUuid === activeGemini.uuid) {
+        return `
+          <main class="right-placeholder">
+            <div class="stage-card auth-stage-card" data-gemini-uuid="${escapeHtml(activeGemini.uuid)}">
+              <div><div class="stage-logo-tile">${renderProviderLogo(provider)}</div></div>
+              <div class="placeholder-title">正在等待系统浏览器完成 Gemini 登录…</div>
+              <div class="placeholder-desc">请在默认浏览器中登录 Google 并进入 Gemini；检测到新登录 Cookie 后会自动导入并校验。建议该账号使用独立代理出口。</div>
+              <div class="progress-track"><div class="progress-bar"></div></div>
+              ${geminiStageError ? `<div class="update-error-box" role="alert">${escapeHtml(geminiStageError)}</div>` : ""}
+              <div class="stage-actions">
+                <button id="gemini-cancel-waiting-btn" class="btn primary" type="button" ${geminiStageBusy ? "disabled" : ""}>取消等待</button>
+                <button id="gemini-reopen-browser-btn" class="btn" type="button" ${geminiStageBusy ? "disabled" : ""}>重新打开登录页</button>
+              </div>
+            </div>
+          </main>
+        `;
+      }
+      if (activeGemini.authState === "authenticated") {
+        return renderNativeDirectStageCard(state, provider, activeGemini, false);
+      }
+      return `
+        <main class="right-placeholder">
+          <div class="stage-card auth-stage-card" data-gemini-uuid="${escapeHtml(activeGemini.uuid)}">
+            <div><div class="stage-logo-tile">${renderProviderLogo(provider)}</div></div>
+            <div class="placeholder-title">登录 Gemini</div>
+            <div class="placeholder-desc">Gemini 为纯原生协议账号，不在应用内打开 Google 登录页。请在系统浏览器登录后自动捕获 Cookie，或手动粘贴包含 __Secure-1PSID 的 Cookie。建议使用独立代理出口。</div>
+            ${geminiStageError ? `<div class="update-error-box" role="alert">${escapeHtml(geminiStageError)}</div>` : ""}
+            <div class="stage-actions">
+              <button id="gemini-start-login-btn" class="btn primary" type="button" ${geminiStageBusy ? "disabled" : ""}>在外部浏览器登录 Gemini</button>
+            </div>
+            <label class="modal-desc" for="gemini-cookie-import-input">手动粘贴 Cookie（Header / Netscape / JSON）</label>
+            <textarea id="gemini-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="4" placeholder="粘贴 Cookie 请求头、Netscape cookies.txt 或浏览器导出的 JSON 数组..." ${geminiStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
+            <div class="stage-actions">
+              <button id="gemini-import-cookie-btn" class="btn" type="button" ${geminiStageBusy ? "disabled" : ""}>${geminiStageBusy ? "处理中..." : "导入并校验 Cookie"}</button>
+            </div>
+          </div>
+        </main>
+      `;
+    }
+  }
+
   if (
     (provider.id === "hark" || provider.id === "muse") &&
     state.activeAccount?.providerId === provider.id
@@ -6259,6 +6316,8 @@ const ALL_MENTION_KEYWORDS = ["全体成员", "所有人", "全体", "all"];
 function memberProviderTag(providerId: string): string {
   if (providerId === "muse") return "Muse";
   if (providerId === "hark") return "Hark";
+  if (providerId === "gemini") return "Gemini";
+  if (providerId === "today") return "Today";
   if (providerId === "api") return "API";
   if (providerId === "cli") return "CLI";
   return providerId;
@@ -6703,7 +6762,7 @@ function formatGroupAttachmentWarning(
     }
   }
 
-  const parts = ["附件只真送给 Muse / Hark 协议成员，协议失败时该成员整回合报错、不降级纯文字"];
+  const parts = ["附件只真送给 Muse / Hark / Gemini 协议成员，协议失败时该成员整回合报错、不降级纯文字"];
   if (textOnly.length > 0) parts.push(`收不到附件（只看文字）：${textOnly.join("、")}`);
   if (protocolOff.length > 0) parts.push(`协议未开将报错：${protocolOff.join("、")}`);
   if (workflowMode === "a2a_relay") parts.push("A2A 接力跳不重传附件，只在提示词里说明");
@@ -6856,7 +6915,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="stage-card">
           <div class="stage-logo-tile group-stage-icon">${ICON_GROUP}</div>
           <div class="placeholder-title">创建你的跨服务 AI 群聊</div>
-          <div class="placeholder-desc">支持 Muse / Hark / Today 网页账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流与 A2A 接力。Muse / Hark 成员在账号主聊天里回复。</div>
+          <div class="placeholder-desc">支持 Muse / Hark / Gemini / Today 账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流与 A2A 接力。Muse / Hark 成员在账号主聊天里回复，Gemini 使用原生协议线程。</div>
           <div class="stage-card-actions">
             <button id="stage-create-group-btn" class="btn primary" type="button">+ 创建群聊</button>
           </div>
@@ -6868,6 +6927,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "parallel";
   const maxRelayHops = activeGroup.maxRelayHops ?? 2;
   const draftVal = groupDrafts[activeGroup.id] ?? "";
+  const groupRelayActive = activeGroup.messages.some(
+    (m) =>
+      m.role === "assistant" &&
+      (m.status === "queued" ||
+        m.status === "sending" ||
+        m.status === "streaming" ||
+        m.status === "waiting_approval")
+  );
   const selectedTargets = (groupTargets[activeGroup.id] ?? []).filter((t) =>
     activeGroup.members.some((m) => sameAccountKey(m, t))
   );
@@ -7277,7 +7344,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">A2A接力</button>
           </div>
           <div class="workflow-hops-group">
-            <button id="group-mutual-view-btn" class="workflow-hop-btn ${activeGroup.mutualViewEnabled !== false ? "active" : ""}" type="button" title="开启时，成员每轮会收到此前提问与他人回复的摘录（Muse / Hark 只补没看过的，Today / API / CLI 每轮带最近几条）；本轮同时生成的回复互相看不到。引用内容与评审前稿、A2A 触发消息不受此开关影响">成员互看</button>
+            <button id="group-mutual-view-btn" class="workflow-hop-btn ${activeGroup.mutualViewEnabled !== false ? "active" : ""}" type="button" title="开启时，成员每轮会收到此前提问与他人回复的摘录（Muse / Hark / Gemini 只补没看过的，Today / API / CLI 每轮带最近几条）；本轮同时生成的回复互相看不到。引用内容与评审前稿、A2A 触发消息不受此开关影响">成员互看</button>
           </div>
           ${workflowMode === "a2a_relay" ? `
             <div class="workflow-hops-group">
@@ -7357,7 +7424,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div class="group-input-row">
-            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="附加文件（最多 3 个，单文件 ≤ 8MB；只真送给 Muse / Hark 协议成员）" ${groupSending ? "disabled" : ""}>+</button>
+            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="附加文件（最多 3 个，单文件 ≤ 8MB；只真送给 Muse / Hark / Gemini 协议成员）" ${groupSending ? "disabled" : ""}>+</button>
             <textarea
               id="group-chat-input"
               class="group-chat-input"
@@ -7365,6 +7432,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               maxlength="4000"
               placeholder="${isMobilePlatform(state.platform) ? "输入消息，@ 可点名成员…" : "输入消息，输入 @ 可唤起成员点名（Enter 发送，Shift+Enter 换行）"}"
             >${escapeHtml(draftVal)}</textarea>
+            ${groupRelayActive ? `<button id="group-stop-btn" class="btn danger-outline group-send-btn" type="button" title="停止接力/评审后续棒与自动换号；在途请求可能仍在服务端完成，不会重发">停止</button>` : ""}
             <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? "发送中…" : "发送"}</button>
           </div>
         </div>
@@ -8872,6 +8940,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void submitGroupMessage();
   });
 
+  document.querySelector("#group-stop-btn")?.addEventListener("click", async () => {
+    if (!state.activeGroupId) return;
+    await callCommand("stop_group_relay", { groupId: state.activeGroupId });
+  });
+
   document.querySelector("#theme-toggle-btn")?.addEventListener("click", () => {
     cycleThemeMode();
   });
@@ -10100,16 +10173,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     const appendDirectFiles = async (files: FileList | File[] | null) => {
       if (!files || files.length === 0) return;
-      const canBinary = activeDirectPid === "hark" || activeDirectPid === "muse";
-      const maxSize = canBinary ? 8 * 1024 * 1024 : 60 * 1024;
+      const canBinary =
+        activeDirectPid === "hark" || activeDirectPid === "muse" || activeDirectPid === "gemini";
+      // 文档类附件（docx/xlsx/pdf 等）后端会提取文本，非二进制成员
+      // 也可附 8MB 以内文档；纯文本仍走 60KB 文本通道。
+      const isDocFile = (name: string) =>
+        /\.(docx?|xlsx?|xlsb|ods|pdf|csv|tsv)$/i.test(name || "");
+      const maxSizeFor = (file: File) =>
+        canBinary || isDocFile(file.name) ? 8 * 1024 * 1024 : 60 * 1024;
       const current = directAttachedFiles[activeDraftKey] ?? [];
       for (const file of Array.from(files)) {
         if (current.length >= 3) {
           directStageError = "单次最多附加 3 个文件";
           break;
         }
-        if (file.size > maxSize) {
-          directStageError = `文件「${file.name}」超过 ${canBinary ? "8MB" : "60KB"} 限制`;
+        if (file.size > maxSizeFor(file)) {
+          directStageError = `文件「${file.name}」超过 ${maxSizeFor(file) > 60 * 1024 ? "8MB" : "60KB"} 限制`;
           continue;
         }
         const mime = (file.type || "application/octet-stream").trim();
@@ -10140,8 +10219,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               continue;
             }
           }
-          if (!canBinary) {
-            directStageError = `「${file.name}」为二进制文件，当前仅支持代码/文本附件`;
+          if (!canBinary && !isDocFile(file.name)) {
+            directStageError = `「${file.name}」为二进制文件，当前仅支持代码/文本/文档附件`;
             continue;
           }
           const { base64 } = await readFileBase64(file);
@@ -10401,6 +10480,88 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
   }
+
+  const activeGeminiUuid =
+    provider.id === "gemini" && state.activeAccount?.providerId === "gemini"
+      ? state.activeAccount.uuid
+      : null;
+  const runGeminiStageAction = async (fn: () => Promise<void>) => {
+    if (geminiStageBusy) return;
+    geminiStageBusy = true;
+    geminiStageError = "";
+    rerenderPreservingScroll();
+    try {
+      await fn();
+    } catch (err) {
+      geminiStageError = String(err);
+    } finally {
+      geminiStageBusy = false;
+      rerenderPreservingScroll();
+    }
+  };
+  if (activeGeminiUuid) {
+    document.querySelector("#gemini-start-login-btn")?.addEventListener("click", () => {
+      void runGeminiStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("start_gemini_browser_login", {
+          uuid: activeGeminiUuid,
+        });
+      });
+    });
+    document.querySelector("#gemini-reopen-browser-btn")?.addEventListener("click", () => {
+      void runGeminiStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("reopen_gemini_browser_login", {
+          uuid: activeGeminiUuid,
+        });
+      });
+    });
+    document.querySelector("#gemini-cancel-waiting-btn")?.addEventListener("click", () => {
+      void runGeminiStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("cancel_gemini_browser_waiting", {
+          uuid: activeGeminiUuid,
+        });
+      });
+    });
+    document
+      .querySelector<HTMLTextAreaElement>("#gemini-cookie-import-input")
+      ?.addEventListener("input", (ev) => {
+        geminiCookieDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+        if (geminiStageError) {
+          geminiStageError = "";
+          document.querySelector(".auth-stage-card .update-error-box")?.remove();
+        }
+      });
+    document.querySelector("#gemini-import-cookie-btn")?.addEventListener("click", () => {
+      const raw = geminiCookieDraft.trim();
+      if (!raw) {
+        geminiStageError = "请先粘贴要导入的 Gemini Cookie 内容";
+        rerenderPreservingScroll();
+        return;
+      }
+      void runGeminiStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
+          providerId: "gemini",
+          uuid: activeGeminiUuid,
+          rawCookies: raw,
+        });
+        geminiCookieDraft = "";
+      });
+    });
+  }
+  document.querySelectorAll<HTMLButtonElement>("[data-gemini-login-uuid]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const uuid = btn.dataset.geminiLoginUuid;
+      if (!uuid) return;
+      void runGeminiStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("start_gemini_browser_login", { uuid });
+      });
+    });
+  });
+  document.querySelector("#gemini-open-official-btn")?.addEventListener("click", async () => {
+    await callCommand("open_official_site", { providerId: "gemini" });
+  });
+  document.querySelector("#drawer-gemini-open-btn")?.addEventListener("click", async () => {
+    await callCommand("open_official_site", { providerId: "gemini" });
+  });
 
   document.querySelector("#dismiss-notice-btn")?.addEventListener("click", async () => {
     await callCommand("dismiss_notice");

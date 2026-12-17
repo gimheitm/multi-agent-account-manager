@@ -501,10 +501,22 @@ fn extract_hark_pending_approval_inner(
             if let Some(choices) = req_obj.get("choices").and_then(|v| v.as_array()) {
               for ch in choices {
                 if let Some(s) = ch.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                  let low = s.to_ascii_lowercase();
+                  let destructive = low.contains("deny")
+                    || low.contains("reject")
+                    || low.contains("decline")
+                    || low.contains("block")
+                    || low.contains("cancel")
+                    || low.contains("never")
+                    || s.contains("拒绝")
+                    || s.contains("不允许")
+                    || s.contains("不批准")
+                    || s.contains("禁止")
+                    || s.contains("取消");
                   options.push(DirectApprovalOption {
                     label: s.to_string(),
                     decision: s.to_string(),
-                    destructive: false,
+                    destructive,
                   });
                 }
               }
@@ -763,14 +775,26 @@ fn apply_hark_frame_val_with_ctx(
                   .get("requestId")
                   .or_else(|| p.get("fields").and_then(|f| f.get("requestId")))
                   .and_then(|v| v.as_str());
-                messages.retain(|_, m| {
+                // 审批已解决/取消：只清 pending_approval，保留已生成正文；
+                // 仅空正文的审批占位消息才整条删除（上游 v0.9.0）。
+                let mut to_remove = Vec::new();
+                for (k, m) in messages.iter_mut() {
                   let Some(ref pa) = m.pending_approval else {
-                    return true;
+                    continue;
                   };
                   let match_req = rid.is_some_and(|r| pa.approval_id == r);
                   let match_disp = did.is_some_and(|d| pa.dispatch_id.as_deref() == Some(d));
-                  !(match_req || match_disp)
-                });
+                  if match_req || match_disp {
+                    if k.starts_with("hark-approval-") && m.content.trim().is_empty() {
+                      to_remove.push(k.clone());
+                    } else {
+                      m.pending_approval = None;
+                    }
+                  }
+                }
+                for k in to_remove {
+                  messages.remove(&k);
+                }
               }
             }
           }
@@ -1547,7 +1571,9 @@ pub async fn resolve_approval_and_resume(
   if status == 401 || status == 403 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
-  if !resp.status().is_success() {
+  // 404/409/410 = 审批已被服务端处理/取消，按已解决继续轮询，
+  // 不能回退网页重发（上游 v0.9.0）。
+  if !resp.status().is_success() && !matches!(status, 404 | 409 | 410) {
     let snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
     return ProtocolOutcome::from_send_error(
       ProtocolSendError {

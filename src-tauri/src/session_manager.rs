@@ -208,7 +208,7 @@ const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
       // 不改 prototype.send，避免无收益地站在审批/聊天推送路径上。
       // 诊断开启后刷新账号页，本脚本会带着 true 重新安装。
       const captureHost = (location.hostname || '').toLowerCase();
-      const skipCaptureWs = (captureHost === 'muse.ai' || captureHost.endsWith('.muse.ai'))
+      const skipCaptureWs = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com'].some((d) => captureHost === d || captureHost.endsWith('.' + d))
         && window.__maamProtoCapture !== true;
       if (!skipCaptureWs && typeof window.WebSocket === 'function') {
         const PrevWS = window.WebSocket;
@@ -1751,7 +1751,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         };
       }
       const OrigWS = window.WebSocket;
-      const skipWsHook = initHost === 'muse.ai' || initHost.endsWith('.muse.ai');
+      const skipWsHook = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com'].some((d) => initHost === d || initHost.endsWith('.' + d));
       if (!skipWsHook && typeof OrigWS === 'function') {
         window.WebSocket = new Proxy(OrigWS, {
           construct(target, args, newTarget) {
@@ -1850,31 +1850,51 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           target.button.click();
           return true;
         };
+        // Lazy observation（上游 v0.9.0 节流骨架）：auto-approve 关闭时
+        // 不装 MutationObserver、不跑 interval，DOM 变更零唤醒；开启时
+        // 才观察，interval 1200→2000ms，debounce 250→350ms，页面 hidden
+        // 且无群聊 job 时跳过 interval 扫描。findApprovalTarget/正则/
+        // 单目标点击/obs 钩子保持 hybrid 原语义不变。
         let approveTimer = null;
+        let approveObserver = null;
+        let approveInterval = null;
         const scheduleAutoApproveScan = () => {
           if (window.__maamAutoApprove !== true || approveTimer) return;
           approveTimer = setTimeout(() => {
             approveTimer = null;
             window.__maamScanAutoApprove();
-          }, 250);
+          }, 350);
         };
-        const startObserver = () => {
-          try {
-            if (!document.documentElement) return;
-            const obs = new MutationObserver(() => scheduleAutoApproveScan());
-            obs.observe(document.documentElement, { childList: true, subtree: true });
-          } catch (_) {}
+        window.__maamSyncAutoApproveWatcher = () => {
+          const enabled = window.__maamAutoApprove === true;
+          if (!enabled) {
+            if (approveObserver) { try { approveObserver.disconnect(); } catch (_) {} approveObserver = null; }
+            if (approveInterval) { clearInterval(approveInterval); approveInterval = null; }
+            if (approveTimer) { clearTimeout(approveTimer); approveTimer = null; }
+            return;
+          }
+          if (!approveObserver && document.documentElement) {
+            try {
+              approveObserver = new MutationObserver(() => scheduleAutoApproveScan());
+              approveObserver.observe(document.documentElement, { childList: true, subtree: true });
+            } catch (_) { approveObserver = null; }
+          }
+          if (!approveInterval) {
+            approveInterval = setInterval(() => {
+              if (window.__maamAutoApprove !== true) return;
+              if (document.hidden) {
+                const jobs = window.__maamGroupJobs || {};
+                if (Object.keys(jobs).length === 0) return;
+              }
+              window.__maamScanAutoApprove();
+            }, 2000);
+          }
         };
         if (document.documentElement) {
-          startObserver();
+          window.__maamSyncAutoApproveWatcher();
         } else {
-          document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+          document.addEventListener('DOMContentLoaded', () => window.__maamSyncAutoApproveWatcher(), { once: true });
         }
-        setInterval(() => {
-          if (window.__maamAutoApprove === true) {
-            window.__maamScanAutoApprove();
-          }
-        }, 1200);
       }
     }
     const capture = (el) => {
@@ -5171,6 +5191,8 @@ pub struct ManagerSnapshot {
   pub proxy_pool_nodes: Vec<ProxyPoolNodeView>,
   pub account_errors: Vec<AccountPageError>,
   pub hark_browser_waiting_uuid: Option<String>,
+  #[serde(default)]
+  pub gemini_browser_waiting_uuid: Option<String>,
   pub official_relay_url: Option<String>,
   #[serde(default)]
   pub protocol_capture_enabled: bool,
@@ -5935,6 +5957,7 @@ struct InnerState {
   cookie_identity_hints: HashMap<AccountKey, String>,
   pending_external_auth: Option<PendingExternalAuth>,
   hark_browser_waiting_uuid: Option<String>,
+  gemini_browser_waiting_uuid: Option<String>,
   notice: Option<String>,
   modal_active: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -6125,6 +6148,24 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     .any(|t| contains_ascii_word_phrase(&lower, t))
 }
 
+/// 否定选项文本判定（上游 v0.9.0 negation matching）：自动审批绝不能
+/// 选中 deny/reject/拒绝类选项，哪怕 decision 以 allow/approve 开头
+/// （如 "allow_never"）或 label 与 decision 不一致。
+fn is_negative_approval_text(text: &str) -> bool {
+  let low = text.trim().to_ascii_lowercase();
+  low.contains("deny")
+    || low.contains("reject")
+    || low.contains("decline")
+    || low.contains("block")
+    || low.contains("cancel")
+    || low.contains("never")
+    || text.contains("拒绝")
+    || text.contains("不允许")
+    || text.contains("不批准")
+    || text.contains("禁止")
+    || text.contains("取消")
+}
+
 fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
@@ -6159,6 +6200,9 @@ fn pick_protocol_auto_approve_decision(
       if o.destructive {
         return false;
       }
+      if is_negative_approval_text(&o.decision) || is_negative_approval_text(&o.label) {
+        return false;
+      }
       let low = o.decision.trim().to_ascii_lowercase();
       low.starts_with("allow") || low.starts_with("approve")
     }) {
@@ -6174,7 +6218,11 @@ fn pick_protocol_auto_approve_decision(
       if let Some(opt) = approval
         .options
         .iter()
-        .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
+        .find(|o| {
+          !o.destructive
+            && !is_negative_approval_text(&o.label)
+            && o.decision.trim().eq_ignore_ascii_case(target)
+        })
       {
         return Some(opt.decision.clone());
       }
@@ -6388,9 +6436,17 @@ pub struct SessionManager {
   #[cfg(desktop)]
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
   #[cfg(desktop)]
+  gemini_login_cancels:
+    std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+  #[cfg(desktop)]
   browser_bridge: Arc<crate::browser_bridge::BrowserBridgeRuntime>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
+  /// 群聊停止版本（stop_group_relay，上游 v0.9.0 适配）：发送时捕获
+  /// 当前版本，停止时 +1；旧版本链在接力/评审下一棒/failover 前
+  /// 自行结束。在途协议/网页请求不中断（服务端可能仍完成），状态
+  /// 由终态守卫定版，不重发。
+  group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
   /// WebDAV 同步全局互斥：手动/自动推拉全程持有，防本机并发互相覆盖。
   webdav_sync_lock: Mutex<()>,
   /// 已推送（或已拉取合并）对应的落盘代次，watcher 只推更新的代次，防拉取回环。
@@ -6472,11 +6528,14 @@ impl SessionManager {
       #[cfg(desktop)]
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
       #[cfg(desktop)]
+      gemini_login_cancels: std::sync::Mutex::new(HashMap::new()),
+      #[cfg(desktop)]
       browser_bridge: crate::browser_bridge::BrowserBridgeRuntime::new(
         app_data_dir.clone(),
         initial_bridge_cfg,
       ),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
+      group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       webdav_sync_lock: Mutex::new(()),
       webdav_synced_generation: AtomicU64::new(
         crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst),
@@ -6510,6 +6569,7 @@ impl SessionManager {
         cookie_identity_hints: HashMap::new(),
         pending_external_auth: None,
         hark_browser_waiting_uuid: None,
+        gemini_browser_waiting_uuid: None,
         notice: loaded.startup_notice,
         modal_active: false,
         desktop_drawer_open: false,
@@ -6666,6 +6726,7 @@ impl SessionManager {
         .collect(),
       account_errors,
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
+      gemini_browser_waiting_uuid: locked.gemini_browser_waiting_uuid.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
       group_attachment_local_ids: {
@@ -7313,6 +7374,19 @@ impl SessionManager {
         loop {
           interval.tick().await;
           mgr.recheck_proxy_health(&app_clone, false).await;
+        }
+      });
+    }
+
+    #[cfg(desktop)]
+    {
+      let mgr_gemini = Arc::clone(self);
+      let app_gemini = app.clone();
+      tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(tokio::time::Duration::from_secs(20)).await;
+        loop {
+          mgr_gemini.run_gemini_keepalive_tick(&app_gemini).await;
+          tokio::time::sleep(tokio::time::Duration::from_secs(540)).await;
         }
       });
     }
@@ -8230,7 +8304,7 @@ impl SessionManager {
         auth_state: initial_auth,
         cookie_expires_at_ms: None,
         cookie_session_only: false,
-        lightweight_chat: false,
+        lightweight_chat: provider_id.is_gemini(),
         auth_updated_at_ms: 0,
       });
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
@@ -8272,10 +8346,29 @@ impl SessionManager {
       #[cfg(not(desktop))]
       let _ = win_cold_summary;
 
-      let _ = self.switch_account_internal(app, created_key, false).await?;
+      let is_gemini = created_key.provider_id.is_gemini();
+      let _ = self.switch_account_internal(app, created_key.clone(), false).await?;
+      if is_gemini {
+        let _ = self
+          .refresh_lightweight_account_status(app, created_key.clone(), false)
+          .await;
+      }
       let snap = {
         let mut locked = self.inner.lock().await;
-        locked.notice = Some("已通过 Cookie 添加一个账号".to_string());
+        locked.notice = Some(if is_gemini {
+          let authed = locked.store.accounts.iter().any(|a| {
+            a.provider_id == created_key.provider_id
+              && a.uuid == created_key.uuid
+              && a.auth_state == AuthState::Authenticated
+          });
+          if authed {
+            "已通过 Cookie 添加 Gemini 账号并完成会话校验".to_string()
+          } else {
+            "Gemini Cookie 已导入，但会话校验未通过；请确认代理可用、Cookie 含 __Secure-1PSID 后刷新或重新导入".to_string()
+          }
+        } else {
+          "已通过 Cookie 添加一个账号".to_string()
+        });
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);
@@ -8834,7 +8927,7 @@ impl SessionManager {
     for raw in raw_provider_ids {
       let pid = ProviderId::parse(raw).ok_or_else(|| "无效的服务标识".to_string())?;
       if !pid.is_builtin() {
-        return Err("代理池测速只支持 Muse / Hark / Today".to_string());
+        return Err("代理池测速只支持 Muse / Hark / Gemini / Today".to_string());
       }
       if !requested.contains(&pid) {
         requested.push(pid);
@@ -9761,13 +9854,84 @@ impl SessionManager {
     )?;
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
 
+    if provider_id.is_gemini() {
+      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
+    }
     let win_cold_summary = self
       .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs)
       .await?;
     self.invalidate_windows_protocol_cookie_cache(&key);
+    if provider_id.is_gemini() {
+      #[cfg(desktop)]
+      self.clear_pending_gemini_login(&uuid);
+      {
+        let mut locked = self.inner.lock().await;
+        if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.gemini_browser_waiting_uuid = None;
+        }
+        locked.account_page_errors.remove(&key);
+        locked.account_page_error_summaries.remove(&key);
+        #[cfg(desktop)]
+        {
+          locked.prewarm_failed.remove(&key);
+          locked.cookie_checked_at.remove(&key);
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+          }
+        }
+        if let Some(target) = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        {
+          target.lightweight_chat = true;
+          target.auth_state = AuthState::Unknown;
+          target.auth_updated_at_ms = now_ms();
+          target.cookie_expires_at_ms = None;
+          target.cookie_session_only = false;
+        }
+        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        #[cfg(desktop)]
+        Self::apply_desktop_layout_locked(app, &locked);
+      }
+      let _ = win_cold_summary;
+      let _snap = self
+        .refresh_lightweight_account_status(app, key.clone(), true)
+        .await?;
+      let authed = {
+        let locked = self.inner.lock().await;
+        locked.store.accounts.iter().any(|a| {
+          a.provider_id == key.provider_id
+            && a.uuid == key.uuid
+            && a.auth_state == AuthState::Authenticated
+        })
+      };
+      if !authed {
+        return Err(
+          "Gemini Cookie 已导入，但会话校验未通过；请确认代理可用、Cookie 含 __Secure-1PSID 后刷新或重新导入"
+            .to_string(),
+        );
+      }
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some("已导入 Gemini Cookie 并完成会话校验".to_string());
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
+    }
     #[cfg(desktop)]
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
+    }
+    if provider_id.is_gemini() {
+      self.clear_pending_gemini_login(&uuid);
+      let profile_dir = {
+        let locked = self.inner.lock().await;
+        locked.app_data_dir.join("profiles").join(&uuid)
+      };
+      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
     }
 
     #[cfg(desktop)]
@@ -9881,6 +10045,14 @@ impl SessionManager {
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
     }
+    if provider_id.is_gemini() {
+      self.clear_pending_gemini_login(&uuid);
+      let profile_dir = {
+        let locked = self.inner.lock().await;
+        locked.app_data_dir.join("profiles").join(&uuid)
+      };
+      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
+    }
     let closed_desktop_view = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -9921,6 +10093,9 @@ impl SessionManager {
       locked.cookie_identity_hints.remove(&key);
       if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.hark_browser_waiting_uuid = None;
+      }
+      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.gemini_browser_waiting_uuid = None;
       }
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());
@@ -10323,6 +10498,283 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn clear_pending_gemini_login(&self, uuid: &str) {
+    if let Ok(mut cancels) = self.gemini_login_cancels.lock() {
+      if let Some(tx) = cancels.remove(uuid) {
+        let _ = tx.send(());
+      }
+    }
+  }
+
+  #[cfg(not(desktop))]
+  fn clear_pending_gemini_login(&self, _uuid: &str) {}
+
+  pub async fn start_gemini_browser_login(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, uuid);
+      return Err("当前平台不支持系统浏览器 Gemini 登录".to_string());
+    }
+    #[cfg(desktop)]
+    {
+      let key = AccountKey {
+        provider_id: ProviderId::gemini(),
+        uuid: uuid.clone(),
+      };
+      {
+        let locked = self.inner.lock().await;
+        if !locked.conflicts.is_empty() {
+          return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
+        }
+        if locked.store.pending_cleanup.contains(&key) {
+          return Err("该账号正在清理缓存，请稍后再试".to_string());
+        }
+        let acc = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id.is_gemini() && a.uuid == uuid)
+          .ok_or_else(|| "未找到对应的 Gemini 账号".to_string())?;
+        // 代理解析失败必须 fail-closed，不能让登录校验静默直连。
+        let _ = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+      }
+      self.clear_pending_gemini_login(&uuid);
+      let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+      if let Ok(mut cancels) = self.gemini_login_cancels.lock() {
+        cancels.insert(uuid.clone(), cancel_tx);
+      }
+      let mut monitor =
+        crate::protocol_gemini::desktop_browser_login::SystemBrowserLoginMonitor::capture_baseline()
+          .await;
+      if !monitor.has_monitorable_browsers() {
+        self.clear_pending_gemini_login(&uuid);
+        return Err(
+          "未找到可监测的系统浏览器资料；请在外部浏览器登录 Gemini 后手动粘贴 Cookie".to_string(),
+        );
+      }
+      {
+        let mut locked = self.inner.lock().await;
+        locked.selected_provider_id = ProviderId::gemini();
+        locked.gemini_browser_waiting_uuid = Some(uuid.clone());
+        locked.notice = Some(
+          "已打开系统浏览器登录 Gemini；登录完成后将自动捕获并校验 Cookie".to_string(),
+        );
+        Self::apply_desktop_layout_locked(app, &locked);
+        let snap = Self::snapshot_from_locked(&locked);
+        drop(locked);
+        self.emit_snapshot(app, &snap);
+      }
+      let open_url =
+        crate::protocol_gemini::desktop_browser_login::GEMINI_BROWSER_LOGIN_URL.to_string();
+      let open_res = tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
+        .await
+        .map_err(|e| format!("拉起系统浏览器失败: {e}"))
+        .and_then(|r| r);
+      if let Err(err) = open_res {
+        self.clear_pending_gemini_login(&uuid);
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+            locked.gemini_browser_waiting_uuid = None;
+          }
+          locked.notice = Some(err.clone());
+          Self::apply_desktop_layout_locked(app, &locked);
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+        return Err(err);
+      }
+
+      let mgr = Arc::clone(self);
+      let app_task = app.clone();
+      let uuid_task = uuid.clone();
+      tauri::async_runtime::spawn(async move {
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(600);
+        let mut psidts_wait_until: Option<tokio::time::Instant> = None;
+        let result: Result<(), String> = async {
+          loop {
+            if tokio::time::Instant::now() >= deadline {
+              return Err("等待 Gemini 系统浏览器登录超过 10 分钟，请重试或手动粘贴 Cookie".to_string());
+            }
+            tokio::select! {
+              _ = &mut cancel_rx => return Err("__cancelled__".to_string()),
+              _ = tokio::time::sleep(tokio::time::Duration::from_millis(1200)) => {}
+            }
+            match monitor.poll().await {
+              Ok(Some(captured)) => {
+                if !crate::protocol_gemini::desktop_browser_login::cookies_json_has_psidts(
+                  &captured.cookies_json,
+                ) {
+                  let until = *psidts_wait_until.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + tokio::time::Duration::from_secs(8)
+                  });
+                  if tokio::time::Instant::now() < until {
+                    continue;
+                  }
+                }
+                let profile_dir = {
+                  let locked = mgr.inner.lock().await;
+                  locked.app_data_dir.join("profiles").join(&uuid_task)
+                };
+                if captured.auth_user.is_some() {
+                  crate::protocol_gemini::save_persisted_auth_user_for_psid(
+                    &profile_dir,
+                    &captured.psid,
+                    captured.auth_user,
+                  );
+                }
+                mgr
+                  .import_account_cookies(&app_task, "gemini", &uuid_task, &captured.cookies_json)
+                  .await?;
+                return Ok(());
+              }
+              Ok(None) => {}
+              Err(err) => return Err(err),
+            }
+          }
+        }
+        .await;
+        if let Ok(mut cancels) = mgr.gemini_login_cancels.lock() {
+          cancels.remove(&uuid_task);
+        }
+        match result {
+          Ok(()) => {
+            platform::focus_main_window(&app_task);
+          }
+          Err(err) if err == "__cancelled__" => {}
+          Err(err) => {
+            let snap = {
+              let mut locked = mgr.inner.lock().await;
+              if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
+                locked.gemini_browser_waiting_uuid = None;
+              }
+              locked.notice = Some(err);
+              Self::apply_desktop_layout_locked(&app_task, &locked);
+              Self::snapshot_from_locked(&locked)
+            };
+            mgr.emit_snapshot(&app_task, &snap);
+            platform::focus_main_window(&app_task);
+          }
+        }
+      });
+      Ok(self.get_snapshot().await)
+    }
+  }
+
+  pub async fn reopen_gemini_browser_login(
+    &self,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    {
+      let locked = self.inner.lock().await;
+      if !locked
+        .store
+        .accounts
+        .iter()
+        .any(|a| a.provider_id.is_gemini() && a.uuid == uuid)
+      {
+        return Err("未找到对应的 Gemini 账号".to_string());
+      }
+    }
+    #[cfg(desktop)]
+    {
+      let url =
+        crate::protocol_gemini::desktop_browser_login::GEMINI_BROWSER_LOGIN_URL.to_string();
+      tokio::task::spawn_blocking(move || platform::open_external_browser(&url))
+        .await
+        .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
+    }
+    #[cfg(not(desktop))]
+    return Err("当前平台不支持系统浏览器 Gemini 登录".to_string());
+    #[cfg(desktop)]
+    Ok(self.get_snapshot().await)
+  }
+
+  pub async fn cancel_gemini_browser_waiting(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    self.clear_pending_gemini_login(&uuid);
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.gemini_browser_waiting_uuid = None;
+      }
+      locked.notice = None;
+      #[cfg(desktop)]
+      Self::apply_desktop_layout_locked(app, &locked);
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  #[cfg(desktop)]
+  async fn run_gemini_keepalive_tick(self: &Arc<Self>, app: &AppHandle) {
+    let targets: Vec<(AccountKey, PathBuf, Option<Url>)> = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .filter(|a| {
+          a.provider_id.is_gemini() && a.auth_state == AuthState::Authenticated
+        })
+        .filter_map(|acc| {
+          let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok()?;
+          Some((
+            AccountKey {
+              provider_id: acc.provider_id.clone(),
+              uuid: acc.uuid.clone(),
+            },
+            locked.app_data_dir.join("profiles").join(&acc.uuid),
+            proxy,
+          ))
+        })
+        .collect()
+    };
+    for (idx, (key, profile_dir, proxy_url)) in targets.into_iter().enumerate() {
+      if idx > 0 {
+        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+      }
+      if crate::protocol_gemini::is_keepalive_paused(&key.uuid) {
+        continue;
+      }
+      let cookie_header = self
+        .read_protocol_cookie_header_for_key(app, &key)
+        .await
+        .unwrap_or_default();
+      if !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header) {
+        continue;
+      }
+      let outcome = crate::protocol_gemini::keepalive_rotate_once(
+        &profile_dir,
+        &key.uuid,
+        proxy_url.as_ref(),
+        &cookie_header,
+      )
+      .await;
+      if let crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(msg) = outcome {
+        self.apply_logged_out_state(app, key.clone(), 0).await;
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.notice = Some(msg);
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+      }
+    }
+  }
+
+  #[cfg(desktop)]
   async fn handle_external_google_oauth(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -10409,8 +10861,10 @@ impl SessionManager {
   
   
   fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
-    acc.auth_state == AuthState::Authenticated
-      && ((acc.provider_id.is_hark() || acc.provider_id.is_muse()) && acc.lightweight_chat)
+    // Gemini 纯原生协议、无内置 WebView，未登录也占原生舞台（登录卡）。
+    acc.provider_id.is_gemini()
+      || (acc.auth_state == AuthState::Authenticated
+        && ((acc.provider_id.is_hark() || acc.provider_id.is_muse()) && acc.lightweight_chat))
   }
 
   async fn read_protocol_cookie_header_for_key(
@@ -10479,6 +10933,9 @@ impl SessionManager {
   }
 
   fn is_direct_thread_url(provider_id: &ProviderId, raw_url: &str) -> bool {
+    if provider_id.is_gemini() {
+      return raw_url.trim().starts_with("gemini://");
+    }
     let Ok(u) = Url::parse(raw_url.trim()) else {
       return false;
     };
@@ -10655,6 +11112,81 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
+    } else if key.provider_id.is_gemini() {
+      let profile_dir = {
+        let locked = self.inner.lock().await;
+        locked.app_data_dir.join("profiles").join(&key.uuid)
+      };
+      if !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header) {
+        self.apply_logged_out_state(app, key.clone(), 0).await;
+        let mut locked = self.inner.lock().await;
+        if emit_notice {
+          locked.notice = Some("Gemini 尚未登录，请在外部浏览器登录或粘贴 Cookie".to_string());
+        }
+        let snap = Self::snapshot_from_locked(&locked);
+        drop(locked);
+        self.emit_snapshot(app, &snap);
+        return Ok(snap);
+      }
+      match crate::protocol_gemini::resolve_session_info(
+        &profile_dir,
+        &key.uuid,
+        proxy_url.as_ref(),
+        &cookie_header,
+        true,
+      )
+      .await
+      {
+        crate::protocol_client::ProtocolOutcome::Ok(info) => {
+          let identity = info.email.clone().or(info.display_name.clone());
+          let _ = self
+            .apply_detected_metadata(
+              app,
+              key.clone(),
+              0,
+              identity,
+              None,
+              info.avatar_url.clone(),
+              None,
+              None,
+              None,
+            )
+            .await;
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some("已同步 Gemini 原生协议状态".to_string());
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+          self.apply_logged_out_state(app, key, 0).await;
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some(msg);
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(err)
+        | crate::protocol_client::ProtocolOutcome::SentUnconfirmed { reason: err, .. } => {
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some(err);
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+          Ok(self.get_snapshot().await)
+        }
+      }
     } else {
       Err("该服务暂不支持原生轻量状态同步".to_string())
     }
@@ -10669,8 +11201,11 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    if !provider_id.is_hark() && !provider_id.is_muse() {
-      return Err("仅 Hark 与 Muse 账号支持切换原生轻量单聊模式".to_string());
+    if provider_id.is_gemini() && !enabled {
+      return Err("Gemini 为纯原生协议账号，不能关闭原生模式".to_string());
+    }
+    if !provider_id.is_hark() && !provider_id.is_muse() && !provider_id.is_gemini() {
+      return Err("仅 Hark、Muse 与 Gemini 账号支持原生轻量单聊模式".to_string());
     }
     let key = AccountKey {
       provider_id: provider_id.clone(),
@@ -10838,13 +11373,21 @@ impl SessionManager {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_hark()
       && !provider_id.is_muse()
+      && !provider_id.is_gemini()
       && !provider_id.is_external()
     {
       return Err("该服务暂不支持原生协议单聊".to_string());
     }
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let content = raw_content.trim().chars().take(20000).collect::<String>();
-    let atts = attachments.unwrap_or_default();
+    let mut atts = attachments.unwrap_or_default();
+    // 文档附件预提取文本（doc_extract）：Gemini 内联、外部 API/CLI 拼
+    // prompt 用；Muse/Hark 照常真送文件本体。
+    for att in &mut atts {
+      if att.extracted_text.is_none() {
+        att.extracted_text = crate::doc_extract::extract_attachment_text(att);
+      }
+    }
     if atts.len() > 3 {
       return Err("单次最多附加 3 个文件".to_string());
     }
@@ -11067,7 +11610,27 @@ impl SessionManager {
           }
         });
 
-        let prompt_to_send = context_prompt.unwrap_or(content);
+        let mut prompt_to_send = context_prompt.unwrap_or(content);
+        // 外部 API/CLI 以前直接丢弃附件；文档类附件把提取文本拼进
+        // prompt（非文档二进制仍无法投递，文案明说）。
+        if !attachments.is_empty() {
+          if let Some(block) =
+            crate::doc_extract::format_extracted_documents_block(&attachments)
+          {
+            prompt_to_send = format!("{prompt_to_send}\n\n{block}");
+          }
+          let undelivered: Vec<&str> = attachments
+            .iter()
+            .filter(|a| a.extracted_text.as_deref().is_none_or(|t| t.trim().is_empty()))
+            .map(|a| a.name.as_str())
+            .collect();
+          if !undelivered.is_empty() {
+            prompt_to_send = format!(
+              "{prompt_to_send}\n\n（注：附件 {} 无法以文件形式发送，你没有看到其内容，请不要假装看过。）",
+              undelivered.join("、")
+            );
+          }
+        }
         let ext_res = tokio::select! {
           _ = &mut cancel_rx => None,
           res = async {
@@ -11252,6 +11815,22 @@ impl SessionManager {
               &cookie_header,
               prompt_to_send,
               &attachments,
+              Some(prog_tx.clone()),
+            )
+            .await
+          } else if key.provider_id.is_gemini() {
+            let profile_dir = {
+              let locked = mgr.inner.lock().await;
+              locked.app_data_dir.join("profiles").join(&key.uuid)
+            };
+            crate::protocol_gemini::send_and_stream_reply(
+              &profile_dir,
+              &key.uuid,
+              proxy_url.as_ref(),
+              &cookie_header,
+              &content,
+              &attachments,
+              bound_thread_url.as_deref(),
               Some(prog_tx.clone()),
             )
             .await
@@ -11473,6 +12052,7 @@ impl SessionManager {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_hark()
       && !provider_id.is_muse()
+      && !provider_id.is_gemini()
       && !provider_id.is_external()
     {
       return Err("该服务暂不支持原生协议单聊".to_string());
@@ -12414,6 +12994,14 @@ impl SessionManager {
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
     }
+    if provider_id.is_gemini() {
+      self.clear_pending_gemini_login(&uuid);
+      let profile_dir = {
+        let locked = self.inner.lock().await;
+        locked.app_data_dir.join("profiles").join(&uuid)
+      };
+      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
+    }
     let (was_active, closed_desktop_view) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -12447,6 +13035,9 @@ impl SessionManager {
       locked.cookie_identity_hints.remove(&key);
       if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.hark_browser_waiting_uuid = None;
+      }
+      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.gemini_browser_waiting_uuid = None;
       }
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());
@@ -12628,7 +13219,7 @@ impl SessionManager {
     #[cfg(desktop)]
     {
       let sync_js = format!(
-        "(() => {{ try {{ window.__maamAutoApprove = {}; window.__maamAccountHotkeys = {}; if (!window.__maamAccountHotkeys) window.__maamPendingHotkey = null; if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+        "(() => {{ try {{ window.__maamAutoApprove = {}; window.__maamAccountHotkeys = {}; if (!window.__maamAccountHotkeys) window.__maamPendingHotkey = null; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
         if next_auto_approve { "true" } else { "false" },
         if next_account_hotkeys { "true" } else { "false" }
       );
@@ -13412,7 +14003,7 @@ impl SessionManager {
           if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
             existing.avatar_url = incoming.avatar_url;
           }
-          if incoming.lightweight_chat {
+          if incoming.lightweight_chat || existing.provider_id.is_gemini() {
             existing.lightweight_chat = true;
           }
           if incoming.auth_updated_at_ms > existing.auth_updated_at_ms {
@@ -13452,6 +14043,9 @@ impl SessionManager {
             crate::proxy_pool::clear_home_node(&mut rec);
           }
           rec.timezone = tz_valid;
+          if rec.provider_id.is_gemini() {
+            rec.lightweight_chat = true;
+          }
           rec.auth_state = AuthState::Unknown;
           rec.cookie_expires_at_ms = None;
           rec.cookie_session_only = false;
@@ -13781,7 +14375,7 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
 
     for key in &refreshed_keys {
-      if key.provider_id.is_hark() || key.provider_id.is_muse() {
+      if key.provider_id.is_hark() || key.provider_id.is_muse() || key.provider_id.is_gemini() {
         let is_lightweight = {
           let locked = self.inner.lock().await;
           locked
@@ -14875,7 +15469,7 @@ impl SessionManager {
             .filter(|a| {
               a.auth_state == AuthState::Authenticated
                 && a.lightweight_chat
-                && (a.provider_id.is_hark() || a.provider_id.is_muse())
+                && (a.provider_id.is_hark() || a.provider_id.is_muse() || a.provider_id.is_gemini())
             })
             .map(|a| AccountKey {
               provider_id: a.provider_id.clone(),
@@ -14952,9 +15546,10 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       {
-        cfg!(mobile)
+        ((cfg!(mobile)
           && (key.provider_id.is_hark() || key.provider_id.is_muse())
-          && acc.lightweight_chat
+          && acc.lightweight_chat)
+          || key.provider_id.is_gemini())
           && acc.auth_state != AuthState::Authenticated
       } else {
         false
@@ -18423,7 +19018,7 @@ impl SessionManager {
 
   fn is_view_instance_valid(locked: &InnerState, key: &AccountKey, view_instance_id: u64) -> bool {
     if view_instance_id == 0
-      && (key.provider_id.is_hark() || key.provider_id.is_muse())
+      && (key.provider_id.is_hark() || key.provider_id.is_muse() || key.provider_id.is_gemini())
     {
       return true;
     }
@@ -19458,6 +20053,8 @@ impl SessionManager {
       "Muse"
     } else if provider_id.is_hark() {
       "Hark"
+    } else if provider_id.is_gemini() {
+      "Gemini"
     } else if provider_id.is_api() {
       "API"
     } else if provider_id.is_cli() {
@@ -20716,6 +21313,66 @@ impl SessionManager {
     Ok(combined)
   }
 
+  fn group_stop_version(&self, group_id: &str) -> u64 {
+    self
+      .group_stop_versions
+      .lock()
+      .map(|m| m.get(group_id).copied().unwrap_or(0))
+      .unwrap_or(0)
+  }
+
+  fn group_stop_requested(&self, group_id: &str, captured: u64) -> bool {
+    self.group_stop_version(group_id) != captured
+  }
+
+  /// 手动停止群聊接力：版本 +1 使旧链在下一检查点结束；活跃状态的
+  /// assistant 消息定版为 Error「已手动停止接力」并清 pending_approval。
+  /// 不中断在途请求、不重发；停止后新发的消息捕获新版本不受影响。
+  pub async fn stop_group_relay(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+  ) -> Result<ManagerSnapshot, String> {
+    {
+      let mut versions = self
+        .group_stop_versions
+        .lock()
+        .map_err(|_| "群聊停止状态异常".to_string())?;
+      let v = versions.entry(group_id.clone()).or_insert(0);
+      *v = v.wrapping_add(1);
+    }
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let g_idx = locked
+        .store
+        .group_chats
+        .iter()
+        .position(|g| g.id == group_id)
+        .ok_or_else(|| "未找到对应的群聊".to_string())?;
+      let now = now_ms();
+      for m in &mut locked.store.group_chats[g_idx].messages {
+        if m.role == "assistant"
+          && matches!(
+            m.status,
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::WaitingApproval
+          )
+        {
+          m.status = GroupReplyStatus::Error;
+          m.error = Some("已手动停止接力".to_string());
+          m.pending_approval = None;
+          m.updated_at_ms = now;
+        }
+      }
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
   pub async fn send_group_message(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -20898,6 +21555,7 @@ impl SessionManager {
       };
 
       self.emit_snapshot(app, &snap);
+      let stop_version = self.group_stop_version(&group_id);
 
       match workflow_mode {
         GroupWorkflowMode::Review if dispatch_jobs.len() >= 2 => {
@@ -20908,7 +21566,7 @@ impl SessionManager {
           let raw_content = trimmed.clone();
           tauri::async_runtime::spawn(async move {
             mgr
-              .run_group_review_pipeline(app_handle, gid, uid, raw_content, dispatch_jobs)
+              .run_group_review_pipeline(app_handle, gid, uid, raw_content, dispatch_jobs, stop_version)
               .await;
           });
         }
@@ -20939,6 +21597,7 @@ impl SessionManager {
                   raw_content,
                   0,
                   claims,
+                  stop_version,
                 )
                 .await;
             });
@@ -20970,6 +21629,7 @@ impl SessionManager {
                   0,
                   GroupAttachmentMode::Deliver,
                   auto_ch.as_ref(),
+                  stop_version,
                 )
                 .await;
             });
@@ -20995,7 +21655,11 @@ impl SessionManager {
     hop_depth: u8,
     attachment_mode: GroupAttachmentMode,
     auto_channel: Option<&ProviderId>,
+    stop_version: u64,
   ) -> Option<(AccountKey, String)> {
+    if self.group_stop_requested(group_id, stop_version) {
+      return None;
+    }
     let first_outcome = self
       .run_group_member_turn(
         app,
@@ -21108,6 +21772,9 @@ impl SessionManager {
     };
 
     if let Some((next_key, snap)) = failover_snap {
+      if self.group_stop_requested(group_id, stop_version) {
+        return None;
+      }
       self.emit_snapshot(app, &snap);
       if let GroupMemberTurnOutcome::Reply(reply) = self
         .run_group_member_turn(
@@ -21215,7 +21882,7 @@ impl SessionManager {
         // 重试带原附件（不看投递集合）；协议成员的本体不在本机就
         // 当场报错，不把消息打成排队再悄悄纯文字发。Today/API/CLI
         // 本来就只收文字，不受本体缺失拦。
-        if member_key.provider_id.is_muse() || member_key.provider_id.is_hark() {
+        if member_key.provider_id.is_muse() || member_key.provider_id.is_hark() || member_key.provider_id.is_gemini() {
           let missing: Vec<String> = original_attachments
             .iter()
             .filter(|a| !locked.group_attachment_local_ids.contains(&a.id))
@@ -21262,6 +21929,8 @@ impl SessionManager {
       let app_handle = app.clone();
       let gid = group_id.clone();
       let mid = msg_id.clone();
+      // 重试是用户新动作，捕获当前停止版本（旧停止不拦重试）。
+      let stop_version = self.group_stop_version(&group_id);
       tauri::async_runtime::spawn(async move {
         let _ = mgr
           .run_group_member_turn_with_failover(
@@ -21277,6 +21946,7 @@ impl SessionManager {
             hop_depth,
             GroupAttachmentMode::Deliver,
             auto_ch.as_ref(),
+            stop_version,
           )
           .await;
       });
@@ -21469,6 +22139,14 @@ impl SessionManager {
       let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
         return false;
       };
+      // 终态守卫：已手动停止的消息不被在途回合写回覆盖（重试走锁内
+      // 直写 Queued 并清 error，不经此函数，不受误伤）。
+      if m.status == GroupReplyStatus::Error
+        && m.error.as_deref() == Some("已手动停止接力")
+        && status != GroupReplyStatus::Error
+      {
+        return true;
+      }
       let mut changed = m.status != status;
       m.status = status;
       if let Some(content) = content_opt {
@@ -22433,13 +23111,29 @@ impl SessionManager {
         let names = crate::group_attachments::attachment_name_list(attachments);
         match attachment_mode {
           GroupAttachmentMode::Deliver
-            if member_key.provider_id.is_muse() || member_key.provider_id.is_hark() =>
+            if member_key.provider_id.is_muse()
+              || member_key.provider_id.is_hark()
+              || member_key.provider_id.is_gemini() =>
           {
             format!("我随这条消息附了文件：{names}。请结合文件内容回答。")
           }
-          GroupAttachmentMode::Deliver => format!(
-            "我这次还附了文件：{names}，但当前发送方式无法把文件本体发给你，你没有看到文件内容。请不要假装看过文件；只能依据下面文字回答，需要文件内容时直接说明。"
-          ),
+          GroupAttachmentMode::Deliver => {
+            // 非协议成员拿不到文件本体；文档类附件注入提取文本
+            // （doc_extract），其余仍明说没看到。
+            let direct = crate::group_attachments::load_upload_attachments(
+              &crate::group_attachments::media_cache_dir(&locked.app_data_dir),
+              attachments,
+            )
+            .unwrap_or_default();
+            match crate::doc_extract::format_extracted_documents_block(&direct) {
+              Some(block) => format!(
+                "我随这条消息附了文件：{names}。文件本体无法直接发送，以下是提取出的文档文本，请结合内容回答；未提取出文本的文件你没有看到，不要假装看过。\n\n{block}"
+              ),
+              None => format!(
+                "我这次还附了文件：{names}，但当前发送方式无法把文件本体发给你，你没有看到文件内容。请不要假装看过文件；只能依据下面文字回答，需要文件内容时直接说明。"
+              ),
+            }
+          }
           GroupAttachmentMode::RelayNoteOnly => format!(
             "原问题附有文件：{names}。这条消息没有重新附上文件本体；如果你此前没有收到过这些文件，请不要假装看过其内容，只能依据下面文字回答，需要时直接说明。"
           ),
@@ -22641,6 +23335,9 @@ impl SessionManager {
       let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
         return;
       };
+      if m.status == GroupReplyStatus::Error && m.error.as_deref() == Some("已手动停止接力") {
+        return;
+      }
       m.media = media;
       m.updated_at_ms = now_ms();
       crate::storage::enforce_group_media_budget(&mut locked.store.group_chats);
@@ -22879,7 +23576,20 @@ impl SessionManager {
       }
     });
 
-    let initial_outcome = if member_key.provider_id.is_hark() {
+    let initial_outcome = if member_key.provider_id.is_gemini() {
+      let profile_dir = app_data_dir.join("profiles").join(&member_key.uuid);
+      crate::protocol_gemini::send_and_stream_reply(
+        &profile_dir,
+        &member_key.uuid,
+        proxy_url.as_ref(),
+        &cookie_header,
+        &prompt,
+        &upload_attachments,
+        bound_thread_url.as_deref(),
+        Some(prog_tx.clone()),
+      )
+      .await
+    } else if member_key.provider_id.is_hark() {
       crate::protocol_hark::send_and_poll_reply(
         proxy_url.as_ref(),
         &cookie_header,
@@ -23060,6 +23770,21 @@ impl SessionManager {
             .fail_group_attachment_turn(app, group_id, msg_id, &reason)
             .await;
         }
+        if member_key.provider_id.is_gemini() {
+          // Gemini 无内置 WebView 可回退，协议失败直接定版 Error。
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(reason)),
+              true,
+            )
+            .await;
+          return Some(GroupMemberTurnOutcome::Failed);
+        }
         self
           .update_group_message_state(
             app,
@@ -23230,6 +23955,41 @@ impl SessionManager {
 
     match transport {
       ResolvedMemberTransport::WebView { .. } => {
+        if member_key.provider_id.is_gemini() {
+          // Gemini 纯协议：不回退网页，协议未定局也定版 Error。
+          if let Some(proto_res) = self
+            .try_protocol_member_turn(
+              app,
+              group_id,
+              member_key,
+              msg_id,
+              user_msg_id,
+              raw_user_content,
+              stage_instruction,
+              fallback_stage_instruction,
+              attachment,
+              hop_depth,
+              attachment_mode,
+            )
+            .await
+          {
+            return proto_res;
+          }
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(
+                "Gemini 协议发送未完成（请确认已登录、代理可用后重试）".to_string(),
+              )),
+              true,
+            )
+            .await;
+          return GroupMemberTurnOutcome::Failed;
+        }
         if member_key.provider_id.is_hark() || member_key.provider_id.is_muse() {
           if let Some(proto_res) = self
             .try_protocol_member_turn(
@@ -24257,9 +25017,13 @@ impl SessionManager {
     user_msg_id: String,
     raw_user_content: String,
     jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
+    stop_version: u64,
   ) {
     let mut completed: Vec<(String, String)> = Vec::new();
     for (pos, (idx, member_key, msg_id, stage_label, auto_ch)) in jobs.iter().enumerate() {
+      if self.group_stop_requested(&group_id, stop_version) {
+        return;
+      }
       let is_hark = member_key.provider_id.is_hark();
       let is_external = member_key.provider_id.is_external();
       let (stage_inst, fallback_stage_inst, attachment) = if *idx == 0 {
@@ -24363,6 +25127,7 @@ impl SessionManager {
           0,
           GroupAttachmentMode::Deliver,
           auto_ch.as_ref(),
+          stop_version,
         )
         .await;
 
@@ -24403,8 +25168,12 @@ impl SessionManager {
     raw_user_content: String,
     hop_depth: u8,
     relay_claims: GroupA2aRelayClaims,
+    stop_version: u64,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
+    if self.group_stop_requested(&group_id, stop_version) {
+      return;
+    }
     let stage_hint = if hop_depth > 0 {
       Some(format!("A2A 接力第 {hop_depth} 跳"))
     } else {
@@ -24437,6 +25206,7 @@ impl SessionManager {
         hop_depth,
         if hop_depth == 0 { GroupAttachmentMode::Deliver } else { GroupAttachmentMode::RelayNoteOnly },
         auto_ch.as_ref(),
+        stop_version,
       )
       .await
     else {
@@ -24570,6 +25340,7 @@ impl SessionManager {
           relay_prompt,
           next_hop,
           Arc::clone(&relay_claims),
+          stop_version,
         ));
       }
     }

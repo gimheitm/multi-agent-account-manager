@@ -307,12 +307,17 @@ pub fn load_upload_attachments(
         att.name
       ));
     }
-    out.push(DirectUploadAttachment {
+    let mut direct = DirectUploadAttachment {
       name: att.name.clone(),
       mime_type: att.mime_type.clone(),
       data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
       size: bytes.len(),
-    });
+      extracted_text: None,
+    };
+    // 文档类附件预提取文本：拿不到文件本体的成员（Today/API/CLI/Gemini
+    // 内联）靠它看内容；协议成员照常真送本体。
+    direct.extracted_text = crate::doc_extract::extract_attachment_text(&direct);
+    out.push(direct);
   }
   if !missing.is_empty() {
     return Err(format!(

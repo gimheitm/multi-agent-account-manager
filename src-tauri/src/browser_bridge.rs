@@ -854,6 +854,7 @@ fn snapshot_to_attachments(snapshot: Option<&PageSnapshot>, allow_vision: bool) 
     mime_type: mime,
     data_base64: b64.to_string(),
     size: (b64.len() * 3) / 4,
+    extracted_text: None,
   }]
 }
 

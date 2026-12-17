@@ -1,5 +1,6 @@
 #[cfg(desktop)]
 mod browser_bridge;
+mod doc_extract;
 mod external_browser;
 mod group_attachments;
 mod group_context;
@@ -8,6 +9,7 @@ mod group_transport;
 mod page_obs;
 mod platform;
 mod protocol_client;
+mod protocol_gemini;
 mod protocol_hark;
 mod protocol_muse;
 mod providers;
@@ -565,6 +567,44 @@ async fn cancel_hark_browser_waiting(
     return Err("仅账号管理页可以取消浏览器等待".to_string());
   }
   mgr.cancel_hark_browser_waiting(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn start_gemini_browser_login(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以拉起 Gemini 登录".to_string());
+  }
+  mgr.start_gemini_browser_login(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn reopen_gemini_browser_login(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以拉起 Gemini 登录".to_string());
+  }
+  mgr.reopen_gemini_browser_login(&uuid).await
+}
+
+#[tauri::command]
+async fn cancel_gemini_browser_waiting(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以取消浏览器等待".to_string());
+  }
+  mgr.cancel_gemini_browser_waiting(&app, &uuid).await
 }
 
 #[tauri::command]
@@ -1545,6 +1585,19 @@ async fn retry_group_message(
 }
 
 #[tauri::command]
+async fn stop_group_relay(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止群聊接力".to_string());
+  }
+  mgr.stop_group_relay(&app, group_id).await
+}
+
+#[tauri::command]
 async fn sync_group_message_reply(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -2018,6 +2071,9 @@ pub fn run() {
       import_account_cookies,
       reopen_hark_browser_login,
       cancel_hark_browser_waiting,
+      start_gemini_browser_login,
+      reopen_gemini_browser_login,
+      cancel_gemini_browser_waiting,
       set_account_lightweight_chat,
       send_direct_message,
       resolve_direct_approval,
@@ -2056,6 +2112,7 @@ pub fn run() {
       send_group_message,
       get_group_attachment_thumbnail,
       retry_group_message,
+      stop_group_relay,
       sync_group_message_reply,
       clear_group_messages,
       start_group_new_topic,

@@ -14,6 +14,10 @@ impl ProviderId {
     Self("hark".to_string())
   }
 
+  pub fn gemini() -> Self {
+    Self("gemini".to_string())
+  }
+
   pub fn today() -> Self {
     Self("today".to_string())
   }
@@ -38,6 +42,10 @@ impl ProviderId {
     self.0 == "hark"
   }
 
+  pub fn is_gemini(&self) -> bool {
+    self.0 == "gemini"
+  }
+
   pub fn is_today(&self) -> bool {
     self.0 == "today"
   }
@@ -56,12 +64,12 @@ impl ProviderId {
   }
 
   pub fn is_builtin(&self) -> bool {
-    self.is_muse() || self.is_hark() || self.is_today()
+    self.is_muse() || self.is_hark() || self.is_gemini() || self.is_today()
   }
 
   pub fn parse(value: &str) -> Option<Self> {
     let clean = value.trim().to_ascii_lowercase();
-    if clean == "muse" || clean == "hark" || clean == "today" || clean == "api" || clean == "cli" {
+    if clean == "muse" || clean == "hark" || clean == "gemini" || clean == "today" || clean == "api" || clean == "cli" {
       Some(Self(clean))
     } else {
       None
@@ -147,6 +155,29 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "hark.com".to_string(),
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
+      ],
+    },
+    // Gemini 原生协议接入（上游 v0.9.1）：无内置 WebView，系统浏览器
+    // 登录回填 Cookie 后走协议发送，防 Google 嵌入式登录风控。
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::gemini(),
+        name: "Gemini · Google".to_string(),
+        short_name: "Gemini".to_string(),
+        enabled: true,
+        status_text: "已启用".to_string(),
+        entry_url: "https://gemini.google.com/app".to_string(),
+        homepage_url: "https://gemini.google.com/app".to_string(),
+        callback_origins: vec!["https://gemini.google.com".to_string()],
+        verified_methods: vec!["cookie".to_string()],
+      },
+      allowed_hosts: vec![
+        "gemini.google.com".to_string(),
+        "google.com".to_string(),
+        "accounts.google.com".to_string(),
+        "googleusercontent.com".to_string(),
+        "lh3.googleusercontent.com".to_string(),
+        "content-push.googleapis.com".to_string(),
       ],
     },
     ProviderSpec {
