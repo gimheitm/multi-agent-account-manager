@@ -1,4 +1,6 @@
-//! Muse 页面状态观测日志（本机后台诊断，默认开，可在设置里关）。
+//! 页面状态观测日志（本机后台诊断，默认开，可在设置里关）。
+//! Muse 记页面状态时间线；Gemini 网页实验只记 Rust 后端导航事件
+//! （不装页面观测脚本、不收 Gemini JS 回传）。
 //!
 //! 抓的是三条时间线：额度 Turbopack 手术时刻、代理长隧道关闭时刻、
 //! 头像 / 审批卡 / modal 跳变时刻，外加生命周期与 watcher 跳变作上下文。
@@ -228,30 +230,31 @@ pub fn clear() -> PageStateLogCleared {
 
 // ---- 账号标识与分类（只回枚举，原始值不出本模块） ----
 
-/// Muse 账号的日志标识；非 Muse 一律 None（本日志只记 Muse）。
+/// 账号的日志标识：Muse 与 Gemini（网页实验后端事件）；
+/// 其余 provider 一律 None。只记 provider + uuid 前 8 位。
 pub fn acct_for_key(key: &AccountKey) -> Option<String> {
-  if !key.provider_id.is_muse() {
+  if !key.provider_id.is_muse() && !key.provider_id.is_gemini() {
     return None;
   }
-  Some(acct_label(&key.uuid))
+  Some(acct_label(key.provider_id.as_str(), &key.uuid))
 }
 
-fn acct_label(uuid: &str) -> String {
+fn acct_label(provider: &str, uuid: &str) -> String {
   let prefix: String = uuid
     .chars()
     .filter(|c| c.is_ascii_alphanumeric())
     .take(8)
     .collect();
-  format!("muse:{prefix}")
+  format!("{provider}:{prefix}")
 }
 
-/// 代理桥的账号路由键是 `<provider>:<uuid>`；只认 Muse。
+/// 代理桥的账号路由键是 `<provider>:<uuid>`；只认 Muse / Gemini。
 pub fn acct_for_route_key(route_key: &str) -> Option<String> {
   let (provider, uuid) = route_key.split_once(':')?;
-  if provider != "muse" || uuid.is_empty() {
+  if !matches!(provider, "muse" | "gemini") || uuid.is_empty() {
     return None;
   }
-  Some(acct_label(uuid))
+  Some(acct_label(provider, uuid))
 }
 
 pub fn host_cat(host: Option<&str>) -> &'static str {
@@ -262,7 +265,11 @@ pub fn host_cat(host: Option<&str>) -> &'static str {
     return "unknown";
   }
   let is = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
-  if is("muse.ai") {
+  if host == "gemini.google.com" {
+    "gemini"
+  } else if host == "accounts.google.com" {
+    "google_auth"
+  } else if is("muse.ai") {
     "muse"
   } else if is("meta.com") || is("facebook.com") || is("fbcdn.net") || is("instagram.com") {
     "meta"
@@ -288,7 +295,12 @@ pub fn url_host_cat(url: &url::Url) -> &'static str {
 pub fn path_cat(path: &str) -> &'static str {
   let path = path.to_ascii_lowercase();
   let seg = |p: &str| path == p || path.starts_with(&format!("{p}/"));
-  if seg("/blocked") {
+  if seg("/u") && path.contains("/app") {
+    // /u/<n>/app：序号不落盘，只记类别。
+    "app_user"
+  } else if seg("/app") || seg("/agent") {
+    "app"
+  } else if seg("/blocked") {
     "blocked"
   } else if seg("/thread") {
     "thread"
@@ -371,6 +383,13 @@ fn known_event(cat: &str, ev: &str) -> bool {
       | ("life", "view_insert")
       | ("life", "entry_nav")
       | ("life", "initial_load_fail")
+      | ("life", "nav_completed")
+      | ("life", "nav_failed")
+      | ("life", "paint_ready")
+      | ("life", "login_redirect_blocked")
+      | ("life", "load_timeout")
+      | ("life", "load_rescued")
+      | ("life", "load_probe")
       | ("life", "navigation")
       | ("life", "page_load")
       | ("life", "view_close")
@@ -400,7 +419,7 @@ fn known_event(cat: &str, ev: &str) -> bool {
   )
 }
 
-const PATH_CATS: &[&str] = &["thread", "chat", "settings", "login", "blocked", "other"];
+const PATH_CATS: &[&str] = &["thread", "chat", "settings", "login", "blocked", "app", "app_user", "other"];
 /// from/to 在路径、watcher 状态、头像状态三处复用，取并集；
 /// 值本身全是枚举，跨事件串字段没有隐私风险。
 const TRANSITION_STATES: &[&str] = &[
@@ -448,7 +467,7 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
       "unknown",
     ],
     "tag" => &["script", "img", "video", "link", "other"],
-    "host" => &["muse", "meta", "google", "other", "unknown", "blank"],
+    "host" => &["muse", "meta", "google", "gemini", "google_auth", "other", "unknown", "blank"],
     "method" => &[
       "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "other",
     ],
@@ -460,7 +479,12 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
     "decision" => &["allow", "allow_blank", "external_oauth", "deny"],
     "phase" => &["started", "finished"],
     "mode" => &["cold", "prewarm"],
-    "reason" => &["timeout", "load_fail", "other"],
+    "reason" => &[
+      "timeout", "load_fail", "other", "login_redirect", "blocked_host", "blank",
+      "not_ready", "probe_fail", "canceled", "unknown_status", "proxy_auth", "http_error",
+    ],
+    "result" => &["ok", "failed", "canceled", "unknown", "http_error", "rescued", "discarded"],
+    "ready_state" => &["loading", "interactive", "complete", "unknown"],
     "err" => &[
       "none",
       "http",
@@ -496,6 +520,8 @@ fn bool_key(key: &str) -> bool {
       | "was_active"
       | "immediate"
       | "paint_ready"
+      | "navigation_reached"
+      | "rescued"
       | "copy_err"
       | "truncated"
   )
@@ -625,7 +651,7 @@ pub fn record_acct(acct: &str, vid: Option<u64>, cat: &str, ev: &str, detail: Va
   record_at(now_ms(), acct, vid, cat, ev, detail);
 }
 
-/// Rust 侧事件入口：非 Muse 账号直接跳过。
+/// Rust 侧事件入口：非 Muse / Gemini 账号直接跳过。
 pub fn record_key(key: &AccountKey, vid: Option<u64>, cat: &str, ev: &str, detail: Value) {
   if let Some(acct) = acct_for_key(key) {
     record_at(now_ms(), &acct, vid, cat, ev, detail);
@@ -684,6 +710,10 @@ pub fn record_bridge_connect_fail(acct: &str, host: &str, req: &str, err: &str) 
 /// 页面 drain 回传（不可信）：只收 page/error/quota/net，逐条过
 /// 白名单，ts 落在合理窗口外就用当前时刻，按 ts 排序后入队。
 pub fn ingest_page_drain(key: &AccountKey, vid: u64, drain: &Value) {
+  // 页面 JS 回传只收 Muse：Gemini 只记后端事件，白名单不放宽。
+  if !key.provider_id.is_muse() {
+    return;
+  }
   let Some(acct) = acct_for_key(key) else {
     return;
   };

@@ -3631,10 +3631,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${!isMobile ? `
           <div class="setting-field">
             <label class="setting-row" for="modal-page-state-log-checkbox">
-              <span class="setting-label">记录 Muse 页面状态（排查头像消失、粘贴与授权卡失效）</span>
+              <span class="setting-label">记录页面状态（Muse 头像/授权卡、Gemini 网页实验加载）</span>
               <input id="modal-page-state-log-checkbox" class="setting-checkbox" type="checkbox" ${(state.settings.musePageStateLogEnabled ?? true) ? "checked" : ""} ${saving || modal.pageStateLogBusy ? "disabled" : ""} />
             </label>
-            <div class="modal-hint">只保存在本机，记录页面状态变化与时间，不记录聊天内容、Cookie 或密钥。出现异常后点「复制最近记录」，内容已脱敏，可直接发来排查。开关即时生效。</div>
+            <div class="modal-hint">只保存在本机，记录页面状态变化与时间（含 Gemini 网页导航/超时分类），不记录聊天内容、Cookie 或密钥。出现异常后点「复制最近记录」，内容已脱敏，可直接发来排查。开关即时生效。</div>
             <div class="preset-chips">
               <button id="modal-page-state-log-copy-btn" class="btn mini-test-btn" type="button" ${saving || modal.pageStateLogBusy ? "disabled" : ""}>复制最近记录</button>
               <button id="modal-page-state-log-clear-btn" class="btn mini-test-btn danger-outline" type="button" ${saving || modal.pageStateLogBusy ? "disabled" : ""}>${modal.pageStateLogConfirmClear ? "确认清空？" : "清空记录"}</button>

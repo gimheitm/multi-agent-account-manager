@@ -10869,6 +10869,21 @@ impl SessionManager {
             .warm_pool
             .get(&key)
             .is_some_and(|entry| !entry.paint_ready && !entry.navigation_reached);
+          crate::page_obs::record_key(
+            &key,
+            Some(view_instance_id),
+            "life",
+            "login_redirect_blocked",
+            serde_json::json!({
+              "host": "google_auth",
+              "path": "login",
+              "paint_ready": locked.warm_pool.get(&key).is_some_and(|e| e.paint_ready),
+              "navigation_reached": locked
+                .warm_pool
+                .get(&key)
+                .is_some_and(|e| e.navigation_reached)
+            }),
+          );
           if initial_redirect {
             if let Some(acc) = locked
               .store
@@ -17375,7 +17390,7 @@ impl SessionManager {
       .await?;
     }
     #[cfg(windows)]
-    if uses_proxy {
+    if uses_proxy || key.provider_id.is_gemini() {
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
@@ -17388,6 +17403,17 @@ impl SessionManager {
         tauri::async_runtime::spawn(async move {
           match result {
             Ok(url) => {
+              crate::page_obs::record_key(
+                &key,
+                Some(view_instance_id),
+                "life",
+                "nav_completed",
+                serde_json::json!({
+                  "host": crate::page_obs::url_host_cat(&url),
+                  "path": crate::page_obs::url_path_cat(&url),
+                  "result": "ok"
+                }),
+              );
               let expected_gen = load_gen_cb.fetch_add(1, Ordering::SeqCst) + 1;
               mgr
                 .wait_paint_and_finalize_desktop(
@@ -17400,12 +17426,34 @@ impl SessionManager {
                 )
                 .await;
             }
-            Err(()) => {
+            Err(failure) => {
+              crate::page_obs::record_key(
+                &key,
+                Some(view_instance_id),
+                "life",
+                "nav_failed",
+                serde_json::json!({
+                  "reason": failure.reason,
+                  "status": failure.http_status,
+                  "result": "failed"
+                }),
+              );
+              // Gemini 导航被取消/未知状态不立即判死：重定向链取消时
+              // 页面可能已加载，交给 watchdog 探针救援；真失败才丢弃。
+              if key.provider_id.is_gemini()
+                && matches!(failure.reason, "canceled" | "unknown_status")
+              {
+                return;
+              }
               mgr.fail_initial_proxy_load(
                 &app,
                 key,
                 view_instance_id,
-                "页面加载失败，请检查该账号的代理地址和连接",
+                if failure.reason == "proxy_auth" {
+                  "页面加载失败：代理需要认证，请检查该账号的代理地址和连接"
+                } else {
+                  "页面加载失败，请检查该账号的代理地址和连接"
+                },
               )
               .await;
             }
@@ -17466,9 +17514,29 @@ impl SessionManager {
       // 打开（网页仓原 Cookie 可能仍有效），失效时走重新登录路径。
       let _ = Self::sync_gemini_rotated_cookie_to_webview(webview, &profile_dir).await;
     }
+    let entry_url_for_watchdog = entry_url.clone();
     webview.navigate(entry_url).map_err(|err| format!("导航到服务入口失败: {err}"))?;
 
-    if uses_proxy {
+    if key.provider_id.is_gemini() {
+      let mgr = Arc::clone(self);
+      let app = app.clone();
+      let key = key.clone();
+      let webview = webview.clone();
+      let load_gen = Arc::clone(load_gen);
+      tauri::async_runtime::spawn(async move {
+        mgr
+          .gemini_load_watchdog(
+            &app,
+            key,
+            view_instance_id,
+            webview,
+            load_gen,
+            entry_url_for_watchdog,
+            uses_proxy,
+          )
+          .await;
+      });
+    } else if uses_proxy {
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
@@ -17510,18 +17578,300 @@ impl SessionManager {
         "life",
         "initial_load_fail",
         serde_json::json!({
-          "reason": if notice.contains("超时") {
+          "reason": if notice.contains("登录态") || notice.contains("Google 登录") {
+            "login_redirect"
+          } else if notice.contains("超时") {
             "timeout"
           } else if notice.contains("加载失败") {
             "load_fail"
           } else {
             "other"
-          }
+          },
+          "result": "discarded"
         }),
       );
       locked.prewarm_failed.insert(key);
       self.emit_snapshot(app, &Self::snapshot_from_locked(&locked));
     }
+  }
+
+  /// Gemini 网页实验页面状态探针：只读 location/readyState/正文长度，
+  /// 不回传正文、标题或完整 URL（日志只记主机/路径类别）。
+  #[cfg(desktop)]
+  async fn eval_gemini_page_state(
+    webview: &tauri::Webview,
+  ) -> Option<(Url, String, u64)> {
+    let script = r#"(() => {
+      try {
+        const text = document.body ? (document.body.innerText || '') : '';
+        return JSON.stringify({
+          href: location.href,
+          ready: document.readyState || 'unknown',
+          textLen: text.trim().length
+        });
+      } catch (_) {
+        return JSON.stringify({ href: 'about:blank', ready: 'unknown', textLen: 0 });
+      }
+    })()"#;
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let tx_cell = Arc::new(std::sync::Mutex::new(Some(tx)));
+    let tx_inner = Arc::clone(&tx_cell);
+    webview
+      .eval_with_callback(script, move |raw| {
+        if let Some(sender) = tx_inner.lock().unwrap().take() {
+          let _ = sender.send(raw);
+        }
+      })
+      .ok()?;
+    let raw = tokio::time::timeout(std::time::Duration::from_millis(900), rx)
+      .await
+      .ok()?
+      .ok()?;
+    let inner = serde_json::from_str::<String>(&raw).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&inner).ok()?;
+    let href = val.get("href").and_then(|v| v.as_str())?;
+    let url = Url::parse(href).ok()?;
+    let ready = val
+      .get("ready")
+      .and_then(|v| v.as_str())
+      .unwrap_or("unknown")
+      .to_string();
+    let text_len = val.get("textLen").and_then(|v| v.as_u64()).unwrap_or(0);
+    Some((url, ready, text_len))
+  }
+
+  /// Gemini 网页实验加载 watchdog（30 秒分阶段）：
+  /// NavigationCompleted 可能因重定向链取消而永不成功回调，页面其实
+  /// 已加载；旧逻辑只等 paint_ready/navigation_reached，30 秒误判
+  /// 超时并丢弃。现分阶段探针：页面已在 Gemini/Google 允许域且
+  /// interactive/complete 或已有正文，就救援放行；/u/<n>/app 卡
+  /// 空白时回退 /app 一次；最终仍不行按探针结果分类提示。
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
+  async fn gemini_load_watchdog(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    view_instance_id: u64,
+    webview: tauri::Webview,
+    load_gen: Arc<AtomicU64>,
+    entry_url: Url,
+    uses_proxy: bool,
+  ) {
+    let started = std::time::Instant::now();
+    let mut fallback_done = false;
+    let mut last_state: Option<(Url, String, u64)> = None;
+    for delay_secs in [5_u64, 7, 8, 10] {
+      tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+      {
+        let locked = self.inner.lock().await;
+        let Some(entry) = locked.warm_pool.get(&key) else {
+          return;
+        };
+        if entry.view_instance_id != view_instance_id
+          || entry.paint_ready
+          || entry.navigation_reached
+        {
+          return;
+        }
+      }
+      let state = Self::eval_gemini_page_state(&webview).await;
+      let elapsed_ms = started.elapsed().as_millis() as u64;
+      match &state {
+        Some((url, ready, text_len)) => {
+          crate::page_obs::record_key(
+            &key,
+            Some(view_instance_id),
+            "life",
+            "load_probe",
+            serde_json::json!({
+              "host": crate::page_obs::url_host_cat(url),
+              "path": crate::page_obs::url_path_cat(url),
+              "ready_state": if matches!(ready.as_str(), "loading" | "interactive" | "complete") {
+                ready.as_str()
+              } else {
+                "unknown"
+              },
+              "n": (*text_len).min(100_000),
+              "ms": elapsed_ms,
+              "proxy": uses_proxy
+            }),
+          );
+        }
+        None => {
+          crate::page_obs::record_key(
+            &key,
+            Some(view_instance_id),
+            "life",
+            "load_probe",
+            serde_json::json!({
+              "host": "unknown",
+              "path": "other",
+              "ready_state": "unknown",
+              "reason": "probe_fail",
+              "ms": elapsed_ms,
+              "proxy": uses_proxy
+            }),
+          );
+        }
+      }
+      if let Some((url, ready, text_len)) = &state {
+        let spec = resolve_provider(&key.provider_id);
+        let allowed = spec
+          .as_ref()
+          .is_some_and(|spec| {
+            classify_top_level_url(spec, url, false) == NavigationDecision::AllowHttps
+          });
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let google_host = host == "gemini.google.com"
+          || host == "google.com"
+          || host.ends_with(".google.com");
+        let usable = allowed
+          && google_host
+          && (matches!(ready.as_str(), "interactive" | "complete") || *text_len > 20);
+        if usable {
+          crate::page_obs::record_key(
+            &key,
+            Some(view_instance_id),
+            "life",
+            "load_rescued",
+            serde_json::json!({
+              "host": crate::page_obs::url_host_cat(url),
+              "path": crate::page_obs::url_path_cat(url),
+              "ready_state": if matches!(ready.as_str(), "loading" | "interactive" | "complete") {
+                ready.as_str()
+              } else {
+                "unknown"
+              },
+              "ms": elapsed_ms,
+              "proxy": uses_proxy,
+              "rescued": true,
+              "result": "rescued"
+            }),
+          );
+          // 认领新一代 load_gen，旧等待循环作废；后续 Finished
+          // 回调再增代，paint 已就绪时只补 watcher/提交语义。
+          let expected_gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
+          self
+            .wait_paint_and_finalize_desktop(
+              app,
+              key.clone(),
+              view_instance_id,
+              url.clone(),
+              expected_gen,
+              false,
+            )
+            .await;
+          return;
+        }
+        // /u/<n>/app 卡空白：回退普通 /app 一次（序号可能已失效）。
+        if !fallback_done
+          && elapsed_ms >= 12_000
+          && entry_url.path().starts_with("/u/")
+          && (url.as_str() == "about:blank" || *text_len == 0)
+        {
+          fallback_done = true;
+          if let Ok(fallback) = Url::parse("https://gemini.google.com/app") {
+            crate::page_obs::record_key(
+              &key,
+              Some(view_instance_id),
+              "life",
+              "entry_nav",
+              serde_json::json!({
+                "host": "gemini",
+                "path": "app",
+                "proxy": uses_proxy,
+                "reason": "not_ready"
+              }),
+            );
+            let _ = webview.navigate(fallback);
+          }
+        }
+      }
+      last_state = state;
+    }
+
+    // 30 秒仍未就绪：按最后探针分类，不再只说“加载超时”。
+    let (reason, notice) = match &last_state {
+      Some((url, _, _))
+        if url
+          .host_str()
+          .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com")) =>
+      {
+        (
+          "login_redirect",
+          "Gemini 网页登录态已失效（被重定向到 Google 登录）：请用系统浏览器重新登录或更新 Cookie，不要在内嵌页里输入 Google 密码",
+        )
+      }
+      Some((url, _, _)) if url.as_str() == "about:blank" => (
+        "blank",
+        "Gemini 网页加载超时：页面未开始导航（空白页），请检查该账号代理连接后重试；协议单聊不受影响",
+      ),
+      Some((url, _, _))
+        if !matches!(
+          crate::page_obs::url_host_cat(url),
+          "gemini" | "google" | "google_auth"
+        ) =>
+      {
+        (
+          "blocked_host",
+          "Gemini 网页加载超时：页面被重定向到未放行域名并已拦截，请重试或切回协议单聊",
+        )
+      }
+      Some(_) => (
+        "not_ready",
+        "Gemini 网页加载超时：页面已到达 Gemini 但长时间未就绪，可能是代理或资源加载缓慢，请重试或切回协议单聊",
+      ),
+      None => (
+        "probe_fail",
+        "Gemini 网页加载超时：页面无响应，请检查该账号代理连接后重试；协议单聊不受影响",
+      ),
+    };
+    crate::page_obs::record_key(
+      &key,
+      Some(view_instance_id),
+      "life",
+      "load_timeout",
+      serde_json::json!({
+        "host": last_state
+          .as_ref()
+          .map(|(url, _, _)| crate::page_obs::url_host_cat(url))
+          .unwrap_or("unknown"),
+        "path": last_state
+          .as_ref()
+          .map(|(url, _, _)| crate::page_obs::url_path_cat(url))
+          .unwrap_or("other"),
+        "ready_state": last_state
+          .as_ref()
+          .map(|(_, ready, _)| {
+            if matches!(ready.as_str(), "loading" | "interactive" | "complete") {
+              ready.as_str()
+            } else {
+              "unknown"
+            }
+          })
+          .unwrap_or("unknown"),
+        "reason": reason,
+        "ms": started.elapsed().as_millis() as u64,
+        "proxy": uses_proxy,
+        "result": "discarded"
+      }),
+    );
+    if reason == "login_redirect" {
+      let mut locked = self.inner.lock().await;
+      if let Some(acc) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        acc.auth_state = AuthState::Unknown;
+      }
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+    }
+    self
+      .fail_initial_proxy_load(app, key, view_instance_id, notice)
+      .await;
   }
 
   #[cfg(desktop)]
@@ -17861,6 +18211,20 @@ impl SessionManager {
           return;
         }
         entry.paint_ready = true;
+        if key.provider_id.is_gemini() {
+          crate::page_obs::record_key(
+            &key,
+            Some(view_instance_id),
+            "life",
+            "paint_ready",
+            serde_json::json!({
+              "host": crate::page_obs::url_host_cat(&loaded_url),
+              "path": crate::page_obs::url_path_cat(&loaded_url),
+              "paint_ready": true,
+              "navigation_reached": true
+            }),
+          );
+        }
         if is_foreground_waiting {
           entry.staged_painted = true;
         }

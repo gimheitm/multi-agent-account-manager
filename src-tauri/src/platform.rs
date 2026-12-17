@@ -856,10 +856,18 @@ async fn register_windows_browser_exit(
   }
 }
 
+/// Windows 导航完成失败分类（脱敏，只回枚举 + HTTP 状态码）。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub struct WindowsNavFailure {
+  pub reason: &'static str,
+  pub http_status: u16,
+}
+
 #[cfg(windows)]
 pub async fn on_windows_navigation_completed(
   webview: &tauri::Webview,
-  on_completed: impl Fn(Result<url::Url, ()>) + Send + 'static,
+  on_completed: impl Fn(Result<url::Url, WindowsNavFailure>) + Send + 'static,
 ) -> Result<(), String> {
   use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2NavigationCompletedEventArgs2, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
@@ -890,7 +898,10 @@ pub async fn on_windows_navigation_completed(
           if http_status == 407
             || status == COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED
           {
-            on_completed(Err(()));
+            on_completed(Err(WindowsNavFailure {
+              reason: "proxy_auth",
+              http_status: u16::try_from(http_status).unwrap_or(0),
+            }));
           } else if success.as_bool() || http_status != 0 {
             let mut source = PWSTR::null();
             view.Source(&mut source)?;
@@ -899,11 +910,21 @@ pub async fn on_windows_navigation_completed(
                 on_completed(Ok(url));
               }
             }
-          } else if !matches!(
-            status,
-            COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN | COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
-          ) {
-            on_completed(Err(()));
+          } else {
+            // CANCELED / UNKNOWN 以前被吞掉：Gemini 重定向链取消时
+            // 页面可能已加载，却永远等不到完成回调、30 秒误判超时。
+            // 现在把分类交回上层记录并触发页面状态探针救援。
+            let reason = if status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+              "canceled"
+            } else if status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN {
+              "unknown_status"
+            } else {
+              "load_fail"
+            };
+            on_completed(Err(WindowsNavFailure {
+              reason,
+              http_status: u16::try_from(http_status).unwrap_or(0),
+            }));
           }
           Ok(())
         }));
