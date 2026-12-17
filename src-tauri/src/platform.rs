@@ -3564,6 +3564,39 @@ fn classify_proxy_probe_status(code: u16) -> Result<(), String> {
   }
 }
 
+fn is_http2_protocol_error(err: &reqwest::Error) -> bool {
+  use std::error::Error as _;
+  let mut chain = err.to_string().to_ascii_lowercase();
+  let mut cur = err.source();
+  while let Some(src) = cur {
+    chain.push_str(&src.to_string().to_ascii_lowercase());
+    cur = src.source();
+  }
+  chain.contains("http2") || chain.contains("stream error") || chain.contains("protocol error")
+}
+
+fn build_probe_client(
+  proxy_opt: &Option<url::Url>,
+  http1_only: bool,
+) -> Result<reqwest::Client, String> {
+  let mut builder = new_reqwest_client_builder()
+    .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
+    .connect_timeout(std::time::Duration::from_secs(4))
+    .timeout(std::time::Duration::from_secs(6))
+    .pool_max_idle_per_host(1)
+    .redirect(reqwest::redirect::Policy::none());
+  if http1_only {
+    builder = builder.http1_only();
+  }
+  if let Some(proxy_url) = proxy_opt {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
+    let proxy = reqwest::Proxy::all(effective.as_str())
+      .map_err(|e| format!("构造代理客户端失败: {e}"))?;
+    builder = builder.proxy(proxy);
+  }
+  builder.build().map_err(|e| format!("初始化测速客户端失败: {e}"))
+}
+
 pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<ProxyTestResult, String> {
   let proxy_opt = parse_account_proxy(raw_proxy)?;
   let parsed_target = url::Url::parse(target_url.trim())
@@ -3575,24 +3608,8 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     .to_string();
   let used_proxy = proxy_opt.is_some();
 
-  let mut builder = new_reqwest_client_builder()
-    .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
-    .connect_timeout(std::time::Duration::from_secs(4))
-    .timeout(std::time::Duration::from_secs(6))
-    .pool_max_idle_per_host(1)
-    .redirect(reqwest::redirect::Policy::none());
 
-  if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
-    let proxy = reqwest::Proxy::all(effective.as_str())
-      .map_err(|e| format!("构造代理客户端失败: {e}"))?;
-    builder = builder.proxy(proxy);
-  }
-
-  let client = builder
-    .build()
-    .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
-
+  let client = build_probe_client(&proxy_opt, false)?;
   let send_probe = |use_get: bool| {
     if use_get {
       client
@@ -3607,6 +3624,33 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
   let mut use_get = false;
   let start = std::time::Instant::now();
   let mut res = send_probe(false).await;
+  // Google 等目标会 RST 掉 reqwest 的 HTTP/2 HEAD（浏览器同节点正常）：
+  // 自动用 HTTP/1.1 GET 复测，不直接判代理不可用。真断网/鉴权/超时不走此路。
+  if let Err(ref err) = res {
+    if is_http2_protocol_error(err) {
+      let http1_client = build_probe_client(&proxy_opt, true)?;
+      let target = parsed_target.clone();
+      let send_http1 = move |_use_get: bool| {
+        http1_client
+          .get(target.clone())
+          .header(reqwest::header::RANGE, "bytes=0-0")
+          .send()
+      };
+      let retry_start = std::time::Instant::now();
+      let retry_res = send_http1(true).await;
+      let cold_ms = retry_start.elapsed().as_millis() as u64;
+      return finish_two_phase_probe(
+        retry_res,
+        cold_ms,
+        true,
+        &send_http1,
+        target_host,
+        used_proxy,
+        Some("HTTP/2 探测被目标站重置，已用 HTTP/1.1 复测"),
+      )
+      .await;
+    }
+  }
   if let Ok(ref resp) = res {
     let st = resp.status();
     if st == reqwest::StatusCode::METHOD_NOT_ALLOWED
@@ -3618,12 +3662,12 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
       let retry_res = send_probe(true).await;
       let cold_ms = retry_start.elapsed().as_millis() as u64;
       res = retry_res;
-      return finish_two_phase_probe(res, cold_ms, use_get, &send_probe, target_host, used_proxy)
+      return finish_two_phase_probe(res, cold_ms, use_get, &send_probe, target_host, used_proxy, None)
         .await;
     }
   }
   let cold_ms = start.elapsed().as_millis() as u64;
-  finish_two_phase_probe(res, cold_ms, use_get, &send_probe, target_host, used_proxy).await
+  finish_two_phase_probe(res, cold_ms, use_get, &send_probe, target_host, used_proxy, None).await
 }
 
 /// 冷/热两阶段（上游 v0.4.1）：冷请求分类不过判不可用；冷过了再发热请求（复用连接），
@@ -3635,6 +3679,7 @@ async fn finish_two_phase_probe<F, Fut>(
   send_probe: &F,
   target_host: String,
   used_proxy: bool,
+  fallback_note: Option<&str>,
 ) -> Result<ProxyTestResult, String>
 where
   F: Fn(bool) -> Fut,
@@ -3648,6 +3693,12 @@ where
     Err(err) => {
       let reason = if err.is_timeout() {
         "连接超时".to_string()
+      } else if is_http2_protocol_error(&err) {
+        if fallback_note.is_some() {
+          "目标站重置了探测请求（HTTP/2 协议错误，HTTP/1.1 复测仍失败）".to_string()
+        } else {
+          "目标站重置了探测请求（HTTP/2 协议错误）".to_string()
+        }
       } else if err.is_connect() {
         if used_proxy {
           "无法连接到代理或代理握手失败".to_string()
@@ -3655,7 +3706,7 @@ where
           "无法连接到目标服务器".to_string()
         }
       } else {
-        format!("请求失败: {err}")
+        "目标站未返回完整响应（连接被重置或中断）".to_string()
       };
       return Ok(ProxyTestResult {
         ok: false,
@@ -3717,9 +3768,14 @@ where
         status_code: Some(warm_code),
         target_host: target_host.clone(),
         used_proxy,
-        message: format!(
-          "{prefix} · {target_host} · 延迟 {latency_ms}ms（首连 {cold_ms}ms · HTTP {warm_code}）"
-        ),
+        message: match fallback_note {
+          Some(note) => format!(
+            "{prefix} · {target_host} · 延迟 {latency_ms}ms（首连 {cold_ms}ms · HTTP {warm_code} · {note}）"
+          ),
+          None => format!(
+            "{prefix} · {target_host} · 延迟 {latency_ms}ms（首连 {cold_ms}ms · HTTP {warm_code}）"
+          ),
+        },
         exit_ip: None,
         exit_location: None,
           });
@@ -3733,7 +3789,10 @@ where
     status_code: Some(code),
     target_host: target_host.clone(),
     used_proxy,
-    message: format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code})"),
+    message: match fallback_note {
+      Some(note) => format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code} · {note})"),
+      None => format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code})"),
+    },
     exit_ip: None,
     exit_location: None,
   })

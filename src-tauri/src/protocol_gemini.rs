@@ -2,7 +2,7 @@
 // 浏览器登录 monitor）。hybrid 适配：附件只有 base64、媒体字段裁剪、
 // 发送后失败映射 SentUnconfirmed 防自动重发。
 use crate::protocol_client::{
-  build_protocol_http_client, extract_markdown_media, format_reqwest_error, ProtocolOutcome,
+  build_gemini_http_client, extract_markdown_media, format_reqwest_error, ProtocolOutcome,
   ProtocolReply, CHROME_UA, DirectUploadAttachment,
 };
 use crate::storage::GroupMediaAttachment;
@@ -442,7 +442,7 @@ pub async fn rotate_cookies_detailed(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> GeminiRotateOutcome {
-  let client = match build_protocol_http_client(proxy_url, 20) {
+  let client = match build_gemini_http_client(proxy_url, 20) {
     Ok(c) => c,
     Err(e) => return GeminiRotateOutcome::TransientError(e),
   };
@@ -648,7 +648,7 @@ pub async fn resolve_session_info(
     GeminiRotateOutcome::Unchanged | GeminiRotateOutcome::TransientError(_) => {}
   }
 
-  let client = match build_protocol_http_client(proxy_url, 25) {
+  let client = match build_gemini_http_client(proxy_url, 25) {
     Ok(c) => c,
     Err(err) => return ProtocolOutcome::FallbackWebView(err),
   };
@@ -1056,7 +1056,7 @@ pub async fn send_and_stream_reply(
     }
   };
 
-  let client = match build_protocol_http_client(proxy_url, 150) {
+  let client = match build_gemini_http_client(proxy_url, 150) {
     Ok(c) => c,
     Err(err) => return ProtocolOutcome::FallbackWebView(err),
   };

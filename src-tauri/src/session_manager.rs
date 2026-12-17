@@ -5164,6 +5164,27 @@ fn video_avatar_marker(value: &str) -> String {
   format!("{VIDEO_AVATAR_MARKER_PREFIX}{}:{hash:016x}", value.len())
 }
 
+fn gemini_cookie_import_failure_message(
+  specs: &[platform::ImportedCookieSpec],
+  reason: Option<&str>,
+) -> String {
+  if !specs.iter().any(|sp| sp.name == "__Secure-1PSID") {
+    return "Gemini Cookie 已导入，但缺少关键字段 __Secure-1PSID；请从已登录 Gemini 的浏览器完整导出后重新导入".to_string();
+  }
+  let reason = reason.unwrap_or("").trim();
+  if reason.contains("HTTP/2") || reason.contains("重置") {
+    format!("Gemini Cookie 已导入，但校验请求被目标站重置（{reason}）；这不代表 Cookie 失效，请稍后点刷新重试，不要反复导入")
+  } else if reason.contains("代理") || reason.contains("连接") || reason.contains("超时") || reason.contains("网络") {
+    format!("Gemini Cookie 已导入，但校验时网络/代理不通（{reason}）；请检查节点后点刷新，Cookie 本身可能没问题")
+  } else if reason.contains("失效") || reason.contains("过期") || reason.contains("安全验证") || reason.contains("SNlM0e") {
+    format!("Gemini Cookie 已导入，但登录态校验未通过（{reason}）；请在系统浏览器重新登录后导入最新 Cookie")
+  } else if !reason.is_empty() {
+    format!("Gemini Cookie 已导入，但会话校验未通过（{reason}）；请先点刷新重试，仍失败再重新导入")
+  } else {
+    "Gemini Cookie 已导入，但会话校验未通过；请先点刷新重试，仍失败再确认 Cookie 完整并重新导入".to_string()
+  }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
@@ -8352,10 +8373,14 @@ impl SessionManager {
 
       let is_gemini = created_key.provider_id.is_gemini();
       let _ = self.switch_account_internal(app, created_key.clone(), false).await?;
+      let mut gemini_validate_reason: Option<String> = None;
       if is_gemini {
-        let _ = self
-          .refresh_lightweight_account_status(app, created_key.clone(), false)
-          .await;
+        if let Ok(refresh_snap) = self
+          .refresh_lightweight_account_status(app, created_key.clone(), true)
+          .await
+        {
+          gemini_validate_reason = refresh_snap.notice;
+        }
       }
       let snap = {
         let mut locked = self.inner.lock().await;
@@ -8368,7 +8393,7 @@ impl SessionManager {
           if authed {
             "已通过 Cookie 添加 Gemini 账号并完成会话校验".to_string()
           } else {
-            "Gemini Cookie 已导入，但会话校验未通过；请确认代理可用、Cookie 含 __Secure-1PSID 后刷新或重新导入".to_string()
+            gemini_cookie_import_failure_message(specs, gemini_validate_reason.as_deref())
           }
         } else {
           "已通过 Cookie 添加一个账号".to_string()
@@ -9900,9 +9925,10 @@ impl SessionManager {
         Self::apply_desktop_layout_locked(app, &locked);
       }
       let _ = win_cold_summary;
-      let _snap = self
+      let refresh_snap = self
         .refresh_lightweight_account_status(app, key.clone(), true)
         .await?;
+      let validate_reason = refresh_snap.notice.clone();
       let authed = {
         let locked = self.inner.lock().await;
         locked.store.accounts.iter().any(|a| {
@@ -9912,10 +9938,10 @@ impl SessionManager {
         })
       };
       if !authed {
-        return Err(
-          "Gemini Cookie 已导入，但会话校验未通过；请确认代理可用、Cookie 含 __Secure-1PSID 后刷新或重新导入"
-            .to_string(),
-        );
+        return Err(gemini_cookie_import_failure_message(
+          &specs,
+          validate_reason.as_deref(),
+        ));
       }
       #[cfg(desktop)]
       if let Some(web_snap) = self.maybe_reopen_gemini_web_stage(app, &key).await {

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 pub const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
-static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> = OnceLock::new();
+static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64, bool), reqwest::Client>>> = OnceLock::new();
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,6 +141,23 @@ pub fn build_fresh_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false)
+}
+
+/// Gemini/Google 对 reqwest HTTP/2 偶发 RST_STREAM（浏览器同节点正常），
+/// 协议请求固定 HTTP/1.1，避免会话解析/发送被误判为代理不可用。
+pub fn build_gemini_http_client(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+  build_protocol_http_client_inner(proxy_url, timeout_secs, true)
+}
+
+fn build_fresh_protocol_http_client_inner(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+  http1_only: bool,
+) -> Result<reqwest::Client, String> {
   let mut builder = reqwest::Client::builder()
     .user_agent(CHROME_UA)
     .connect_timeout(Duration::from_secs(10))
@@ -148,6 +165,9 @@ pub fn build_fresh_protocol_http_client(
     .pool_idle_timeout(Duration::from_secs(30))
     .pool_max_idle_per_host(4)
     .tcp_keepalive(Duration::from_secs(30));
+  if http1_only {
+    builder = builder.http1_only();
+  }
 
   if let Some(upstream) = proxy_url {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
@@ -171,14 +191,16 @@ pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
   };
   if let Some(cache) = PROTOCOL_CLIENT_CACHE.get() {
     if let Ok(mut guard) = cache.lock() {
-      guard.retain(|(k, _), _| k != upstream.as_str());
+      guard.retain(|(k, _, _), _| k != upstream.as_str());
     }
   }
 }
 
 pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) -> Option<&'static str> {
   let lower = chain.to_ascii_lowercase();
-  if lower.contains("503") || lower.contains("tunnel") {
+  if lower.contains("http2") || lower.contains("stream error") {
+    Some("目标站重置了连接（HTTP/2 协议错误）")
+  } else if lower.contains("503") || lower.contains("tunnel") {
     Some("代理隧道不可用，请检查账号代理或系统代理节点")
   } else if lower.contains("407") {
     Some("代理认证失败 (HTTP 407)")
@@ -204,6 +226,8 @@ pub fn format_reqwest_error(err: &reqwest::Error) -> String {
   }
   let chain = parts.join(": ");
   match classify_transport_hint(&chain, err.is_timeout(), err.is_connect()) {
+    // HTTP/2 原始英文串对用户无意义，只给人话结论。
+    Some(hint) if hint.contains("HTTP/2") => hint.to_string(),
     Some(hint) => format!("{hint} ({chain})"),
     None => chain,
   }
@@ -213,11 +237,19 @@ pub fn build_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
+  build_protocol_http_client_inner(proxy_url, timeout_secs, false)
+}
+
+fn build_protocol_http_client_inner(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+  http1_only: bool,
+) -> Result<reqwest::Client, String> {
   // 无代理不缓存：系统代理/网络切换后不该继续用旧连接池（上游 v0.5.0）。
   let Some(upstream) = proxy_url else {
-    return build_fresh_protocol_http_client(None, timeout_secs);
+    return build_fresh_protocol_http_client_inner(None, timeout_secs, http1_only);
   };
-  let cache_key = (upstream.as_str().to_string(), timeout_secs);
+  let cache_key = (upstream.as_str().to_string(), timeout_secs, http1_only);
   let cache = PROTOCOL_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
   if let Ok(guard) = cache.lock() {
     if let Some(existing) = guard.get(&cache_key) {
@@ -225,7 +257,7 @@ pub fn build_protocol_http_client(
     }
   }
 
-  let built = build_fresh_protocol_http_client(Some(upstream), timeout_secs)?;
+  let built = build_fresh_protocol_http_client_inner(Some(upstream), timeout_secs, http1_only)?;
   if let Ok(mut guard) = cache.lock() {
     if guard.len() > 32 {
       guard.clear();
