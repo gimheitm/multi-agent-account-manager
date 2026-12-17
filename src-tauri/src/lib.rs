@@ -625,6 +625,20 @@ async fn set_account_lightweight_chat(
 }
 
 #[tauri::command]
+async fn set_gemini_web_experiment(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换 Gemini 网页实验".to_string());
+  }
+  mgr.set_gemini_web_experiment(&app, &uuid, enabled).await
+}
+
+#[tauri::command]
 async fn send_direct_message(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -2075,6 +2089,7 @@ pub fn run() {
       reopen_gemini_browser_login,
       cancel_gemini_browser_waiting,
       set_account_lightweight_chat,
+      set_gemini_web_experiment,
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,

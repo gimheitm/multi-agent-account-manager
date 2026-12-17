@@ -188,6 +188,8 @@ export interface AccountRecord {
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
+  geminiWebExperiment?: boolean | null;
+  geminiWebExperimentUpdatedAtMs?: number;
 }
 
 export interface ConflictItem {

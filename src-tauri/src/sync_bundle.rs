@@ -1683,6 +1683,8 @@ mod tests {
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: false,
+        gemini_web_experiment: None,
+        gemini_web_experiment_updated_at_ms: 0,
         auth_updated_at_ms: 0,
       }],
       account_cookies: cookies,

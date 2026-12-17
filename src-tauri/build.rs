@@ -24,6 +24,7 @@ const APP_COMMANDS: &[&str] = &[
   "reopen_gemini_browser_login",
   "cancel_gemini_browser_waiting",
   "set_account_lightweight_chat",
+  "set_gemini_web_experiment",
   "send_direct_message",
   "resolve_direct_approval",
   "clear_direct_chat",

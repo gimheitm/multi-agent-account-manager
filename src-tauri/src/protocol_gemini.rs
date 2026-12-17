@@ -292,6 +292,16 @@ pub fn clear_persisted_state(profile_dir: &Path, account_uuid: &str) {
   let _ = std::fs::remove_file(profile_dir.join(GEMINI_ROTATED_COOKIE_FILE));
 }
 
+/// 读协议侧车里轮换出的 PSIDTS（网页实验导航前注入网页仓用）。
+pub fn persisted_rotated_1psidts(profile_dir: &Path, cookie_header: &str) -> Option<String> {
+  load_persisted_rotated_1psidts(profile_dir, cookie_header)
+}
+
+/// 把网页仓现读的 PSIDTS 写回协议侧车（切回协议前用）。
+pub fn save_rotated_1psidts(profile_dir: &Path, cookie_header: &str, new_1psidts: &str) {
+  save_persisted_rotated_1psidts(profile_dir, cookie_header, new_1psidts);
+}
+
 pub fn effective_cookie_header(profile_dir: &Path, raw_cookie: &str) -> String {
   if let Some(persisted_ts) = load_persisted_rotated_1psidts(profile_dir, raw_cookie) {
     merge_rotated_cookie_header(raw_cookie, &persisted_ts)

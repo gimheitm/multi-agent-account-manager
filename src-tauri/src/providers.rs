@@ -157,8 +157,9 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "idmsa.apple.com".to_string(),
       ],
     },
-    // Gemini 原生协议接入（上游 v0.9.1）：无内置 WebView，系统浏览器
-    // 登录回填 Cookie 后走协议发送，防 Google 嵌入式登录风控。
+    // Gemini 原生协议接入（上游 v0.9.1）：默认纯协议，系统浏览器
+    // 登录回填 Cookie 后走协议发送；网页实验开启时复用同一隔离
+    // profile 打开 entry_url，仍禁止内嵌 Google 登录（风控）。
     ProviderSpec {
       info: ProviderInfo {
         id: ProviderId::gemini(),

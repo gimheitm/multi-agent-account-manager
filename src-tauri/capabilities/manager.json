@@ -22,6 +22,7 @@
     "allow-reopen-gemini-browser-login",
     "allow-cancel-gemini-browser-waiting",
     "allow-set-account-lightweight-chat",
+    "allow-set-gemini-web-experiment",
     "allow-send-direct-message",
     "allow-resolve-direct-approval",
     "allow-clear-direct-chat",

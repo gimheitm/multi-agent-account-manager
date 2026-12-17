@@ -8305,6 +8305,8 @@ impl SessionManager {
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: provider_id.is_gemini(),
+        gemini_web_experiment: None,
+        gemini_web_experiment_updated_at_ms: 0,
         auth_updated_at_ms: 0,
       });
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
@@ -9913,6 +9915,17 @@ impl SessionManager {
             .to_string(),
         );
       }
+      #[cfg(desktop)]
+      if let Some(web_snap) = self.maybe_reopen_gemini_web_stage(app, &key).await {
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.notice = Some("已导入 Gemini Cookie 并完成会话校验".to_string());
+          Self::snapshot_from_locked(&locked)
+        };
+        let _ = web_snap;
+        self.emit_snapshot(app, &snap);
+        return Ok(snap);
+      }
       let snap = {
         let mut locked = self.inner.lock().await;
         locked.notice = Some("已导入 Gemini Cookie 并完成会话校验".to_string());
@@ -10726,7 +10739,14 @@ impl SessionManager {
         .accounts
         .iter()
         .filter(|a| {
-          a.provider_id.is_gemini() && a.auth_state == AuthState::Authenticated
+          a.provider_id.is_gemini()
+            && a.auth_state == AuthState::Authenticated
+            // 网页热页开着时网页仓是登录态真相，协议保活暂停，
+            // 避免双边轮换 PSIDTS 互相踢登录；关页后自动恢复。
+            && !locked.warm_pool.contains_key(&AccountKey {
+              provider_id: a.provider_id.clone(),
+              uuid: a.uuid.clone(),
+            })
         })
         .filter_map(|acc| {
           let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok()?;
@@ -10790,6 +10810,29 @@ impl SessionManager {
       self
         .trigger_muse_external_google_oauth(app, key, view_instance_id, oauth_url)
         .await;
+    } else if key.provider_id.is_gemini() {
+      // 网页实验拦截 Google 登录跳转：不自动拉系统浏览器 OAuth，
+      // 明确提示走系统浏览器重新登录/更新 Cookie，禁止内嵌输密码。
+      let snap_opt = {
+        let mut locked = self.inner.lock().await;
+        let matches = locked
+          .active_slot
+          .as_ref()
+          .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
+          .unwrap_or(false);
+        if !matches {
+          None
+        } else {
+          locked.notice = Some(
+            "Gemini 网页登录态可能已失效：请打开详情抽屉，用「系统浏览器登录 / 更新 Cookie」重新登录，不要在内嵌页里输入 Google 密码"
+              .to_string(),
+          );
+          Some(Self::snapshot_from_locked(&locked))
+        }
+      };
+      if let Some(snap) = snap_opt {
+        self.emit_snapshot(app, &snap);
+      }
     } else {
       self
         .notify_external_auth_policy(app, key, view_instance_id)
@@ -10860,11 +10903,160 @@ impl SessionManager {
   
   
   
+  /// Gemini 网页实验是否正在决定单聊舞台：仅桌面、仅已登录。
+  /// 未登录/失效时回落原生登录卡，绝不在内嵌 WebView 里走 Google
+  /// 登录；偏好保留，系统浏览器重新登录后自动恢复网页。
+  fn gemini_web_experiment_active(acc: &AccountRecord) -> bool {
+    cfg!(desktop)
+      && acc.provider_id.is_gemini()
+      && acc.gemini_web_experiment == Some(true)
+      && acc.auth_state == AuthState::Authenticated
+  }
+
   fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
-    // Gemini 纯原生协议、无内置 WebView，未登录也占原生舞台（登录卡）。
-    acc.provider_id.is_gemini()
-      || (acc.auth_state == AuthState::Authenticated
-        && ((acc.provider_id.is_hark() || acc.provider_id.is_muse()) && acc.lightweight_chat))
+    // Gemini 默认纯原生协议；网页实验开启且已登录时单聊舞台改走
+    // 账号隔离 WebView。lightweight_chat 对 Gemini 恒真不变，
+    // 群聊/直聊协议门控不受网页模式影响。
+    if acc.provider_id.is_gemini() {
+      return !Self::gemini_web_experiment_active(acc);
+    }
+    acc.auth_state == AuthState::Authenticated
+      && ((acc.provider_id.is_hark() || acc.provider_id.is_muse()) && acc.lightweight_chat)
+  }
+
+  /// 协议轮换出的 __Secure-1PSIDTS 同步进网页 Cookie 仓（导航前 /
+  /// 协议发送后调用）：克隆现有规格只换值，domain（含前导点作用域）、
+  /// path、Secure、HttpOnly、SameSite、过期原样保留；无现有规格时
+  /// 按 .google.com domain cookie 构造。失败只返回 Err 给调用方
+  /// 决定是否阻断导航，绝不带 Cookie 值。
+  #[cfg(windows)]
+  async fn sync_gemini_rotated_cookie_to_webview(
+    webview: &tauri::Webview,
+    profile_dir: &Path,
+  ) -> Result<(), String> {
+    let specs =
+      platform::read_windows_cookie_specs(webview, vec!["google.com".to_string()]).await?;
+    let header = specs
+      .iter()
+      .filter(|s| !s.name.trim().is_empty())
+      .map(|s| format!("{}={}", s.name.trim(), s.value))
+      .collect::<Vec<_>>()
+      .join("; ");
+    if !crate::protocol_gemini::has_gemini_auth_cookie(&header) {
+      return Ok(());
+    }
+    let Some(rotated) =
+      crate::protocol_gemini::persisted_rotated_1psidts(profile_dir, &header)
+    else {
+      return Ok(());
+    };
+    let current = specs
+      .iter()
+      .find(|s| s.name == "__Secure-1PSIDTS")
+      .map(|s| s.value.clone());
+    if current.as_deref() == Some(rotated.as_str()) {
+      return Ok(());
+    }
+    let mut spec = specs
+      .iter()
+      .find(|s| s.name == "__Secure-1PSIDTS")
+      .cloned()
+      .unwrap_or(platform::ImportedCookieSpec {
+        name: "__Secure-1PSIDTS".to_string(),
+        value: String::new(),
+        domain: ".google.com".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: Some("none".to_string()),
+        max_age_secs: Some(180 * 86_400),
+      });
+    spec.value = rotated;
+    platform::write_windows_cookie_specs(webview, &[spec]).await
+  }
+
+  /// 网页热页存在时把协议轮换值回注其 Cookie 仓（群聊/直聊协议
+  /// 发送后）：网页下一次请求即用新值，不与协议互相踢登录。
+  #[cfg(desktop)]
+  async fn sync_gemini_rotated_cookie_to_warm(&self, app: &AppHandle, key: &AccountKey) {
+    #[cfg(windows)]
+    {
+      if !key.provider_id.is_gemini() {
+        return;
+      }
+      let (profile_dir, webview) = {
+        let locked = self.inner.lock().await;
+        let wv = locked
+          .warm_pool
+          .get(key)
+          .and_then(|entry| app.get_webview(&entry.webview_label));
+        (
+          locked.app_data_dir.join("profiles").join(&key.uuid),
+          wv,
+        )
+      };
+      if let Some(webview) = webview {
+        let _ = Self::sync_gemini_rotated_cookie_to_webview(&webview, &profile_dir).await;
+      }
+    }
+    #[cfg(not(windows))]
+    {
+      let _ = (app, key);
+    }
+  }
+
+  /// 网页模式下网页自己轮换的 PSIDTS 回写协议侧车（切回协议前
+  /// 调用）：以网页 Cookie 仓现读值为准，协议随后 effective
+  /// header 不会再拿旧轮换值覆盖。读不到就跳过，不阻断切换。
+  #[cfg(desktop)]
+  async fn sync_gemini_web_cookie_to_protocol(&self, app: &AppHandle, key: &AccountKey) {
+    if !key.provider_id.is_gemini() {
+      return;
+    }
+    let profile_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.join("profiles").join(&key.uuid)
+    };
+    if let Ok(header) = self.read_protocol_cookie_header_for_key(app, key).await {
+      if let Some(ts) =
+        crate::protocol_gemini::extract_cookie_value(&header, "__Secure-1PSIDTS")
+      {
+        crate::protocol_gemini::save_rotated_1psidts(&profile_dir, &header, &ts);
+        crate::protocol_gemini::invalidate_account_caches(&key.uuid);
+      }
+    }
+    self.invalidate_windows_protocol_cookie_cache(key);
+  }
+
+  /// 登录成功后若活动账号开着网页实验且还没有热页，补建网页舞台
+  /// （导入 Cookie / 系统浏览器登录回填后调用）。
+  #[cfg(desktop)]
+  async fn maybe_reopen_gemini_web_stage(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+  ) -> Option<ManagerSnapshot> {
+    if !key.provider_id.is_gemini() {
+      return None;
+    }
+    let should = {
+      let locked = self.inner.lock().await;
+      locked
+        .active_slot
+        .as_ref()
+        .is_some_and(|s| &s.account_key == key)
+        && !locked.warm_pool.contains_key(key)
+        && locked.store.accounts.iter().any(|a| {
+          a.provider_id == key.provider_id
+            && a.uuid == key.uuid
+            && Self::gemini_web_experiment_active(a)
+        })
+    };
+    if should {
+      self.switch_account_internal(app, key.clone(), true).await.ok()
+    } else {
+      None
+    }
   }
 
   async fn read_protocol_cookie_header_for_key(
@@ -11192,6 +11384,91 @@ impl SessionManager {
     }
   }
 
+  pub async fn set_gemini_web_experiment(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    enabled: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, raw_uuid, enabled);
+      Err("Gemini 网页实验仅桌面端可用".to_string())
+    }
+    #[cfg(desktop)]
+    {
+      let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+      let key = AccountKey {
+        provider_id: ProviderId::gemini(),
+        uuid: uuid.clone(),
+      };
+      // 切回协议前先把网页轮换值回写协议侧车（热页还在时现读）。
+      if !enabled {
+        self.sync_gemini_web_cookie_to_protocol(app, &key).await;
+      }
+      let (is_active, alias) = {
+        let mut locked = self.inner.lock().await;
+        let idx = locked
+          .store
+          .accounts
+          .iter()
+          .position(|a| a.provider_id.is_gemini() && a.uuid == uuid)
+          .ok_or_else(|| "未找到对应的 Gemini 账号记录".to_string())?;
+        if enabled && locked.store.accounts[idx].auth_state != AuthState::Authenticated {
+          return Err(
+            "请先在系统浏览器登录 Gemini 并完成 Cookie 校验，再开启网页实验".to_string(),
+          );
+        }
+        let now = now_ms();
+        let prev_ts = locked.store.accounts[idx].gemini_web_experiment_updated_at_ms;
+        locked.store.accounts[idx].gemini_web_experiment = Some(enabled);
+        locked.store.accounts[idx].gemini_web_experiment_updated_at_ms =
+          now.max(prev_ts.saturating_add(1));
+        // 协议能力不变量不碰：lightweight_chat 保持恒真。
+        locked.store.accounts[idx].lightweight_chat = true;
+        let alias = locked.store.accounts[idx].alias.clone();
+        if !enabled {
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+          }
+          locked.pending_open_urls.remove(&key);
+          locked.prewarm_failed.remove(&key);
+        }
+        save_store_atomic(&locked.store_path, &locked.store)?;
+        let is_active = locked
+          .active_slot
+          .as_ref()
+          .is_some_and(|s| s.account_key == key);
+        (is_active, alias)
+      };
+      if is_active {
+        // 活动账号立即按新模式重建舞台（开启建隔离网页、关闭回原生）。
+        let _snap = self.switch_account_internal(app, key, true).await?;
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some(if enabled {
+          format!("已为「{alias}」开启 Gemini 网页实验（仅单聊，群聊仍走原生协议）")
+        } else {
+          format!("已将「{alias}」切回 Gemini 原生协议单聊")
+        });
+        let snap = Self::snapshot_from_locked(&locked);
+        drop(locked);
+        self.emit_snapshot(app, &snap);
+        return Ok(snap);
+      }
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some(if enabled {
+          format!("已为「{alias}」开启 Gemini 网页实验（仅单聊，群聊仍走原生协议）")
+        } else {
+          format!("已将「{alias}」切回 Gemini 原生协议单聊")
+        });
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      Ok(snap)
+    }
+  }
+
   pub async fn set_account_lightweight_chat(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -11202,7 +11479,7 @@ impl SessionManager {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     if provider_id.is_gemini() && !enabled {
-      return Err("Gemini 为纯原生协议账号，不能关闭原生模式".to_string());
+      return Err("Gemini 协议能力不能关闭；网页单聊请用「网页实验」开关".to_string());
     }
     if !provider_id.is_hark() && !provider_id.is_muse() && !provider_id.is_gemini() {
       return Err("仅 Hark、Muse 与 Gemini 账号支持原生轻量单聊模式".to_string());
@@ -11855,6 +12132,9 @@ impl SessionManager {
 
       if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
         map.remove(&cancel_key);
+      }
+      if key.provider_id.is_gemini() {
+        mgr.sync_gemini_rotated_cookie_to_warm(&app_handle, &key).await;
       }
       if outcome_opt.is_none() {
         fwd_handle.abort();
@@ -13833,6 +14113,8 @@ impl SessionManager {
     // 本次合并里代理状态真变了的已有账号：合并锁内关掉旧 warm（旧 WebView 还在用旧代理），
     // 结尾若是活动账号再 reload 重开。
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
+    // 同步翻转了 Gemini 网页实验偏好的账号：活动舞台结尾跟随重建。
+    let mut gemini_web_changed_keys: Vec<AccountKey> = Vec::new();
     // 同步关掉过非活动页（含再平衡换节点关的）：结尾补一次预热链。
     let mut sync_closed_nonactive = false;
 
@@ -14006,6 +14288,25 @@ impl SessionManager {
           if incoming.lightweight_chat || existing.provider_id.is_gemini() {
             existing.lightweight_chat = true;
           }
+          // 网页实验偏好 LWW：旧版包字段缺失（None）不覆盖本地，
+          // 新版 Some 且时间戳更新才覆盖（关闭写 Some(false)）。
+          if existing.provider_id.is_gemini() {
+            if let Some(incoming_web) = incoming.gemini_web_experiment {
+              if incoming.gemini_web_experiment_updated_at_ms
+                > existing.gemini_web_experiment_updated_at_ms
+              {
+                if existing.gemini_web_experiment != Some(incoming_web) {
+                  gemini_web_changed_keys.push(AccountKey {
+                    provider_id: existing.provider_id.clone(),
+                    uuid: existing.uuid.clone(),
+                  });
+                }
+                existing.gemini_web_experiment = Some(incoming_web);
+                existing.gemini_web_experiment_updated_at_ms =
+                  incoming.gemini_web_experiment_updated_at_ms;
+              }
+            }
+          }
           if incoming.auth_updated_at_ms > existing.auth_updated_at_ms {
             existing.auth_updated_at_ms = incoming.auth_updated_at_ms;
           }
@@ -14045,6 +14346,9 @@ impl SessionManager {
           rec.timezone = tz_valid;
           if rec.provider_id.is_gemini() {
             rec.lightweight_chat = true;
+          } else {
+            rec.gemini_web_experiment = None;
+            rec.gemini_web_experiment_updated_at_ms = 0;
           }
           rec.auth_state = AuthState::Unknown;
           rec.cookie_expires_at_ms = None;
@@ -14396,6 +14700,20 @@ impl SessionManager {
     {
       // Cookie 刷新过的照旧；代理变了的也要走一遍——活动账号的 warm 已在合并时关掉，
       // 不 reload 右侧就是空白（上游 v0.6.0 只 reload refreshed_keys，有这个洞）。
+      // 网页偏好被同步翻转且正是活动账号：按新模式重建舞台
+      // （关->原生分支关热页，开->建隔离网页），不留错位舞台。
+      for key in &gemini_web_changed_keys {
+        let is_active = {
+          let locked = self.inner.lock().await;
+          locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|s| &s.account_key == key)
+        };
+        if is_active {
+          let _ = self.switch_account_internal(app, key.clone(), true).await;
+        }
+      }
       let mut reload_keys = refreshed_keys.clone();
       for key in &proxy_changed_keys {
         if !reload_keys.contains(key) {
@@ -14430,7 +14748,7 @@ impl SessionManager {
       });
     }
     #[cfg(not(desktop))]
-    let _ = (&proxy_changed_keys, sync_closed_nonactive);
+    let _ = (&proxy_changed_keys, &gemini_web_changed_keys, sync_closed_nonactive);
 
     let final_snap = self.get_snapshot().await;
 
@@ -15470,6 +15788,13 @@ impl SessionManager {
               a.auth_state == AuthState::Authenticated
                 && a.lightweight_chat
                 && (a.provider_id.is_hark() || a.provider_id.is_muse() || a.provider_id.is_gemini())
+                // Gemini 网页热页开着时不做协议状态刷新（会轮换
+                // Cookie 与网页打架）；网页仓现读已覆盖群聊发送。
+                && !(a.provider_id.is_gemini()
+                  && locked.warm_pool.contains_key(&AccountKey {
+                    provider_id: a.provider_id.clone(),
+                    uuid: a.uuid.clone(),
+                  }))
             })
             .map(|a| AccountKey {
               provider_id: a.provider_id.clone(),
@@ -16459,6 +16784,20 @@ impl SessionManager {
           return tauri::webview::NewWindowResponse::Deny;
         }
       }
+      // Gemini 弹窗窗没有账号 profile/代理绑定（通用弹窗实现），
+      // 放行会静默直连且无登录态：实验版一律拦截，https 外链交
+      // 系统浏览器，accounts.google.com 仍走上面的登录拦截语义。
+      if key_for_popup.provider_id.is_gemini()
+        && !matches!(
+          classify_top_level_url(&spec_for_popup, &url, true),
+          NavigationDecision::ExternalGoogleOAuth | NavigationDecision::AllowBlank
+        )
+      {
+        if matches!(url.scheme(), "https" | "http") && !Self::has_explicit_download_hint(&url) {
+          let _ = open::that_detached(url.as_str());
+        }
+        return tauri::webview::NewWindowResponse::Deny;
+      }
       let decision = classify_top_level_url(&spec_for_popup, &url, true);
       match decision {
         NavigationDecision::ExternalGoogleOAuth => {
@@ -17027,6 +17366,12 @@ impl SessionManager {
         "proxy": uses_proxy
       }),
     );
+    #[cfg(windows)]
+    if key.provider_id.is_gemini() {
+      // 导航前把协议轮换的 PSIDTS 注入网页仓；注入失败不阻断
+      // 打开（网页仓原 Cookie 可能仍有效），失效时走重新登录路径。
+      let _ = Self::sync_gemini_rotated_cookie_to_webview(webview, &profile_dir).await;
+    }
     webview.navigate(entry_url).map_err(|err| format!("导航到服务入口失败: {err}"))?;
 
     if uses_proxy {
@@ -17693,6 +18038,8 @@ impl SessionManager {
           .find(|a| {
             a.provider_id == key.provider_id
               && a.uuid == key.uuid
+              // Gemini 网页实验只手动打开，悬停不预热（风控/资源）。
+              && !a.provider_id.is_gemini()
               && !Self::uses_native_direct_stage(a)
           })
           .cloned()
@@ -17761,7 +18108,9 @@ impl SessionManager {
             HashSet::new()
           };
           let is_eligible_cold = |a: &AccountRecord| {
-            if a.lightweight_chat {
+            // Gemini 永不自动预热：lightweight 恒真已排除，这里
+            // 再显式守一道，网页实验开启也不例外。
+            if a.lightweight_chat || a.provider_id.is_gemini() {
               return false;
             }
             if !resolve_provider(&a.provider_id).is_some_and(|s| s.info.enabled) {
@@ -19570,6 +19919,28 @@ impl SessionManager {
 
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
+      // Gemini 登录失效：关掉网页热页回落登录卡，不让未登录网页
+      // 留在舞台上诱导内嵌登录。偏好保留，重登后恢复。
+      #[cfg(desktop)]
+      if key.provider_id.is_gemini() {
+        let snap2 = {
+          let mut locked = self.inner.lock().await;
+          let mut changed = false;
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+            changed = true;
+          }
+          if changed {
+            Self::apply_desktop_layout_locked(app, &locked);
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(snap2) = snap2 {
+          self.emit_snapshot(app, &snap2);
+        }
+      }
     }
   }
 
@@ -22187,6 +22558,10 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
   ) -> Result<(tauri::Webview, u64), String> {
+    // 群聊 Gemini 永远走协议，网页实验模式也不许群回合借网页发送。
+    if key.provider_id.is_gemini() {
+      return Err("Gemini 群成员走原生协议，不使用网页视图发送".to_string());
+    }
     // 等的是某一个具体实例：条目消失/换代/被关/被丢弃时这个实例
     // 永远不会就绪，立刻失败，不再干等 200×250ms。协议优先、
     // sent-unconfirmed 与账号锁都在调用方，这里只管网页页就绪。
@@ -23622,6 +23997,9 @@ impl SessionManager {
     )
     .await;
     let _ = fwd_handle.await;
+    if member_key.provider_id.is_gemini() {
+      self.sync_gemini_rotated_cookie_to_warm(app, member_key).await;
+    }
 
     match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(reply) => {
@@ -25401,6 +25779,8 @@ mod tests {
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
+      gemini_web_experiment: None,
+      gemini_web_experiment_updated_at_ms: 0,
       auth_updated_at_ms: 0,
     }
   }
@@ -25465,6 +25845,36 @@ mod tests {
       .is_err());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn gemini_web_experiment_stage_predicate() {
+    let mut acc = make_test_account(
+      ProviderId::gemini(),
+      "00000000-0000-4000-8000-000000000091",
+      "g1",
+    );
+    acc.lightweight_chat = true;
+    acc.auth_state = AuthState::Authenticated;
+    // 默认关：原生协议舞台。
+    assert!(SessionManager::uses_native_direct_stage(&acc));
+    assert!(!SessionManager::gemini_web_experiment_active(&acc));
+    // 开启且已登录（桌面）：网页舞台，协议不变量不变。
+    acc.gemini_web_experiment = Some(true);
+    #[cfg(desktop)]
+    {
+      assert!(SessionManager::gemini_web_experiment_active(&acc));
+      assert!(!SessionManager::uses_native_direct_stage(&acc));
+    }
+    assert!(acc.lightweight_chat);
+    // 未登录回落原生登录卡，偏好保留。
+    acc.auth_state = AuthState::LoggedOut;
+    assert!(!SessionManager::gemini_web_experiment_active(&acc));
+    assert!(SessionManager::uses_native_direct_stage(&acc));
+    // 显式关闭同样回原生。
+    acc.auth_state = AuthState::Authenticated;
+    acc.gemini_web_experiment = Some(false);
+    assert!(SessionManager::uses_native_direct_stage(&acc));
   }
 
   #[test]

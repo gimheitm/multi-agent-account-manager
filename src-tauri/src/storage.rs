@@ -517,6 +517,14 @@ pub struct AccountRecord {
   pub cookie_session_only: bool,
   #[serde(default)]
   pub lightweight_chat: bool,
+  /// Gemini 网页实验偏好（仅单聊舞台；None=旧版/未设置，默认关）。
+  /// 与 lightweight_chat 正交：后者对 Gemini 恒真表示协议能力，
+  /// 群聊/直聊协议门控只看后者，网页模式绝不改它。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gemini_web_experiment: Option<bool>,
+  /// 网页实验偏好 LWW 时间戳：旧版包字段缺失（None）不覆盖本地。
+  #[serde(default)]
+  pub gemini_web_experiment_updated_at_ms: u64,
   /// 最近一次确认登录态（探针变为已登录/导入 Cookie）的时间，同步合并时门控 Cookie 写入。
   #[serde(default)]
   pub auth_updated_at_ms: u64,
@@ -1216,6 +1224,23 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
           .or_else(|| item_obj.get("lightweight_chat"))
           .and_then(|v| v.as_bool())
           .unwrap_or(false);
+      let gemini_web_experiment = if provider_id.is_gemini() {
+        item_obj
+          .get("geminiWebExperiment")
+          .or_else(|| item_obj.get("gemini_web_experiment"))
+          .and_then(|v| v.as_bool())
+      } else {
+        None
+      };
+      let gemini_web_experiment_updated_at_ms = if gemini_web_experiment.is_some() {
+        item_obj
+          .get("geminiWebExperimentUpdatedAtMs")
+          .or_else(|| item_obj.get("gemini_web_experiment_updated_at_ms"))
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0)
+      } else {
+        0
+      };
       let auth_updated_at_ms = item_obj
         .get("authUpdatedAtMs")
         .or_else(|| item_obj.get("auth_updated_at_ms"))
@@ -1346,6 +1371,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         cookie_expires_at_ms,
         cookie_session_only,
         lightweight_chat,
+        gemini_web_experiment,
+        gemini_web_experiment_updated_at_ms,
         auth_updated_at_ms,
       });
     }
@@ -2844,6 +2871,52 @@ mod tests {
       store.direct_chats[0].provider_id,
       Some(crate::providers::ProviderId::hark())
     );
+  }
+
+  #[test]
+  fn migrate_gemini_web_experiment_defaults_off_and_roundtrips() {
+    let raw = json!({
+      "version": 2,
+      "accounts": [
+        {
+          "providerId": "gemini",
+          "uuid": "00000000-0000-4000-8000-000000000081",
+          "alias": "g-old",
+          "authState": "authenticated"
+        },
+        {
+          "providerId": "gemini",
+          "uuid": "00000000-0000-4000-8000-000000000082",
+          "alias": "g-web",
+          "authState": "authenticated",
+          "geminiWebExperiment": true,
+          "geminiWebExperimentUpdatedAtMs": 12345
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000083",
+          "alias": "m1",
+          "authState": "authenticated",
+          "geminiWebExperiment": true,
+          "geminiWebExperimentUpdatedAtMs": 999
+        }
+      ]
+    });
+    let (store, _) = migrate_from_value(raw).expect("migrate gemini web experiment");
+    assert_eq!(store.accounts.len(), 3);
+    // 旧数据无字段：默认关（None），lightweight 仍恒真。
+    assert_eq!(store.accounts[0].gemini_web_experiment, None);
+    assert_eq!(store.accounts[0].gemini_web_experiment_updated_at_ms, 0);
+    assert!(store.accounts[0].lightweight_chat);
+    assert_eq!(store.accounts[1].gemini_web_experiment, Some(true));
+    assert_eq!(store.accounts[1].gemini_web_experiment_updated_at_ms, 12345);
+    assert!(store.accounts[1].lightweight_chat);
+    // 非 Gemini 账号的字段被剥掉，不串台。
+    assert_eq!(store.accounts[2].gemini_web_experiment, None);
+    let reserialized = serde_json::to_value(&store).expect("serialize store");
+    let (roundtrip, _) = migrate_from_value(reserialized).expect("roundtrip");
+    assert_eq!(roundtrip.accounts[1].gemini_web_experiment, Some(true));
+    assert_eq!(roundtrip.accounts[1].gemini_web_experiment_updated_at_ms, 12345);
   }
 
   #[test]
