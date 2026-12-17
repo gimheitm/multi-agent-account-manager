@@ -5242,7 +5242,8 @@ function renderMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): st
     `
     : `${mobileSyncBtn}${mobileThemeBtn}${mobileSettingsBtn}${mobileUpdateBtn}<button id="open-site-btn" class="icon-btn primary" type="button">打开官网 ${ICON_EXTERNAL}</button>`;
 
-  const showSmartTools = provider.enabled && providerAccounts.length >= 2 && state.conflicts.length === 0;
+  // 单账号也显示三按钮与多账号对齐，避免只剩整条代理池；0 账号空列表不显示。
+  const showSmartTools = provider.enabled && providerAccounts.length >= 1 && state.conflicts.length === 0;
   const showPoolTool = provider.enabled && supportsProxy && state.conflicts.length === 0;
   const listToolbarHtml =
     showSmartTools || showPoolTool
@@ -5251,10 +5252,10 @@ function renderMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): st
           ${
             showSmartTools
               ? `
-            <button id="smart-switch-btn" class="toolbar-chip" type="button" title="切换到剩余可用额度最多的账号">
+            <button id="smart-switch-btn" class="toolbar-chip" type="button" title="${provider.id === "gemini" ? "Gemini 暂无额度数据，无法按余量切换" : "切换到剩余可用额度最多的账号"}">
               ${ICON_BOLT}<span>余量最多</span>
             </button>
-            <button id="sort-quota-btn" class="toolbar-chip" type="button" title="按剩余可用额度从高到低排序">
+            <button id="sort-quota-btn" class="toolbar-chip" type="button" title="${provider.id === "gemini" ? "Gemini 暂无额度数据，无法按额度排序" : "按剩余可用额度从高到低排序"}">
               ${ICON_SORT}<span>按额度</span>
             </button>
           `
@@ -9971,6 +9972,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
     const candidates = state.accounts.filter((a) => a.providerId === targetPid);
     if (candidates.length === 0) return;
+    // Gemini 无额度探测：按钮保留对齐布局，但不假装能按余量选号。
+    if (
+      targetPid === "gemini" &&
+      !candidates.some((a) => typeof a.quotaPercent === "number" || a.quotaDetail)
+    ) {
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: "Gemini 暂无额度数据，无法按余量切换" };
+        rerenderPreservingScroll();
+      }
+      return;
+    }
     const ranked = [...candidates]
       .filter((a) => scoreAccountAvailability(a, findAccountPageError(state, a)).available)
       .sort((a, b) => compareAccountAvailability(a, b, state));
@@ -10017,7 +10029,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#sort-quota-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
     const candidates = state.accounts.filter((a) => a.providerId === provider.id);
-    if (candidates.length <= 1) return;
+    if (
+      provider.id === "gemini" &&
+      !candidates.some((a) => typeof a.quotaPercent === "number" || a.quotaDetail)
+    ) {
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: "Gemini 暂无额度数据，无法按额度排序" };
+        rerenderPreservingScroll();
+      }
+      return;
+    }
+    if (candidates.length <= 1) {
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: "只有一个账号，无需按额度排序" };
+        rerenderPreservingScroll();
+      }
+      return;
+    }
     const sorted = [...candidates].sort((a, b) => compareAccountAvailability(a, b, state));
     const orderedUuids = sorted.map((a) => a.uuid);
     const changed = orderedUuids.some((u, idx) => u !== candidates[idx].uuid);
