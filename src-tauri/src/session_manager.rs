@@ -1773,7 +1773,18 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         const SINGLE_APPROVE_BTN_RE = /^(?:允许(?!.*(?:始终|总是))[^，。！？]{0,10}|本次允许|仅允许一次|批准(?!.*(?:始终|总是))[^，。！？]{0,10}|同意(?:并继续)?|确认授权|确认允许|继续执行|allow(?!\s+always)(?:\s+(?:once|this\s+time|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
         const APPROVE_BTN_RE = /^(?:(?:允许|本次允许|仅允许一次|始终允许|总是允许|批准|始终批准)[^，。！？]{0,18}|同意(?:并继续)?|确认授权|确认允许|继续执行|(?:allow|always\s+allow|approve|always\s+approve|authorize|grant)(?:\s+[\w\s'-]{1,28})?)$/i;
         const REJECT_BTN_RE = /^(?:(?:拒绝|不允许|不批准)[^，。！？]{0,12}|取消|暂不|以后再说|(?:deny|decline|reject|don't allow|do not allow)(?:\s+[\w\s'-]{1,20})?|cancel|block|never|not now)$/i;
-        const MODAL_BOX_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
+        // 上游 v0.9.2：登录/验证页绝不自动点（Meta/Google/Apple/Microsoft
+        // 同意页的「同意/批准」是登录授权，不是助手工具审批）。
+        const AUTH_PAGE_HOST_RE = /(?:^|\.)(?:auth\.meta\.(?:com|ai)|facebook\.com|instagram\.com|accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com)$/i;
+        const AUTH_PAGE_PATH_RE = /\/(?:login|signin|oauth2?|checkpoint|2fa|verify|sso)(?:[/?#._-]|$)/i;
+        // 裸短词太歧义（同意/批准/approve/accept）：全是这类候选时必须有
+        // 拒绝按钮作对照，或身处 modal 且文案命中 PROMPT。
+        const SHORT_AMBIGUOUS_BTN_RE = /^(?:批准|同意|approve|accept)$/i;
+        // 空状态面板（暂无待审批之类）不是审批卡，容器直接跳过。
+        const EMPTY_PANEL_RE = /暂无|没有(?:任何)?待|无待(?:审批|处理|授权)|no\s+(?:pending|new|outstanding)\b|nothing\s+(?:to\s+)?(?:approve|review|here)|empty\s+(?:panel|state)/i;
+        const DIALOG_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog';
+        const EMBEDDED_CARD_SEL = '[class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
+        const MODAL_BOX_SEL = DIALOG_SEL + ', ' + EMBEDDED_CARD_SEL;
         const clickedAt = new WeakMap();
         const getBtnLabel = (b) => ((b.innerText || b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
         const isElVisible = (el) => {
@@ -1794,43 +1805,85 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         };
         const isActionableBtn = (b) => {
           if (!isElVisible(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-          if (b.closest && b.closest('nav, aside')) return false;
+          // tab/switch/menuitem 与带 aria-pressed/selected 的都是切换/
+          // 导航控件，不是审批决定；nav/aside/header/tablist 里的同理。
+          const role = (b.getAttribute('role') || '').toLowerCase();
+          if (role === 'tab' || role === 'switch' || role.startsWith('menuitem')) return false;
+          if (b.hasAttribute('aria-pressed') || b.hasAttribute('aria-selected')) return false;
+          if (b.closest && b.closest('nav, aside, header, [role="tablist"]')) return false;
           return true;
+        };
+        // mode: 'dialog' 只扫该 dialog 内；'embedded' 只认 approval/
+        // permission 类名或 testid 的内嵌卡容器且必须有拒绝按钮；
+        // 'general' 为 hybrid 原全页扫描（无可见 dialog 时才用）。
+        const scanApprovalScope = (root, mode) => {
+          const allBtns = root.querySelectorAll('button, [role="button"]');
+          for (const b of allBtns) {
+            if (!isActionableBtn(b)) continue;
+            const lbl = getBtnLabel(b);
+            if (!APPROVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl) || DANGER_RE.test(lbl)) continue;
+            let cur = b.parentElement;
+            for (let step = 0; step < 7 && cur && cur !== document.body && cur !== document.documentElement; step++) {
+              if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE' || cur.tagName === 'HEADER') break;
+              let isModal = false;
+              let isEmbedded = false;
+              try { isModal = typeof cur.matches === 'function' && cur.matches(MODAL_BOX_SEL); } catch (_) {}
+              try { isEmbedded = typeof cur.matches === 'function' && cur.matches(EMBEDDED_CARD_SEL); } catch (_) {}
+              if (mode === 'embedded' && !isEmbedded) {
+                if (cur === root) break;
+                cur = cur.parentElement;
+                continue;
+              }
+              if (!isModal && cur.querySelector && cur.querySelector('textarea, [contenteditable="true"]')) break;
+              const txt = (cur.innerText || cur.textContent || '').trim();
+              if (txt.length > 2200) break;
+              if (txt.length >= 6) {
+                if (DANGER_RE.test(txt)) break;
+                if (EMPTY_PANEL_RE.test(txt)) {
+                  if (cur === root) break;
+                  cur = cur.parentElement;
+                  continue;
+                }
+                if (PROMPT_RE.test(txt)) {
+                  const boxBtns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter(isActionableBtn);
+                  const hasReject = boxBtns.some((x) => REJECT_BTN_RE.test(getBtnLabel(x)));
+                  const approveBtns = boxBtns.filter((x) => {
+                    const xLbl = getBtnLabel(x);
+                    return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !DANGER_RE.test(xLbl);
+                  });
+                  const allShort = approveBtns.length > 0
+                    && approveBtns.every((x) => SHORT_AMBIGUOUS_BTN_RE.test(getBtnLabel(x)));
+                  let qualified = mode === 'embedded' ? hasReject : (hasReject || isModal);
+                  if (allShort && !(hasReject || (isModal && PROMPT_RE.test(txt)))) qualified = false;
+                  if (qualified && approveBtns.length > 0) {
+                    const picked = approveBtns.find((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))) || approveBtns[0];
+                    return { box: cur, button: picked, text: txt };
+                  }
+                }
+              }
+              if (cur === root) break;
+              cur = cur.parentElement;
+            }
+          }
+          return null;
         };
         const findApprovalTarget = () => {
           try {
-            const allBtns = document.querySelectorAll('button, [role="button"]');
-            for (const b of allBtns) {
-              if (!isActionableBtn(b)) continue;
-              const lbl = getBtnLabel(b);
-              if (!APPROVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl) || DANGER_RE.test(lbl)) continue;
-              let cur = b.parentElement;
-              for (let step = 0; step < 7 && cur && cur !== document.body && cur !== document.documentElement; step++) {
-                if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE') break;
-                let isModal = false;
-                try { isModal = typeof cur.matches === 'function' && cur.matches(MODAL_BOX_SEL); } catch (_) {}
-                if (!isModal && cur.querySelector && cur.querySelector('textarea, [contenteditable="true"]')) break;
-                const txt = (cur.innerText || cur.textContent || '').trim();
-                if (txt.length > 2200) break;
-                if (txt.length >= 6) {
-                  if (DANGER_RE.test(txt)) break;
-                  if (PROMPT_RE.test(txt)) {
-                    const boxBtns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter(isActionableBtn);
-                    const hasReject = boxBtns.some((x) => REJECT_BTN_RE.test(getBtnLabel(x)));
-                    if (hasReject || isModal) {
-                      const approveBtns = boxBtns.filter((x) => {
-                        const xLbl = getBtnLabel(x);
-                        return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !DANGER_RE.test(xLbl);
-                      });
-                      if (approveBtns.length > 0) {
-                        const picked = approveBtns.find((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))) || approveBtns[0];
-                        return { box: cur, button: picked, text: txt };
-                      }
-                    }
-                  }
-                }
-                cur = cur.parentElement;
-              }
+            const host = (location.hostname || '').toLowerCase();
+            if (AUTH_PAGE_HOST_RE.test(host) || AUTH_PAGE_PATH_RE.test(location.pathname || '')) return null;
+            // 分层：可见 dialog 先扫（决定只在最上层做）；dialog 里没有
+            // 再严格扫内嵌审批卡，无关 modal 开着也不漏 Muse 内嵌卡，
+            // 但不点 modal 后面的普通页面按钮。无可见 dialog 时才走
+            // hybrid 原全页扫描，保住无类名标记的内嵌卡。
+            const dialogs = Array.from(document.querySelectorAll(DIALOG_SEL)).filter(isElVisible);
+            for (const dlg of dialogs) {
+              const target = scanApprovalScope(dlg, 'dialog');
+              if (target) return target;
+            }
+            if (document.body) {
+              const embedded = scanApprovalScope(document.body, 'embedded');
+              if (embedded) return embedded;
+              if (dialogs.length === 0) return scanApprovalScope(document.body, 'general');
             }
           } catch (_) {}
           return null;
@@ -7262,6 +7315,32 @@ impl SessionManager {
     }
   }
 
+  /// 账号级协议串行锁（上游 v0.9.2）：单聊/审批/浏览器伴侣与群聊回合
+  /// 共用 group_member_locks 同一张表，同账号协议请求严格串行，避免
+  /// 共用主会话串话、Cookie 轮换互踩。外部 API/CLI 成员不是站内
+  /// 账号，返回 None 不上锁。锁序：群聊代理组 -> 账号；单聊/伴侣只
+  /// 拿账号锁；轻量状态刷新只拿代理组锁且在释放账号锁后才 spawn，
+  /// 故无反序。auto_resolve_protocol_approvals 内部不回调本函数，
+  /// 无重入。
+  async fn acquire_account_protocol_channel(
+    &self,
+    key: &AccountKey,
+  ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if key.provider_id.is_external() {
+      return None;
+    }
+    let lock = {
+      let mut locked = self.inner.lock().await;
+      Arc::clone(
+        locked
+          .group_member_locks
+          .entry(key.clone())
+          .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+      )
+    };
+    Some(lock.lock_owned().await)
+  }
+
   fn expand_proxy_pool_entries(raw_lines: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -11283,7 +11362,9 @@ impl SessionManager {
     emit_notice: bool,
   ) -> Result<ManagerSnapshot, String> {
     let _proxy_guard = self.acquire_proxy_group_lock(&key).await;
-    let proxy_url = {
+    // 与代理同一次加锁快照登录态：下面空 Cookie 是否只是瞬时读不到，
+    // 就看快照时刻是否已登录 / 刚更新过登录态（上游 v0.9.2）。
+    let (proxy_url, was_authenticated, auth_updated_at_ms) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -11292,12 +11373,45 @@ impl SessionManager {
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .ok_or_else(|| "未找到对应的账号记录".to_string())?
         .clone();
-      Self::resolve_account_effective_proxy(&locked.store, &acc)?
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
+      (
+        proxy_url,
+        acc.auth_state == AuthState::Authenticated,
+        acc.auth_updated_at_ms,
+      )
     };
-    let cookie_header = self
+    // 读失败不盲目当空登录态清掉：先记下失败，与空 Cookie 一起走
+    // 下面的瞬时判定；判定不成立才落回原路径（空头 -> NeedsAuth）。
+    let (cookie_header, cookie_read_failed) = match self
       .read_protocol_cookie_header_for_key(app, &key)
       .await
-      .unwrap_or_default();
+    {
+      Ok(header) => (header, false),
+      Err(_) => (String::new(), true),
+    };
+    // 已登录账号（或 120 秒内刚导入/确认登录）一时读不到 Cookie，
+    // 多半是网页轮换/存储未落盘的瞬时空读：原样返回快照，不清额度、
+    // 不改登录态、不关 Gemini 热页，等下一次同步自愈。非轻量协议
+    // 服务（Today/外部）不在本函数处理范围，保持原 Err 路径。
+    let lightweight_provider =
+      key.provider_id.is_hark() || key.provider_id.is_muse() || key.provider_id.is_gemini();
+    let transient_empty = lightweight_provider
+      && (cookie_read_failed
+        || cookie_header.trim().is_empty()
+        || (key.provider_id.is_gemini()
+          && !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header)));
+    if transient_empty
+      && (was_authenticated || now_ms().saturating_sub(auth_updated_at_ms) <= 120_000)
+    {
+      let mut locked = self.inner.lock().await;
+      if emit_notice {
+        locked.notice = Some("暂未读取到最新登录 Cookie，请稍后重试".to_string());
+      }
+      let snap = Self::snapshot_from_locked(&locked);
+      drop(locked);
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
+    }
 
     if key.provider_id.is_hark() {
       match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
@@ -12113,6 +12227,22 @@ impl SessionManager {
         return;
       }
 
+      // 账号协议串行锁在读 Cookie 前拿（上游 v0.9.2）：等锁可被
+      // 取消打断；持有到发送+自动审批结束，Ok 分支在 spawn 轻量
+      // 刷新（只拿代理组锁）前显式释放，避免锁序反转。
+      let account_guard = match tokio::select! {
+        _ = &mut cancel_rx => None,
+        guard = mgr.acquire_account_protocol_channel(&key) => Some(guard),
+      } {
+        Some(guard) => guard,
+        None => {
+          if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
+            map.remove(&cancel_key);
+          }
+          let _ = mgr.finalize_cancelled_direct_reply(&app_handle, &key, &assistant_msg_id).await;
+          return;
+        }
+      };
       let cookie_header = mgr
         .read_protocol_cookie_header_for_key(&app_handle, &key)
         .await
@@ -12288,6 +12418,7 @@ impl SessionManager {
               true,
             )
             .await;
+          drop(account_guard);
           let mgr_q = Arc::clone(&mgr);
           let app_q = app_handle.clone();
           let key_q = key.clone();
@@ -12648,6 +12779,21 @@ impl SessionManager {
     let mid = msg_id.to_string();
     tauri::async_runtime::spawn(async move {
       let cancel_key = (key.provider_id.clone(), key.uuid.clone(), mid.clone());
+      // 与单聊同一把账号协议串行锁：读 Cookie 前拿、等锁可取消、
+      // 持有到审批续跑+自动审批结束，Ok 分支 spawn 轻量刷新前释放。
+      let account_guard = match tokio::select! {
+        _ = &mut cancel_rx => None,
+        guard = mgr.acquire_account_protocol_channel(&key) => Some(guard),
+      } {
+        Some(guard) => guard,
+        None => {
+          if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
+            map.remove(&cancel_key);
+          }
+          let _ = mgr.finalize_cancelled_direct_reply(&app_handle, &key, &mid).await;
+          return;
+        }
+      };
       let cookie_header = mgr
         .read_protocol_cookie_header_for_key(&app_handle, &key)
         .await
@@ -12813,6 +12959,7 @@ impl SessionManager {
               true,
             )
             .await;
+          drop(account_guard);
           let mgr_q = Arc::clone(&mgr);
           let app_q = app_handle.clone();
           let key_q = key.clone();
@@ -13782,6 +13929,15 @@ impl SessionManager {
       return res;
     }
 
+    // 浏览器伴侣与单聊/群聊共用账号协议串行锁：读 Cookie 前拿、
+    // 等锁可取消、持有到发送+自动审批结束（函数返回时释放）。
+    let _account_guard = match tokio::select! {
+      _ = &mut cancel_rx => None,
+      guard = self.acquire_account_protocol_channel(&key) => Some(guard),
+    } {
+      Some(guard) => guard,
+      None => return Err("__CANCELLED__".to_string()),
+    };
     let cookie_header = self
       .read_protocol_cookie_header_for_key(app, &key)
       .await?;
@@ -24962,17 +25118,10 @@ impl SessionManager {
     // 锁，故无反序。无重入：回合内部不回调 run_group_member_turn，自动
     // 换号/评审/A2A 接力都在本回合返回（守卫已释放）后才发起下一回合。
     // API/CLI 外部成员不是站内账号，不上此锁。
+    // 与单聊/审批/伴侣共用同一把账号协议串行锁（helper 内对外部
+    // 成员返回 None；这里仍按 WebView 传输把关，行为与原先一致）。
     let _member_guard = if matches!(transport, ResolvedMemberTransport::WebView { .. }) {
-      let member_lock = {
-        let mut locked = self.inner.lock().await;
-        Arc::clone(
-          locked
-            .group_member_locks
-            .entry(member_key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
-      };
-      Some(member_lock.lock_owned().await)
+      self.acquire_account_protocol_channel(member_key).await
     } else {
       None
     };
@@ -28816,5 +28965,36 @@ mod tests {
     assert_eq!(page_error_retry_decision(Some((true,false,false,false)), 0), PageErrorRetryDecision::Skip("skipped_auth"));
     assert_eq!(page_error_retry_decision(Some((false,true,false,false)), 0), PageErrorRetryDecision::Skip("skipped_logged_out"));
     assert_eq!(page_error_retry_decision(Some((false,false,false,true)), 0), PageErrorRetryDecision::Skip("skipped_other"));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn auto_approve_watcher_v092_guards_present() {
+    // JS 内嵌字符串无类型检查：锁住上游 v0.9.2 的关键正则/选择器，
+    // 防后续改 watcher 时误删登录页/短词/空面板/分层守卫。
+    for needle in [
+      "AUTH_PAGE_HOST_RE",
+      r"auth\.meta",
+      r"accounts\.google",
+      r"appleid\.apple",
+      r"login\.microsoftonline",
+      "AUTH_PAGE_PATH_RE",
+      "checkpoint",
+      "SHORT_AMBIGUOUS_BTN_RE",
+      "批准|同意|approve|accept",
+      "EMPTY_PANEL_RE",
+      "aria-pressed",
+      "aria-selected",
+      "menuitem",
+      r#"[role="tablist"]"#,
+      "DIALOG_SEL",
+      "EMBEDDED_CARD_SEL",
+      "scanApprovalScope",
+    ] {
+      assert!(
+        LOGIN_CAPTURE_INIT_JS.contains(needle),
+        "auto-approve watcher missing {needle}"
+      );
+    }
   }
 }

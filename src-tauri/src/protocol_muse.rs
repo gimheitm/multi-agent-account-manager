@@ -2413,10 +2413,11 @@ fn muse_message_done_has_pending_work(payload: &Value) -> bool {
   false
 }
 
-// ---- Muse history recovery by sent_node_id（上游 v0.9.0，只搬文本恢复）----
-// 流结束仍无正文时，按本轮发送的 node_id 在 /chat/history 里定位本轮
-// user 条目，提取其后、下一条 user 之前的 assistant 文本。只读恢复、
-// 不重发，与 SentUnconfirmed 语义兼容。媒体候选/side-chat 不搬。
+// ---- Muse history recovery by sent_node_id（上游 v0.9.0 文本恢复，
+// v0.9.2 扩到部分正文合并/媒体/断连重连）----
+// 按本轮发送的 node_id 在 /chat/history 里定位本轮 user 条目，提取
+// 其后、下一条 user 之前的 assistant 文本与媒体。只读恢复、不重发，
+// 与 SentUnconfirmed 语义兼容。
 
 fn muse_field<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
   [entry, entry.get("payload").unwrap_or(&Value::Null)]
@@ -2610,6 +2611,168 @@ fn extract_current_turn_history_reply_text(hist_val: &Value, sent_node_id: &str)
   chunks.join("\n\n")
 }
 
+/// 历史正文与实时已收正文的合并（上游 v0.9.2）：历史为空不覆盖；
+/// 当前为空直接采用；历史更长且包含当前（同一回复的完整版），或
+/// 还没见 message_done（当前只是断连前的部分、历史可能已续写成
+/// 另一形态）时采用历史。已见 done 且历史不包含当前时不替换——
+/// 那多半是另一条消息，别把已定版的回复换掉。
+fn merge_recovered_text(cur: &str, rec: &str, saw_done: bool) -> String {
+  let cur_trim = cur.trim();
+  let rec_trim = rec.trim();
+  if rec_trim.is_empty() {
+    return cur.to_string();
+  }
+  if cur_trim.is_empty()
+    || (rec_trim.chars().count() > cur_trim.chars().count()
+      && (rec_trim.contains(cur_trim) || !saw_done))
+  {
+    rec.to_string()
+  } else {
+    cur.to_string()
+  }
+}
+
+/// 媒体候选判定，实时 message_done 与历史恢复共用同一套
+/// url/image_url/href 逻辑，避免两边口径漂移。
+fn muse_media_candidate(part: &Value) -> Option<(&'static str, &str)> {
+  let url = part
+    .get("url")
+    .or_else(|| part.get("image_url"))
+    .or_else(|| part.get("href"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?;
+  let ptype = part
+    .get("type")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+  let url_low = url.to_ascii_lowercase();
+  let is_media_ext = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm"]
+    .iter()
+    .any(|ext| url_low.split(['?', '#']).next().unwrap_or("").ends_with(ext));
+  let is_media = ptype == "image"
+    || ptype == "video"
+    || part.get("image_url").is_some()
+    || url.contains("/fs/raw/")
+    || is_media_ext;
+  if !is_media {
+    return None;
+  }
+  Some((if ptype == "video" { "video" } else { "image" }, url))
+}
+
+/// 本轮历史媒体的窄提取：只看 muse_history_turn 窗口内 role=
+/// assistant 且非 subagent 条目的 content / transcript assistant
+/// content。user 条目（用户上传）不在窗口内、也永不扫描，避免把
+/// 上传图回显成回复媒体。按源 URL 去重，并跳过实时已推送过的源。
+fn extract_current_turn_history_media(
+  hist_val: &Value,
+  sent_node_id: &str,
+  seen_source_urls: &HashSet<String>,
+) -> Vec<(String, String)> {
+  let mut out: Vec<(String, String)> = Vec::new();
+  let mut local_seen: HashSet<String> = HashSet::new();
+  for entry in muse_history_turn(hist_val, sent_node_id) {
+    let payload = entry.get("payload").unwrap_or(entry);
+    if history_entry_role(entry) != "assistant" || is_muse_subagent_event(entry, payload) {
+      continue;
+    }
+    let mut parts: Vec<&Value> = Vec::new();
+    for container in [entry, payload] {
+      match container.get("content") {
+        Some(Value::Array(arr)) => parts.extend(arr.iter()),
+        Some(obj @ Value::Object(_)) => parts.push(obj),
+        _ => {}
+      }
+      if let Some(msgs) = container
+        .get("transcript")
+        .and_then(|t| t.get("messages"))
+        .and_then(|m| m.as_array())
+      {
+        for m in msgs {
+          if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+          }
+          match m.get("content") {
+            Some(Value::Array(arr)) => parts.extend(arr.iter()),
+            Some(obj @ Value::Object(_)) => parts.push(obj),
+            _ => {}
+          }
+        }
+      }
+    }
+    for part in parts {
+      if let Some((kind, url)) = muse_media_candidate(part) {
+        if seen_source_urls.contains(url) || !local_seen.insert(url.to_string()) {
+          continue;
+        }
+        out.push((kind.to_string(), url.to_string()));
+      }
+    }
+  }
+  out
+}
+
+/// 短回复（无媒体、正文 <=100 字）多等一会儿：后续消息/媒体常在
+/// message_done 后几秒才到，2 秒就定版会截断；长回复保持 hybrid
+/// 原有 2 秒，不拖慢正常收尾。
+fn muse_settle_ms(state: &MuseStreamState) -> u64 {
+  if state.media.is_empty() && state.reply_text.trim().chars().count() <= 100 {
+    5000
+  } else {
+    2000
+  }
+}
+
+/// 流结束是否值得再读一次历史：空回复、经历过断连重连、或没见
+/// message_done（可能只收到部分）时恢复；无 sent_node_id（审批
+/// 恢复）不定位本轮，永不恢复。
+fn should_final_history_recover(state: &MuseStreamState, fatal_reconnects: u32) -> bool {
+  !state.sent_node_id.trim().is_empty()
+    && ((state.reply_text.trim().is_empty() && state.media.is_empty())
+      || fatal_reconnects > 0
+      || !state.saw_message_done)
+}
+
+/// 断连后重建 Noise 并按原 session_id 重新订阅（群聊绑定会话
+/// 原样带回，绝不 ensure_side_chat_session/新建会话，也绝不重发
+/// chat.stream 或审批决定——提问早已发出，这里只恢复事件流）。
+/// 成功才替换 conn；旧连接已排队的订阅行排到新连接队列前面，
+/// 不丢断连前已到达的正文。失败保留旧 conn 不动。
+async fn reconnect_and_resubscribe_muse(
+  conn: &mut MuseNoiseConn,
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: Option<&str>,
+) -> bool {
+  let mut fresh = match connect_muse_noise(client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    _ => return false,
+  };
+  let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+  let sub_body = if let Some(sid) = clean_sid {
+    serde_json::json!({ "delta_stream": true, "session_id": sid }).to_string()
+  } else {
+    serde_json::json!({ "delta_stream": true }).to_string()
+  };
+  if fresh
+    .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
+    .await
+    .is_err()
+  {
+    return false;
+  }
+  fresh.await_subscribe_ack(Duration::from_secs(2)).await;
+  let old_queued = std::mem::take(&mut conn.queued_sub_lines);
+  for line in old_queued.into_iter().rev() {
+    fresh.queued_sub_lines.push_front(line);
+  }
+  *conn = fresh;
+  true
+}
+
 async fn try_recover_muse_reply_from_history(
   conn: &mut MuseNoiseConn,
   client: &reqwest::Client,
@@ -2617,7 +2780,7 @@ async fn try_recover_muse_reply_from_history(
   cookie_header: &str,
   state: &mut MuseStreamState,
 ) {
-  if state.sent_node_id.trim().is_empty() || !state.reply_text.trim().is_empty() {
+  if state.sent_node_id.trim().is_empty() {
     return;
   }
   let hist_path = muse_history_path(state.session_id.as_deref());
@@ -2630,28 +2793,57 @@ async fn try_recover_muse_reply_from_history(
       Duration::from_secs(8),
     )
     .await;
-  if hist_res.is_err() {
-    // 连接可能已死：重连 Noise 再试一次（只读请求，重连安全）。
-    if let ProtocolOutcome::Ok(fresh_conn) =
-      connect_muse_noise(client, proxy_url, cookie_header).await
-    {
-      *conn = fresh_conn;
-      hist_res = conn
-        .unary_json(
-          SERVICE_DAEMON,
-          "GET",
-          &hist_path,
-          &[],
-          Duration::from_secs(8),
-        )
-        .await;
-    }
+  if hist_res.is_err()
+    && reconnect_and_resubscribe_muse(
+      conn,
+      client,
+      proxy_url,
+      cookie_header,
+      state.session_id.as_deref(),
+    )
+    .await
+  {
+    // 连接可能已死：重连并按原 session 重订阅后再试一次
+    // （只读请求，重连安全；不重发提问）。
+    hist_res = conn
+      .unary_json(
+        SERVICE_DAEMON,
+        "GET",
+        &hist_path,
+        &[],
+        Duration::from_secs(8),
+      )
+      .await;
   }
   if let Ok((st, hist_val)) = hist_res {
     if (200..300).contains(&st) {
       let recovered = extract_current_turn_history_reply_text(&hist_val, &state.sent_node_id);
-      if !recovered.trim().is_empty() {
-        state.reply_text = recovered;
+      state.reply_text =
+        merge_recovered_text(&state.reply_text, &recovered, state.saw_message_done);
+      let candidates = extract_current_turn_history_media(
+        &hist_val,
+        &state.sent_node_id,
+        &state.seen_media_source_urls,
+      );
+      for (kind, url) in candidates {
+        // 与实时路径一致：图片抓成 data URL（失败保留源 URL），
+        // 视频保留源 URL。
+        let final_url = if kind == "image" {
+          fetch_media_as_data_url(client, cookie_header, &url, "image/png", 4 * 1024 * 1024)
+            .await
+            .unwrap_or_else(|| url.clone())
+        } else {
+          url.clone()
+        };
+        if !state.media.iter().any(|existing| existing.url == final_url) {
+          state.media.push(GroupMediaAttachment {
+            kind,
+            url: final_url,
+            mime_type: None,
+            name: None,
+          });
+        }
+        state.seen_media_source_urls.insert(url);
       }
     }
   }
@@ -2660,6 +2852,8 @@ async fn try_recover_muse_reply_from_history(
 struct MuseStreamState {
   reply_text: String,
   media: Vec<GroupMediaAttachment>,
+  /// 实时已推送媒体的源 URL（data URL 转换前），历史恢复据此去重。
+  seen_media_source_urls: HashSet<String>,
   last_emit_at: Instant,
   last_emit_len: usize,
   last_text_at: Instant,
@@ -2800,28 +2994,13 @@ async fn process_muse_event_line(
                   .map(str::trim)
                   .filter(|s| !s.is_empty())
                 {
-                  let ptype = p
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                  let url_low = url.to_ascii_lowercase();
-                  let is_media_ext = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm"]
-                    .iter()
-                    .any(|ext| url_low.split(['?', '#']).next().unwrap_or("").ends_with(ext));
-                  let is_media = ptype == "image"
-                    || ptype == "video"
-                    || p.get("image_url").is_some()
-                    || url.contains("/fs/raw/")
-                    || is_media_ext;
-                  if is_media {
-                    let kind = if ptype == "video" { "video" } else { "image" };
+                  if let Some((kind, media_url)) = muse_media_candidate(p) {
                     let final_url = if kind == "image" {
-                      fetch_media_as_data_url(client, cookie_header, url, "image/png", 4 * 1024 * 1024)
+                      fetch_media_as_data_url(client, cookie_header, media_url, "image/png", 4 * 1024 * 1024)
                         .await
-                        .unwrap_or_else(|| url.to_string())
+                        .unwrap_or_else(|| media_url.to_string())
                     } else {
-                      url.to_string()
+                      media_url.to_string()
                     };
                     if !state.media.iter().any(|existing| existing.url == final_url) {
                       state.media.push(GroupMediaAttachment {
@@ -2830,6 +3009,8 @@ async fn process_muse_event_line(
                         mime_type: None,
                         name: None,
                       });
+                      // 记源 URL，历史恢复时同一媒体不再重复推送。
+                      state.seen_media_source_urls.insert(media_url.to_string());
                     }
                   } else if (url.starts_with("http://") || url.starts_with("https://"))
                     && !state.reply_text.contains(url)
@@ -2901,7 +3082,8 @@ async fn process_muse_event_line(
         if still_working {
           state.settle_deadline = None;
         } else {
-          state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+          state.settle_deadline =
+            Some(tokio::time::Instant::now() + Duration::from_millis(muse_settle_ms(state)));
         }
       }
       None
@@ -3051,9 +3233,11 @@ async fn stream_muse_reply(
   let hard_deadline = started_at + Duration::from_secs(240);
   let mut idle_deadline = started_at + Duration::from_secs(90);
   let mut last_probe_at = Instant::now();
+  let mut fatal_reconnects: u32 = 0;
   let mut state = MuseStreamState {
     reply_text: String::new(),
     media: Vec::new(),
+    seen_media_source_urls: HashSet::new(),
     last_emit_at: Instant::now(),
     last_emit_len: 0,
     last_text_at: Instant::now(),
@@ -3184,7 +3368,73 @@ async fn stream_muse_reply(
         }
         continue;
       }
-      Err(MuseReadErr::Fatal(_)) => break,
+      Err(MuseReadErr::Fatal(_)) => {
+        // 断连不等于提问没发：先处理已排队正文、结案 chat.stream
+        // 终局（flush 未收尾非 2xx），终局直接返回、保持原
+        // Ok/SentUnconfirmed 分界。无终局才重连重订阅 + 历史恢复
+        // 续等，绝不重发 chat.stream/审批决定。最多重连 3 次，
+        // 重连失败/超限/已过硬截止则落到原有收尾。
+        if let Some(res) = drain_muse_queued_sub_lines(
+          conn,
+          client,
+          cookie_header,
+          &mut state,
+          &progress_tx,
+          &ignored_approval_ids,
+        )
+        .await
+        {
+          return res;
+        }
+        if let Some(res) = take_muse_chat_stream_outcome(conn, &state, true) {
+          return res;
+        }
+        if tokio::time::Instant::now() < hard_deadline && fatal_reconnects < 3 {
+          fatal_reconnects += 1;
+          if reconnect_and_resubscribe_muse(
+            conn,
+            client,
+            proxy_url,
+            cookie_header,
+            state.session_id.as_deref(),
+          )
+          .await
+          {
+            if let Some(res) = drain_muse_queued_sub_lines(
+              conn,
+              client,
+              cookie_header,
+              &mut state,
+              &progress_tx,
+              &ignored_approval_ids,
+            )
+            .await
+            {
+              return res;
+            }
+            try_recover_muse_reply_from_history(conn, client, proxy_url, cookie_header, &mut state)
+              .await;
+            if !state.reply_text.trim().is_empty() {
+              if let Some(ref tx) = progress_tx {
+                let _ = tx.send(state.reply_text.clone());
+                state.last_emit_at = Instant::now();
+                state.last_emit_len = state.reply_text.len();
+              }
+            }
+            if (!state.reply_text.trim().is_empty() || !state.media.is_empty())
+              && state.saw_message_done
+            {
+              // 已有完整输出又断过连：只再等 800ms 收尾巴，不陪满空闲期。
+              state.settle_deadline =
+                Some(tokio::time::Instant::now() + Duration::from_millis(800));
+            }
+            idle_deadline =
+              (tokio::time::Instant::now() + Duration::from_secs(45)).min(hard_deadline);
+            continue;
+          }
+        }
+        break;
+      }
     };
     idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
 
@@ -3254,10 +3504,38 @@ async fn stream_muse_reply(
     return res;
   }
 
-  // 空回复先按 sent_node_id 从历史恢复（只读、不重发），恢复不到
-  // 才落 SentUnconfirmed。
-  if state.reply_text.trim().is_empty() && state.media.is_empty() {
+  // 收尾按 sent_node_id 从历史恢复（只读、不重发）：空回复、断过
+  // 连、或没见 message_done 都值得补一次正文/媒体，恢复不到才落
+  // SentUnconfirmed。断过连且恢复后仍无输出，再额外重连恢复一次
+  // （不计入 Fatal 重连次数）——第一次恢复时历史可能还没落盘。
+  if should_final_history_recover(&state, fatal_reconnects) {
     try_recover_muse_reply_from_history(conn, client, proxy_url, cookie_header, &mut state).await;
+    if state.reply_text.trim().is_empty() && state.media.is_empty() && fatal_reconnects > 0 {
+      if reconnect_and_resubscribe_muse(
+        conn,
+        client,
+        proxy_url,
+        cookie_header,
+        state.session_id.as_deref(),
+      )
+      .await
+      {
+        if let Some(res) = drain_muse_queued_sub_lines(
+          conn,
+          client,
+          cookie_header,
+          &mut state,
+          &progress_tx,
+          &ignored_approval_ids,
+        )
+        .await
+        {
+          return res;
+        }
+        try_recover_muse_reply_from_history(conn, client, proxy_url, cookie_header, &mut state)
+          .await;
+      }
+    }
   }
 
   if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
@@ -3474,6 +3752,9 @@ async fn send_on_connected_muse(
     // subscribe 只是订阅事件流，提问/审批决定还没发，回退网页安全。
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {}", e.message));
   }
+  // 等订阅生效再上传/发送，避免回复事件在订阅建立前发出而漏收
+  // （上游 v0.9.2；审批路径原本就有 2 秒 ack，不动）。
+  conn.await_subscribe_ack(Duration::from_millis(1200)).await;
 
   let mut items = if attachments.is_empty() {
     Vec::new()
@@ -3934,5 +4215,168 @@ mod tests {
     // 匹配不到本轮 user：不拿最后一轮冒充。
     assert_eq!(extract_current_turn_history_reply_text(&hist, "missing"), "");
     assert_eq!(extract_current_turn_history_reply_text(&hist, ""), "");
+  }
+
+  fn test_stream_state(
+    text: &str,
+    media_count: usize,
+    saw_done: bool,
+    sent_node_id: &str,
+  ) -> MuseStreamState {
+    MuseStreamState {
+      reply_text: text.to_string(),
+      media: (0..media_count)
+        .map(|i| GroupMediaAttachment {
+          kind: "image".to_string(),
+          url: format!("https://example.com/{i}.png"),
+          mime_type: None,
+          name: None,
+        })
+        .collect(),
+      seen_media_source_urls: HashSet::new(),
+      last_emit_at: Instant::now(),
+      last_emit_len: 0,
+      last_text_at: Instant::now(),
+      cur_msg_has_text: false,
+      need_paragraph_sep: false,
+      saw_message_done: saw_done,
+      last_activity_code: String::new(),
+      settle_deadline: None,
+      sent_node_id: sent_node_id.to_string(),
+      execution_id: None,
+      session_id: None,
+    }
+  }
+
+  #[test]
+  fn merge_recovered_text_quadrants() {
+    // 当前为空：直接采用历史；历史为空：保留当前。
+    assert_eq!(merge_recovered_text("", "完整回复", false), "完整回复");
+    assert_eq!(merge_recovered_text("  ", "完整回复", true), "完整回复");
+    assert_eq!(merge_recovered_text("已有正文", "", false), "已有正文");
+    assert_eq!(merge_recovered_text("已有正文", "  ", true), "已有正文");
+    // 历史更长且包含当前：无论是否见 done 都替换（同一回复完整版）。
+    assert_eq!(
+      merge_recovered_text("部分", "部分加后续", true),
+      "部分加后续"
+    );
+    assert_eq!(
+      merge_recovered_text("部分", "部分加后续", false),
+      "部分加后续"
+    );
+    // 历史更长但不包含当前：未见 done 替换（断连前只是部分），
+    // 已见 done 保留（不拿另一条消息换掉已定版回复）。
+    assert_eq!(
+      merge_recovered_text("断连前片段", "历史里的完整另一形态", false),
+      "历史里的完整另一形态"
+    );
+    assert_eq!(
+      merge_recovered_text("已定版回复", "历史里的完整另一形态", true),
+      "已定版回复"
+    );
+    // 历史不更长：不替换，哪怕包含关系成立或未见 done。
+    assert_eq!(merge_recovered_text("较长的当前正文", "较短", false), "较长的当前正文");
+    assert_eq!(merge_recovered_text("等长正文", "等长历史", false), "等长正文");
+  }
+
+  #[test]
+  fn muse_settle_ms_boundary() {
+    // 无媒体且 trim 后 <=100 字：5 秒；101 字：2 秒（按字符不按字节）。
+    assert_eq!(muse_settle_ms(&test_stream_state("", 0, true, "n")), 5000);
+    assert_eq!(
+      muse_settle_ms(&test_stream_state(&"字".repeat(100), 0, true, "n")),
+      5000
+    );
+    assert_eq!(
+      muse_settle_ms(&test_stream_state(&"字".repeat(101), 0, true, "n")),
+      2000
+    );
+    assert_eq!(
+      muse_settle_ms(&test_stream_state(&format!("  {}  ", "字".repeat(100)), 0, true, "n")),
+      5000
+    );
+    // 有媒体哪怕正文很短也只等 2 秒。
+    assert_eq!(muse_settle_ms(&test_stream_state("短", 1, true, "n")), 2000);
+    assert_eq!(muse_settle_ms(&test_stream_state("", 1, true, "n")), 2000);
+  }
+
+  #[test]
+  fn should_final_history_recover_predicate() {
+    // 空回复 / 断过连 / 没见 done：任一成立且有 sent_node 就恢复。
+    assert!(should_final_history_recover(
+      &test_stream_state("", 0, true, "node-1"),
+      0
+    ));
+    assert!(should_final_history_recover(
+      &test_stream_state("正文", 0, true, "node-1"),
+      1
+    ));
+    assert!(should_final_history_recover(
+      &test_stream_state("正文", 0, false, "node-1"),
+      0
+    ));
+    assert!(should_final_history_recover(
+      &test_stream_state("", 1, false, "node-1"),
+      0
+    ));
+    // 有输出、见 done、没断连：不恢复。
+    assert!(!should_final_history_recover(
+      &test_stream_state("正文", 0, true, "node-1"),
+      0
+    ));
+    assert!(!should_final_history_recover(
+      &test_stream_state("", 1, true, "node-1"),
+      0
+    ));
+    // 无 sent_node（审批恢复）：永不恢复，哪怕空回复又断连。
+    assert!(!should_final_history_recover(
+      &test_stream_state("", 0, false, ""),
+      3
+    ));
+    assert!(!should_final_history_recover(
+      &test_stream_state("", 0, false, "  "),
+      0
+    ));
+  }
+
+  #[test]
+  fn history_media_extraction_dedupes_and_skips_user_and_subagent() {
+    let hist = serde_json::json!({
+      "data": {"chat_events": [
+        {"event": "message.user", "payload": {"node_id": "node-1", "content": [
+          {"type": "image", "url": "https://example.com/user-upload.png"},
+          {"type": "text", "text": "看这张图"}
+        ]}},
+        {"event": "message.assistant", "payload": {"stream_lane": "subagent", "content": [
+          {"type": "image", "url": "https://example.com/subagent.png"}
+        ]}},
+        {"event": "message.assistant", "payload": {"content": [
+          {"type": "text", "text": "生成好了"},
+          {"type": "image", "url": "https://example.com/gen.png"},
+          {"type": "image", "url": "https://example.com/gen.png"},
+          {"image_url": "https://example.com/seen.jpg"},
+          {"type": "video", "href": "https://example.com/clip.mp4"},
+          {"type": "link", "url": "https://example.com/article"}
+        ]}},
+        {"event": "message.user", "payload": {"node_id": "node-2", "content": "下一轮"}},
+        {"event": "message.assistant", "payload": {"content": [
+          {"type": "image", "url": "https://example.com/next-turn.png"}
+        ]}}
+      ]}
+    });
+    let seen: HashSet<String> = ["https://example.com/seen.jpg".to_string()]
+      .into_iter()
+      .collect();
+    // 用户上传不回显、subagent 跳过、下一轮不串、源 URL 去重、
+    // 实时已推送（seen）跳过、非媒体链接不算媒体。
+    assert_eq!(
+      extract_current_turn_history_media(&hist, "node-1", &seen),
+      vec![
+        ("image".to_string(), "https://example.com/gen.png".to_string()),
+        ("video".to_string(), "https://example.com/clip.mp4".to_string()),
+      ]
+    );
+    assert!(extract_current_turn_history_media(&hist, "missing", &HashSet::new()).is_empty());
+    assert!(extract_current_turn_history_media(&hist, "", &HashSet::new()).is_empty());
   }
 }

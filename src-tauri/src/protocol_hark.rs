@@ -31,6 +31,26 @@ struct HarkMsgState {
   error: Option<String>,
   artifacts: Vec<Value>,
   pending_approval: Option<DirectApprovalRequest>,
+  /// 本地首次见到该消息的顺序（从 1 起）。服务端不保证多段回复的
+  /// 到达顺序与 id 顺序一致，合并多段时按它排序；预轮询失败时也靠它
+  /// 区分本轮回复与上一轮旧消息（防串话，上游 v0.9.2）。
+  first_seen_order: u64,
+}
+
+/// 为 id 分配首次见到顺序：已存在且 >0 时保持原值（快照重放/upsert
+/// 不改序），否则取现有最大值 +1（空表从 1 起，饱和不溢出）。
+fn allocate_hark_seen_order(messages: &HashMap<String, HarkMsgState>, id: &str) -> u64 {
+  if let Some(existing) = messages.get(id) {
+    if existing.first_seen_order > 0 {
+      return existing.first_seen_order;
+    }
+  }
+  messages
+    .values()
+    .map(|m| m.first_seen_order)
+    .max()
+    .unwrap_or(0)
+    .saturating_add(1)
 }
 
 fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
@@ -612,6 +632,7 @@ fn upsert_hark_approval_state(
   req: DirectApprovalRequest,
 ) {
   let id = format!("hark-approval-{}", req.approval_id);
+  let first_seen_order = allocate_hark_seen_order(messages, &id);
   messages.insert(
     id.clone(),
     HarkMsgState {
@@ -623,6 +644,7 @@ fn upsert_hark_approval_state(
       error: None,
       artifacts: Vec::new(),
       pending_approval: Some(req),
+      first_seen_order,
     },
   );
 }
@@ -689,6 +711,7 @@ fn apply_hark_frame_val_with_ctx(
                   .and_then(|v| v.as_str())
                   .unwrap_or("hark-approval-prompt")
                   .to_string();
+                let first_seen_order = allocate_hark_seen_order(messages, &id);
                 messages.insert(
                   id.clone(),
                   HarkMsgState {
@@ -700,6 +723,7 @@ fn apply_hark_frame_val_with_ctx(
                     error: Some("Hark 当前操作需要授权或交互确认，请切回「网页端」处理".to_string()),
                     artifacts: Vec::new(),
                     pending_approval: None,
+                    first_seen_order,
                   },
                 );
               }
@@ -852,6 +876,7 @@ fn upsert_hark_msg_with_ctx(
     .cloned()
     .unwrap_or_default();
   let pending_approval = extract_hark_pending_approval(m, cid, ignored_request_ids);
+  let first_seen_order = allocate_hark_seen_order(messages, id);
   messages.insert(
     id.to_string(),
     HarkMsgState {
@@ -863,6 +888,7 @@ fn upsert_hark_msg_with_ctx(
       error,
       artifacts,
       pending_approval,
+      first_seen_order,
     },
   );
 }
@@ -1069,6 +1095,54 @@ async fn upload_hark_attachments(
   Ok(out)
 }
 
+/// 单次 sync/poll。401/403 是登录失效，必须立刻上抛（调用方转
+/// NeedsAuth，绝不能当普通轮询失败吞掉后超时误报「已发送待确认」）；
+/// 其他非 2xx、网络错误、JSON 解析失败都只是这一轮没拿到数据，
+/// 返回 Ok(None) 让调用方按原节奏重试/继续（上游 v0.9.2）。
+async fn poll_hark_once(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  cid: &str,
+  manager_id: &str,
+) -> Result<Option<Value>, String> {
+  let resp = match client
+    .get(format!("{HARK_API_BASE}/sync/poll"))
+    .query(&[
+      ("conversationId", cid),
+      ("manager", manager_id),
+      ("v", "2"),
+      ("mode", "in_tab"),
+      ("dial", "initial"),
+      ("first", "1"),
+    ])
+    .headers(hark_headers(cookie_header))
+    .send()
+    .await
+  {
+    Ok(r) => r,
+    Err(_) => return Ok(None),
+  };
+  let status = resp.status().as_u16();
+  if status == 401 || status == 403 {
+    return Err("NEEDS_AUTH:Hark 登录已过期".to_string());
+  }
+  if !resp.status().is_success() {
+    return Ok(None);
+  }
+  Ok(resp.json::<Value>().await.ok())
+}
+
+/// Complete 后还需连续多少轮「无变化」才真正收尾（防截断）：短回复
+/// 在发送后 15 秒内最容易是工具调用前的过渡句，后续段落还没到，
+/// 要求更长的稳定期；其余情况 3 轮即可（上游 v0.9.2）。
+fn hark_required_settled_polls(text: &str, media_len: usize, elapsed: Duration) -> usize {
+  if text.chars().count() <= 80 && media_len == 0 && elapsed < Duration::from_secs(15) {
+    7
+  } else {
+    3
+  }
+}
+
 async fn poll_hark_reply(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -1078,6 +1152,8 @@ async fn poll_hark_reply(
   mut messages: HashMap<String, HarkMsgState>,
   ignored_request_ids: &HashSet<String>,
   pre_texts: Option<HashMap<String, String>>,
+  expected_response_id: Option<&str>,
+  pre_poll_ok: bool,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   // 不变式：只在提问已被服务端接受（messages/send 2xx）、或审批决定
@@ -1088,44 +1164,37 @@ async fn poll_hark_reply(
   let started_at = Instant::now();
   let hard_deadline = started_at + Duration::from_secs(240);
   let mut idle_deadline = started_at + Duration::from_secs(90);
+  // 防截断稳定计数：Complete 不立即返回，正文长度或媒体数一变就清零，
+  // 连续稳定达到要求轮数才收尾（多段回复的后续段可能晚几轮才到）。
+  let mut settled_polls = 0usize;
+  let mut prev_media_len = 0usize;
 
   while Instant::now() < idle_deadline && Instant::now() < hard_deadline {
-    let query: Vec<(&str, String)> = vec![
-      ("conversationId", cid.to_string()),
-      ("manager", manager_id.to_string()),
-      ("v", "2".to_string()),
-      ("mode", "in_tab".to_string()),
-      ("dial", "initial".to_string()),
-      ("first", "1".to_string()),
-    ];
-
-    if let Ok(poll_resp) = client
-      .get(format!("{HARK_API_BASE}/sync/poll"))
-      .query(&query)
-      .headers(hark_headers(cookie_header))
-      .send()
-      .await
-    {
-      if poll_resp.status().is_success() {
-        if let Ok(poll_json) = poll_resp.json::<Value>().await {
-          if let Some(frames) = poll_json.get("frames").and_then(|v| v.as_array()) {
-            for fr in frames {
-              if let Some(raw_str) = fr.as_str() {
-                apply_hark_frame_with_ctx(raw_str, cid, ignored_request_ids, &mut messages);
-              } else if fr.is_object() {
-                apply_hark_frame_val_with_ctx(fr, cid, ignored_request_ids, &mut messages);
-              }
+    match poll_hark_once(client, cookie_header, cid, manager_id).await {
+      Err(e) => {
+        let msg = e.strip_prefix("NEEDS_AUTH:").unwrap_or(&e).to_string();
+        return ProtocolOutcome::NeedsAuth(msg);
+      }
+      Ok(Some(poll_json)) => {
+        if let Some(frames) = poll_json.get("frames").and_then(|v| v.as_array()) {
+          for fr in frames {
+            if let Some(raw_str) = fr.as_str() {
+              apply_hark_frame_with_ctx(raw_str, cid, ignored_request_ids, &mut messages);
+            } else if fr.is_object() {
+              apply_hark_frame_val_with_ctx(fr, cid, ignored_request_ids, &mut messages);
             }
           }
         }
       }
+      Ok(None) => {}
     }
 
+    let prev_emitted_len = last_emitted.len();
     let allow_unchanged = started_at.elapsed() >= Duration::from_secs(15);
     let guard = pre_texts
       .as_ref()
       .map(|pt| (pt, &mut saw_change, allow_unchanged));
-    if let Some(outcome) = evaluate_hark_poll_state_inner(
+    match evaluate_hark_poll_state_inner(
       &messages,
       before_ids,
       &mut last_emitted,
@@ -1133,23 +1202,33 @@ async fn poll_hark_reply(
       &mut idle_deadline,
       hard_deadline,
       guard,
+      expected_response_id,
+      pre_poll_ok,
     ) {
-      match outcome {
-        HarkPollDecision::NeedsApproval(partial_text, approval) => {
-          return ProtocolOutcome::NeedsApproval {
-            partial_text,
-            thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
-            approval,
-          };
+      Some(HarkPollDecision::NeedsApproval(partial_text, approval)) => {
+        return ProtocolOutcome::NeedsApproval {
+          partial_text,
+          thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+          approval,
+        };
+      }
+      Some(HarkPollDecision::Error(msg)) => {
+        return ProtocolOutcome::SentUnconfirmed {
+          partial_text: last_emitted.clone(),
+          thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+          reason: msg,
+        };
+      }
+      Some(HarkPollDecision::Complete(text, artifacts)) => {
+        if last_emitted.len() != prev_emitted_len || artifacts.len() != prev_media_len {
+          settled_polls = 0;
+        } else {
+          settled_polls += 1;
         }
-        HarkPollDecision::Error(msg) => {
-          return ProtocolOutcome::SentUnconfirmed {
-            partial_text: last_emitted.clone(),
-            thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
-            reason: msg,
-          }
-        }
-        HarkPollDecision::Complete(text, artifacts) => {
+        prev_media_len = artifacts.len();
+        if settled_polls
+          >= hark_required_settled_polls(&text, artifacts.len(), started_at.elapsed())
+        {
           let mut media = Vec::new();
           for art in &artifacts {
             let raw_url = art
@@ -1200,6 +1279,10 @@ async fn poll_hark_reply(
             thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
           });
         }
+        // 尚未稳定：继续轮询，等可能迟到的后续段落/媒体。
+      }
+      None => {
+        settled_polls = 0;
       }
     }
 
@@ -1253,22 +1336,18 @@ pub async fn send_and_poll_reply(
   let ignored_ids = HashSet::new();
   let manager_id = Uuid::new_v4().hyphenated().to_string();
 
-  if let Ok(pre_resp) = client
-    .get(format!("{HARK_API_BASE}/sync/poll"))
-    .query(&[
-      ("conversationId", cid.as_str()),
-      ("manager", manager_id.as_str()),
-      ("v", "2"),
-      ("mode", "in_tab"),
-      ("dial", "initial"),
-      ("first", "1"),
-    ])
-    .headers(hark_headers(cookie_header))
-    .send()
-    .await
-  {
-    if pre_resp.status().is_success() {
-      if let Ok(pre_json) = pre_resp.json::<Value>().await {
+  // 发送前预轮询（最多 2 次）：拿到历史快照才能把旧消息记进
+  // before_ids。两次都失败时 pre_poll_ok=false，轮询阶段改靠
+  // responseMessageId + first_seen_order 认本轮回复，防旧回复串话。
+  // 预轮询就 401/403 说明登录已失效，提问还没发，直接 NeedsAuth。
+  let mut pre_poll_ok = false;
+  for _ in 0..2 {
+    match poll_hark_once(&client, cookie_header, &cid, &manager_id).await {
+      Err(e) => {
+        let msg = e.strip_prefix("NEEDS_AUTH:").unwrap_or(&e).to_string();
+        return ProtocolOutcome::NeedsAuth(msg);
+      }
+      Ok(Some(pre_json)) => {
         if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
           for fr in frames {
             if let Some(raw_str) = fr.as_str() {
@@ -1281,7 +1360,10 @@ pub async fn send_and_poll_reply(
         for id in messages.keys() {
           before_ids.insert(id.clone());
         }
+        pre_poll_ok = true;
+        break;
       }
+      Ok(None) => {}
     }
   }
 
@@ -1307,6 +1389,34 @@ pub async fn send_and_poll_reply(
       };
       used_bound = false;
       response_message_id = Uuid::new_v4().hyphenated().to_string();
+      // 换到主会话：绑定会话的历史快照/before_ids 全部作废，重新
+      // 预轮询一次主会话；失败则 pre_poll_ok=false，靠新的
+      // responseMessageId + first_seen_order 认本轮回复。
+      messages.clear();
+      before_ids.clear();
+      pre_poll_ok = false;
+      match poll_hark_once(&client, cookie_header, &cid, &manager_id).await {
+        Err(e) => {
+          let msg = e.strip_prefix("NEEDS_AUTH:").unwrap_or(&e).to_string();
+          return ProtocolOutcome::NeedsAuth(msg);
+        }
+        Ok(Some(pre_json)) => {
+          if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
+            for fr in frames {
+              if let Some(raw_str) = fr.as_str() {
+                apply_hark_frame_with_ctx(raw_str, &cid, &ignored_ids, &mut messages);
+              } else if fr.is_object() {
+                apply_hark_frame_val_with_ctx(fr, &cid, &ignored_ids, &mut messages);
+              }
+            }
+          }
+          for id in messages.keys() {
+            before_ids.insert(id.clone());
+          }
+          pre_poll_ok = true;
+        }
+        Ok(None) => {}
+      }
     }
 
     let uploaded_atts = if attachments.is_empty() {
@@ -1404,6 +1514,8 @@ pub async fn send_and_poll_reply(
     messages,
     &ignored_ids,
     None,
+    Some(&response_message_id),
+    pre_poll_ok,
     progress_tx,
   )
   .await
@@ -1440,66 +1552,58 @@ pub async fn resolve_approval_and_resume(
   let mut latest_assistant_id: Option<String> = None;
   let manager_id = Uuid::new_v4().hyphenated().to_string();
 
-  if let Ok(pre_resp) = client
-    .get(format!("{HARK_API_BASE}/sync/poll"))
-    .query(&[
-      ("conversationId", cid),
-      ("manager", manager_id.as_str()),
-      ("v", "2"),
-      ("mode", "in_tab"),
-      ("dial", "initial"),
-      ("first", "1"),
-    ])
-    .headers(hark_headers(cookie_header))
-    .send()
-    .await
-  {
-    if pre_resp.status().is_success() {
-      if let Ok(pre_json) = pre_resp.json::<Value>().await {
-        if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
-          for fr in frames {
-            if let Some(raw_str) = fr.as_str() {
-              apply_hark_frame_with_ctx(raw_str, cid, &ignored_ids, &mut messages);
-            } else if fr.is_object() {
-              apply_hark_frame_val_with_ctx(fr, cid, &ignored_ids, &mut messages);
-            }
-            if let Ok(val) = fr
-              .as_str()
-              .map(serde_json::from_str::<Value>)
-              .transpose()
-            {
-              let v = val.as_ref().unwrap_or(fr);
-              let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-              if kind == "snapshot" {
-                let data = v.get("data").unwrap_or(v);
-                if let Some(arr) = data.get("messages").and_then(|m| m.as_array()) {
-                  for item in arr.iter().rev() {
-                    if item.get("role").and_then(|r| r.as_str()) == Some("assistant") {
-                      if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
-                        latest_assistant_id = Some(id.to_string());
-                        break;
-                      }
+  // 偏差（相对旧实现）：预轮询改走 poll_hark_once，401/403 在提交
+  // 审批决定之前就返回 NeedsAuth，而不是等 tool-response 才暴露；
+  // 决定尚未提交，用户重新登录后可安全重试审批。
+  match poll_hark_once(&client, cookie_header, cid, &manager_id).await {
+    Err(e) => {
+      let msg = e.strip_prefix("NEEDS_AUTH:").unwrap_or(&e).to_string();
+      return ProtocolOutcome::NeedsAuth(msg);
+    }
+    Ok(Some(pre_json)) => {
+      if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
+        for fr in frames {
+          if let Some(raw_str) = fr.as_str() {
+            apply_hark_frame_with_ctx(raw_str, cid, &ignored_ids, &mut messages);
+          } else if fr.is_object() {
+            apply_hark_frame_val_with_ctx(fr, cid, &ignored_ids, &mut messages);
+          }
+          if let Ok(val) = fr
+            .as_str()
+            .map(serde_json::from_str::<Value>)
+            .transpose()
+          {
+            let v = val.as_ref().unwrap_or(fr);
+            let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if kind == "snapshot" {
+              let data = v.get("data").unwrap_or(v);
+              if let Some(arr) = data.get("messages").and_then(|m| m.as_array()) {
+                for item in arr.iter().rev() {
+                  if item.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+                    if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
+                      latest_assistant_id = Some(id.to_string());
+                      break;
                     }
                   }
                 }
-              } else if kind == "patches" {
-                if let Some(arr) = v
-                  .get("data")
-                  .and_then(|x| x.as_array())
-                  .or_else(|| v.get("patches").and_then(|x| x.as_array()))
-                {
-                  for p in arr {
-                    let msg_val = p.get("value").or_else(|| p.get("message"));
-                    if let Some(mv) = msg_val {
-                      if mv.get("role").and_then(|r| r.as_str()) == Some("assistant") {
-                        if let Some(id) = p
-                          .get("id")
-                          .or_else(|| p.get("messageId"))
-                          .or_else(|| mv.get("id"))
-                          .and_then(|x| x.as_str())
-                        {
-                          latest_assistant_id = Some(id.to_string());
-                        }
+              }
+            } else if kind == "patches" {
+              if let Some(arr) = v
+                .get("data")
+                .and_then(|x| x.as_array())
+                .or_else(|| v.get("patches").and_then(|x| x.as_array()))
+              {
+                for p in arr {
+                  let msg_val = p.get("value").or_else(|| p.get("message"));
+                  if let Some(mv) = msg_val {
+                    if mv.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+                      if let Some(id) = p
+                        .get("id")
+                        .or_else(|| p.get("messageId"))
+                        .or_else(|| mv.get("id"))
+                        .and_then(|x| x.as_str())
+                      {
+                        latest_assistant_id = Some(id.to_string());
                       }
                     }
                   }
@@ -1508,37 +1612,38 @@ pub async fn resolve_approval_and_resume(
             }
           }
         }
-        for (id, m) in &messages {
-          if m.role.eq_ignore_ascii_case("assistant") {
-            pre_texts.insert(id.clone(), m.content.clone());
-          }
-          let low = m.job_status.to_ascii_lowercase();
-          let is_active = m.is_streaming
-            || m.pending_approval.is_some()
-            || matches!(
-              low.as_str(),
-              "running"
-                | "pending"
-                | "queued"
-                | "generating"
-                | "searching"
-                | "processing"
-                | "waiting_approval"
-                | "requires_action"
-                | "pending_approval"
-                | "awaiting_confirmation"
-                | "waiting_confirmation"
-                | "approval_required"
-                | "needs_approval"
-                | "requires_approval"
-            );
-          let is_latest = latest_assistant_id.as_deref() == Some(id.as_str());
-          if !is_active && !is_latest {
-            before_ids.insert(id.clone());
-          }
+      }
+      for (id, m) in &messages {
+        if m.role.eq_ignore_ascii_case("assistant") {
+          pre_texts.insert(id.clone(), m.content.clone());
+        }
+        let low = m.job_status.to_ascii_lowercase();
+        let is_active = m.is_streaming
+          || m.pending_approval.is_some()
+          || matches!(
+            low.as_str(),
+            "running"
+              | "pending"
+              | "queued"
+              | "generating"
+              | "searching"
+              | "processing"
+              | "waiting_approval"
+              | "requires_action"
+              | "pending_approval"
+              | "awaiting_confirmation"
+              | "waiting_confirmation"
+              | "approval_required"
+              | "needs_approval"
+              | "requires_approval"
+          );
+        let is_latest = latest_assistant_id.as_deref() == Some(id.as_str());
+        if !is_active && !is_latest {
+          before_ids.insert(id.clone());
         }
       }
     }
+    Ok(None) => {}
   }
 
   let body = serde_json::json!({
@@ -1616,6 +1721,8 @@ pub async fn resolve_approval_and_resume(
     messages,
     &ignored_ids,
     Some(pre_texts),
+    None,
+    true,
     progress_tx,
   )
   .await
@@ -1644,6 +1751,8 @@ fn evaluate_hark_poll_state(
     idle_deadline,
     hard_deadline,
     None,
+    None,
+    true,
   )
 }
 
@@ -1655,15 +1764,42 @@ fn evaluate_hark_poll_state_inner(
   idle_deadline: &mut Instant,
   hard_deadline: Instant,
   resume_guard: Option<(&HashMap<String, String>, &mut bool, bool)>,
+  expected_response_id: Option<&str>,
+  pre_poll_ok: bool,
 ) -> Option<HarkPollDecision> {
-  let raw_candidates: Vec<&HarkMsgState> = messages
+  // 防串话：预轮询失败（pre_poll_ok=false）时没有历史快照可排除旧
+  // 消息，只能认本轮 responseMessageId 本身、以及在它之后首次见到
+  // 的段落；expected 还没出现时只认它本身，旧回复一律不算数。
+  let expected_order = expected_response_id
+    .and_then(|id| messages.get(id))
+    .map(|m| m.first_seen_order);
+  let mut raw_candidates: Vec<&HarkMsgState> = messages
     .values()
-    .filter(|m| m.role.eq_ignore_ascii_case("assistant") && !before_ids.contains(&m.id))
+    .filter(|m| {
+      if !m.role.eq_ignore_ascii_case("assistant") || before_ids.contains(&m.id) {
+        return false;
+      }
+      if pre_poll_ok {
+        return true;
+      }
+      match expected_response_id {
+        Some(exp) => {
+          m.id == exp || expected_order.is_some_and(|order| m.first_seen_order > order)
+        }
+        None => false,
+      }
+    })
     .collect();
 
   if raw_candidates.is_empty() {
     return None;
   }
+
+  // 多段回复按首次见到顺序合并（id 只作同序时的确定性 tie-break），
+  // 不能再只挑最长一段，否则工具结论等后续段会被丢掉（防截断）。
+  raw_candidates.sort_by(|a, b| {
+    (a.first_seen_order, a.id.as_str()).cmp(&(b.first_seen_order, b.id.as_str()))
+  });
 
   let new_assistant: Vec<&HarkMsgState> = if let Some((pre_texts, _, _)) = resume_guard.as_ref() {
     let brand_new: Vec<&HarkMsgState> = raw_candidates
@@ -1680,10 +1816,32 @@ fn evaluate_hark_poll_state_inner(
     raw_candidates
   };
 
+  // best_payload 只用来判断「有没有可交付内容」和空合并时的兜底，
+  // 正文一律用多段合并文本。
   let best_payload = new_assistant
     .iter()
     .filter(|m| !m.content.trim().is_empty() || !m.artifacts.is_empty())
     .max_by_key(|m| (m.content.len(), m.artifacts.len()));
+
+  let combined_text = {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut parts: Vec<&str> = Vec::new();
+    for m in &new_assistant {
+      let trimmed = m.content.trim();
+      if trimmed.is_empty() || !seen.insert(trimmed) {
+        continue;
+      }
+      parts.push(trimmed);
+    }
+    parts.join("\n\n")
+  };
+  let display_text = if combined_text.is_empty() {
+    best_payload
+      .map(|b| b.content.clone())
+      .unwrap_or_default()
+  } else {
+    combined_text
+  };
 
   let any_active = new_assistant.iter().any(|m| {
     let low = m.job_status.to_ascii_lowercase();
@@ -1709,10 +1867,10 @@ fn evaluate_hark_poll_state_inner(
 
   for m in &new_assistant {
     if let Some(ref req) = m.pending_approval {
-      let partial = best_payload
-        .map(|b| b.content.clone())
-        .unwrap_or_default();
-      return Some(HarkPollDecision::NeedsApproval(partial, req.clone()));
+      return Some(HarkPollDecision::NeedsApproval(
+        display_text.clone(),
+        req.clone(),
+      ));
     }
     let low = m.job_status.to_ascii_lowercase();
     if matches!(
@@ -1746,11 +1904,11 @@ fn evaluate_hark_poll_state_inner(
     return None;
   }
 
-  if let Some(best) = best_payload {
-    if !best.content.trim().is_empty() && best.content != *last_emitted {
-      *last_emitted = best.content.clone();
+  if best_payload.is_some() {
+    if !display_text.trim().is_empty() && display_text != *last_emitted {
+      *last_emitted = display_text.clone();
       if let Some(ref tx) = progress_tx {
-        let _ = tx.send(best.content.clone());
+        let _ = tx.send(display_text.clone());
       }
       *idle_deadline = (Instant::now() + Duration::from_secs(75)).min(hard_deadline);
     } else if any_active {
@@ -1762,7 +1920,7 @@ fn evaluate_hark_poll_state_inner(
       for m in &new_assistant {
         all_artifacts.extend(m.artifacts.iter().cloned());
       }
-      return Some(HarkPollDecision::Complete(best.content.clone(), all_artifacts));
+      return Some(HarkPollDecision::Complete(display_text, all_artifacts));
     }
   } else if any_active {
     *idle_deadline = (Instant::now() + Duration::from_secs(60)).min(hard_deadline);
@@ -2151,6 +2309,7 @@ mod tests {
         error: None,
         artifacts: Vec::new(),
         pending_approval: None,
+        first_seen_order: 1,
       },
     );
     split_msgs.insert(
@@ -2164,6 +2323,7 @@ mod tests {
         error: None,
         artifacts: Vec::new(),
         pending_approval: None,
+        first_seen_order: 2,
       },
     );
     let mut emitted = String::new();
@@ -2202,6 +2362,267 @@ mod tests {
       hard,
     );
     assert!(matches!(res, Some(HarkPollDecision::Error(ref msg)) if msg.contains("网页端")));
+  }
+
+  fn hark_test_msg(id: &str, order: u64, content: &str) -> HarkMsgState {
+    HarkMsgState {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      content: content.to_string(),
+      is_streaming: false,
+      job_status: "completed".to_string(),
+      error: None,
+      artifacts: Vec::new(),
+      pending_approval: None,
+      first_seen_order: order,
+    }
+  }
+
+  fn eval_hark_inner(
+    msgs: &HashMap<String, HarkMsgState>,
+    expected: Option<&str>,
+    pre_poll_ok: bool,
+  ) -> Option<HarkPollDecision> {
+    let mut emitted = String::new();
+    let hard = Instant::now() + Duration::from_secs(60);
+    let mut idle = hard;
+    evaluate_hark_poll_state_inner(
+      msgs,
+      &HashSet::new(),
+      &mut emitted,
+      &None,
+      &mut idle,
+      hard,
+      None,
+      expected,
+      pre_poll_ok,
+    )
+  }
+
+  #[test]
+  fn hark_multi_segment_anti_cross_talk_without_pre_poll() {
+    // 预轮询失败、只有上一轮旧回复时绝不能把它当本轮结果（防串话）。
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "old".to_string(),
+      hark_test_msg("old", 1, "上一轮旧回复"),
+    );
+    assert!(eval_hark_inner(&msgs, Some("resp-1"), false).is_none());
+
+    // 本轮 expected 段到达后只认它，旧回复仍被排除。
+    msgs.insert(
+      "resp-1".to_string(),
+      hark_test_msg("resp-1", 2, "本轮准确回复"),
+    );
+    let res = eval_hark_inner(&msgs, Some("resp-1"), false);
+    assert!(
+      matches!(res, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "本轮准确回复")
+    );
+
+    // expected 之后首次见到的后续段合并进来，旧回复依然排除。
+    msgs.insert(
+      "resp-2".to_string(),
+      hark_test_msg("resp-2", 3, "第二段工具结论"),
+    );
+    let res = eval_hark_inner(&msgs, Some("resp-1"), false);
+    assert!(matches!(
+      res,
+      Some(HarkPollDecision::Complete(ref txt, _))
+        if txt == "本轮准确回复\n\n第二段工具结论"
+    ));
+  }
+
+  #[test]
+  fn hark_combined_text_trims_skips_empty_and_dedupes_exact() {
+    let mut msgs = HashMap::new();
+    for (id, order, content) in [
+      ("s1", 1, "  第一段  "),
+      ("s2", 2, ""),
+      ("s3", 3, "   "),
+      ("s4", 4, "第一段"),
+      ("s5", 5, " 第二段\n"),
+    ] {
+      msgs.insert(id.to_string(), hark_test_msg(id, order, content));
+    }
+    let mut emitted = String::new();
+    let hard = Instant::now() + Duration::from_secs(60);
+    let mut idle = hard;
+    let res = evaluate_hark_poll_state(
+      &msgs,
+      &HashSet::new(),
+      &mut emitted,
+      &None,
+      &mut idle,
+      hard,
+    );
+    assert!(matches!(
+      res,
+      Some(HarkPollDecision::Complete(ref txt, _)) if txt == "第一段\n\n第二段"
+    ));
+    assert_eq!(emitted, "第一段\n\n第二段");
+  }
+
+  #[test]
+  fn hark_combined_text_orders_by_first_seen_not_id() {
+    // id 字典序与到达顺序相反时，按 first_seen_order 合并。
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "z-first".to_string(),
+      hark_test_msg("z-first", 1, "先到"),
+    );
+    msgs.insert(
+      "a-second".to_string(),
+      hark_test_msg("a-second", 2, "后到"),
+    );
+    let res = eval_hark_inner(&msgs, None, true);
+    assert!(matches!(
+      res,
+      Some(HarkPollDecision::Complete(ref txt, _)) if txt == "先到\n\n后到"
+    ));
+
+    // 同序时以 id 做确定性 tie-break。
+    let mut tied = HashMap::new();
+    tied.insert("b-msg".to_string(), hark_test_msg("b-msg", 1, "乙"));
+    tied.insert("a-msg".to_string(), hark_test_msg("a-msg", 1, "甲"));
+    let res = eval_hark_inner(&tied, None, true);
+    assert!(matches!(
+      res,
+      Some(HarkPollDecision::Complete(ref txt, _)) if txt == "甲\n\n乙"
+    ));
+
+    // 流式中途的 progress 推送同样是合并文本。
+    let mut streaming = HashMap::new();
+    streaming.insert(
+      "z-first".to_string(),
+      hark_test_msg("z-first", 1, "先到"),
+    );
+    let mut second = hark_test_msg("a-second", 2, "后到中");
+    second.is_streaming = true;
+    second.job_status = "running".to_string();
+    streaming.insert("a-second".to_string(), second);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut emitted = String::new();
+    let hard = Instant::now() + Duration::from_secs(60);
+    let mut idle = hard;
+    let res = evaluate_hark_poll_state_inner(
+      &streaming,
+      &HashSet::new(),
+      &mut emitted,
+      &Some(tx),
+      &mut idle,
+      hard,
+      None,
+      None,
+      true,
+    );
+    assert!(res.is_none());
+    assert_eq!(emitted, "先到\n\n后到中");
+    assert_eq!(rx.try_recv().unwrap(), "先到\n\n后到中");
+  }
+
+  #[test]
+  fn hark_approval_partial_uses_combined_text() {
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "s1".to_string(),
+      hark_test_msg("s1", 1, "第一段结论"),
+    );
+    let mut approval_msg = hark_test_msg("s2", 2, "");
+    approval_msg.job_status = "requires_approval".to_string();
+    approval_msg.pending_approval = Some(DirectApprovalRequest {
+      provider: "hark".to_string(),
+      approval_id: "req-1".to_string(),
+      conversation_id: Some("cid-1".to_string()),
+      dispatch_id: None,
+      display_hint: None,
+      message_revision: None,
+      allow_always_scope: None,
+      summary: "确认".to_string(),
+      options: Vec::new(),
+    });
+    msgs.insert("s2".to_string(), approval_msg);
+    let res = eval_hark_inner(&msgs, None, true);
+    assert!(matches!(
+      res,
+      Some(HarkPollDecision::NeedsApproval(ref partial, ref req))
+        if partial == "第一段结论" && req.approval_id == "req-1"
+    ));
+  }
+
+  #[test]
+  fn hark_first_seen_order_allocation_and_snapshot_replay() {
+    let empty: HashMap<String, HarkMsgState> = HashMap::new();
+    assert_eq!(allocate_hark_seen_order(&empty, "m1"), 1);
+
+    let mut msgs = HashMap::new();
+    msgs.insert("m1".to_string(), hark_test_msg("m1", 5, "x"));
+    assert_eq!(allocate_hark_seen_order(&msgs, "m1"), 5);
+    assert_eq!(allocate_hark_seen_order(&msgs, "m2"), 6);
+    msgs.insert("m0".to_string(), hark_test_msg("m0", 0, "x"));
+    assert_eq!(allocate_hark_seen_order(&msgs, "m0"), 6);
+
+    // 快照重放不改已有顺序，新消息接在后面。
+    let mut map = HashMap::new();
+    let snap = serde_json::json!({
+      "type": "snapshot",
+      "messages": [
+        { "id": "m1", "role": "assistant", "content": "一", "jobStatus": "completed" },
+        { "id": "m2", "role": "assistant", "content": "二", "jobStatus": "completed" }
+      ]
+    })
+    .to_string();
+    apply_hark_frame(&snap, &mut map);
+    assert_eq!(map.get("m1").unwrap().first_seen_order, 1);
+    assert_eq!(map.get("m2").unwrap().first_seen_order, 2);
+
+    let snap2 = serde_json::json!({
+      "type": "snapshot",
+      "messages": [
+        { "id": "m1", "role": "assistant", "content": "一（更新）", "jobStatus": "completed" },
+        { "id": "m3", "role": "assistant", "content": "三", "jobStatus": "completed" }
+      ]
+    })
+    .to_string();
+    apply_hark_frame(&snap2, &mut map);
+    assert_eq!(map.get("m1").unwrap().first_seen_order, 1);
+    assert_eq!(map.get("m1").unwrap().content, "一（更新）");
+    assert_eq!(map.get("m3").unwrap().first_seen_order, 3);
+
+    // entry_add 审批占位也分配顺序。
+    let patch = r#"{
+      "type": "patches",
+      "patches": [
+        { "op": "entry_add", "entry": "tool_approval", "id": "ap1" }
+      ]
+    }"#;
+    apply_hark_frame(patch, &mut map);
+    assert_eq!(map.get("ap1").unwrap().first_seen_order, 4);
+  }
+
+  #[test]
+  fn hark_required_settled_polls_thresholds() {
+    // 短回复 + 无媒体 + 发送后 15 秒内：7 轮稳定才收尾。
+    assert_eq!(
+      hark_required_settled_polls("短回复", 0, Duration::from_secs(3)),
+      7
+    );
+    assert_eq!(
+      hark_required_settled_polls(&"字".repeat(80), 0, Duration::from_secs(14)),
+      7
+    );
+    // 任一条件不满足都是 3 轮。
+    assert_eq!(
+      hark_required_settled_polls(&"字".repeat(81), 0, Duration::from_secs(3)),
+      3
+    );
+    assert_eq!(
+      hark_required_settled_polls("短回复", 1, Duration::from_secs(3)),
+      3
+    );
+    assert_eq!(
+      hark_required_settled_polls("短回复", 0, Duration::from_secs(15)),
+      3
+    );
   }
 
   #[cfg(any(desktop, test))]
