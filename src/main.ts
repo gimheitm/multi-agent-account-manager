@@ -678,7 +678,7 @@ function hydrateGroupAttachmentThumbs(): void {
 type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
 
 const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
-  muse: { src: "/logos/muse.png", fullBleed: true },
+  muse: { src: "/logos/muse.svg", fullBleed: false },
   hark: { src: "/logos/hark.svg", fullBleed: false, monoDark: true },
   gemini: { src: "/logos/gemini.svg", fullBleed: false },
   today: { src: "/logos/today.png", fullBleed: true },
