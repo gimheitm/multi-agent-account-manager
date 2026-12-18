@@ -295,10 +295,15 @@ pub fn url_host_cat(url: &url::Url) -> &'static str {
 pub fn path_cat(path: &str) -> &'static str {
   let path = path.to_ascii_lowercase();
   let seg = |p: &str| path == p || path.starts_with(&format!("{p}/"));
-  if seg("/u") && path.contains("/app") {
+  if seg("/u") && path.contains("/agent") {
+    // /u/<n>/agent：序号不落盘，只记类别。
+    "agent_user"
+  } else if seg("/u") && path.contains("/app") {
     // /u/<n>/app：序号不落盘，只记类别。
     "app_user"
-  } else if seg("/app") || seg("/agent") {
+  } else if seg("/agent") {
+    "agent"
+  } else if seg("/app") {
     "app"
   } else if seg("/blocked") {
     "blocked"
@@ -423,7 +428,18 @@ fn known_event(cat: &str, ev: &str) -> bool {
   )
 }
 
-const PATH_CATS: &[&str] = &["thread", "chat", "settings", "login", "blocked", "app", "app_user", "other"];
+const PATH_CATS: &[&str] = &[
+  "thread",
+  "chat",
+  "settings",
+  "login",
+  "blocked",
+  "app",
+  "app_user",
+  "agent",
+  "agent_user",
+  "other",
+];
 /// from/to 在路径、watcher 状态、头像状态三处复用，取并集；
 /// 值本身全是枚举，跨事件串字段没有隐私风险。
 const TRANSITION_STATES: &[&str] = &[
@@ -1161,6 +1177,10 @@ mod tests {
     assert_eq!(path_cat("/blocked"), "blocked");
     assert_eq!(path_cat("/"), "chat");
     assert_eq!(path_cat("/settings/profile"), "settings");
+    assert_eq!(path_cat("/agent"), "agent");
+    assert_eq!(path_cat("/u/2/agent"), "agent_user");
+    assert_eq!(path_cat("/app"), "app");
+    assert_eq!(path_cat("/u/2/app"), "app_user");
     assert_eq!(
       classify_page_error_summary("VM 唤醒接口返回 429（限流）"),
       ("vm_wake", Some(429))

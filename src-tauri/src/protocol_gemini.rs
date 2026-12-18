@@ -299,13 +299,19 @@ pub fn clear_rotated_cookie_file(profile_dir: &Path) {
   let _ = std::fs::remove_file(profile_dir.join(GEMINI_ROTATED_COOKIE_FILE));
 }
 
-/// 持久化的多账号序号（网页入口拼 /u/<n>/app 用）。
+/// 持久化的多账号序号（网页入口拼 /u/<n>/agent 用）。
 pub fn persisted_auth_user(profile_dir: &Path, cookie_header: &str) -> Option<u32> {
   load_persisted_auth_user(profile_dir, cookie_header)
 }
 
+/// 网页实验入口固定 Gemini Agent 页；有序号时带 /u/<n>/ 保持
+/// 多 Google 账号身份匹配（含 0，避免串到默认号/账号选择器）。
+/// 协议侧 session 解析仍走 /app（gemini_app_url），不受影响。
 pub fn gemini_web_entry_url(auth_user: Option<u32>) -> String {
-  gemini_app_url(auth_user)
+  match auth_user {
+    Some(n) => format!("https://gemini.google.com/u/{n}/agent"),
+    None => "https://gemini.google.com/agent".to_string(),
+  }
 }
 
 /// 读协议侧车里轮换出的 PSIDTS（网页实验导航前注入网页仓用）。

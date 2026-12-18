@@ -17505,8 +17505,9 @@ impl SessionManager {
       .await?;
     }
 
-    // Gemini 多 Google 账号：入口带持久化序号 /u/<n>/app，
-    // 避免进默认号或跳账号选择器（与协议侧身份保持一致）。
+    // Gemini 网页实验入口固定 Agent 页；多 Google 账号带持久化
+    // 序号 /u/<n>/agent，避免进默认号或跳账号选择器（与协议侧
+    // 身份保持一致）。只改入口，页面内导航不锁定。
     #[cfg(windows)]
     let entry_url_str = if key.provider_id.is_gemini()
       && entry_url_str == "https://gemini.google.com/app"
@@ -17523,8 +17524,17 @@ impl SessionManager {
             crate::protocol_gemini::persisted_auth_user(&profile_dir, &header);
           crate::protocol_gemini::gemini_web_entry_url(auth_user)
         }
-        Err(_) => entry_url_str,
+        // Cookie 读失败也保持 Agent 入口（无序号），不回落 /app。
+        Err(_) => crate::protocol_gemini::gemini_web_entry_url(None),
       }
+    } else {
+      entry_url_str
+    };
+    #[cfg(not(windows))]
+    let entry_url_str = if key.provider_id.is_gemini()
+      && entry_url_str == "https://gemini.google.com/app"
+    {
+      crate::protocol_gemini::gemini_web_entry_url(None)
     } else {
       entry_url_str
     };
@@ -17686,8 +17696,8 @@ impl SessionManager {
   /// NavigationCompleted 可能因重定向链取消而永不成功回调，页面其实
   /// 已加载；旧逻辑只等 paint_ready/navigation_reached，30 秒误判
   /// 超时并丢弃。现分阶段探针：页面已在 Gemini/Google 允许域且
-  /// interactive/complete 或已有正文，就救援放行；/u/<n>/app 卡
-  /// 空白时回退 /app 一次；最终仍不行按探针结果分类提示。
+  /// interactive/complete 或已有正文，就救援放行；/u/<n>/agent 卡
+  /// 空白时回退 /agent 一次；最终仍不行按探针结果分类提示。
   #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
   async fn gemini_load_watchdog(
@@ -17806,14 +17816,17 @@ impl SessionManager {
             .await;
           return;
         }
-        // /u/<n>/app 卡空白：回退普通 /app 一次（序号可能已失效）。
+        // /u/<n>/agent 卡空白：回退普通 /agent 一次（序号可能已
+        // 失效）；仍保持 Agent 页，不回落 /app。
         if !fallback_done
           && elapsed_ms >= 12_000
           && entry_url.path().starts_with("/u/")
           && (url.as_str() == "about:blank" || *text_len == 0)
         {
           fallback_done = true;
-          if let Ok(fallback) = Url::parse("https://gemini.google.com/app") {
+          if let Ok(fallback) =
+            Url::parse(&crate::protocol_gemini::gemini_web_entry_url(None))
+          {
             crate::page_obs::record_key(
               &key,
               Some(view_instance_id),
@@ -17821,7 +17834,7 @@ impl SessionManager {
               "entry_nav",
               serde_json::json!({
                 "host": "gemini",
-                "path": "app",
+                "path": "agent",
                 "proxy": uses_proxy,
                 "reason": "not_ready"
               }),
