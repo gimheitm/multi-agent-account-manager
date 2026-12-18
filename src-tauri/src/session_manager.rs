@@ -11420,15 +11420,31 @@ impl SessionManager {
         self.emit_snapshot(app, &snap);
         return Ok(snap);
       }
-      match crate::protocol_gemini::resolve_session_info(
-        &profile_dir,
-        &key.uuid,
-        proxy_url.as_ref(),
-        &cookie_header,
-        true,
-      )
-      .await
-      {
+      let web_hot = {
+        let locked = self.inner.lock().await;
+        locked.warm_pool.contains_key(&key)
+      };
+      // 网页热页开着：只读解析（不轮换、不判掉线），用量照常同步；
+      // 无热页保持原协议刷新（含轮换保活语义）。
+      let resolve_outcome = if web_hot {
+        crate::protocol_gemini::resolve_session_info_readonly(
+          &profile_dir,
+          &key.uuid,
+          proxy_url.as_ref(),
+          &cookie_header,
+        )
+        .await
+      } else {
+        crate::protocol_gemini::resolve_session_info(
+          &profile_dir,
+          &key.uuid,
+          proxy_url.as_ref(),
+          &cookie_header,
+          true,
+        )
+        .await
+      };
+      match resolve_outcome {
         crate::protocol_client::ProtocolOutcome::Ok(info) => {
           let identity = info.email.clone().or(info.display_name.clone());
           // 用量限额只读探测（jSf9Qc）：失败诚实无数据，不影响状态同步。
@@ -15896,13 +15912,9 @@ impl SessionManager {
               a.auth_state == AuthState::Authenticated
                 && a.lightweight_chat
                 && (a.provider_id.is_hark() || a.provider_id.is_muse() || a.provider_id.is_gemini())
-                // Gemini 网页热页开着时不做协议状态刷新（会轮换
-                // Cookie 与网页打架）；网页仓现读已覆盖群聊发送。
-                && !(a.provider_id.is_gemini()
-                  && locked.warm_pool.contains_key(&AccountKey {
-                    provider_id: a.provider_id.clone(),
-                    uuid: a.uuid.clone(),
-                  }))
+                // Gemini 网页热页开着也刷新：refresh 内部改走只读
+                // session 解析+用量探测，不轮换 Cookie、不关网页页，
+                // 日常网页模式额度也能更新。
             })
             .map(|a| AccountKey {
               provider_id: a.provider_id.clone(),

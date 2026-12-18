@@ -568,12 +568,35 @@ pub async fn resolve_session_info(
   cookie_header: &str,
   force_refresh: bool,
 ) -> ProtocolOutcome<GeminiSessionInfo> {
+  resolve_session_info_inner(profile_dir, account_uuid, proxy_url, cookie_header, force_refresh, true).await
+}
+
+/// 只读 session 解析（网页热页开着时的用量探测用）：绝不调用
+/// RotateCookies、不写 rotated sidecar、不动保活退避；缓存过期只
+/// GET 页面取 SNlM0e。网页仓是登录态真相，只读失败也不判掉线。
+pub async fn resolve_session_info_readonly(
+  profile_dir: &Path,
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+) -> ProtocolOutcome<GeminiSessionInfo> {
+  resolve_session_info_inner(profile_dir, account_uuid, proxy_url, cookie_header, false, false).await
+}
+
+async fn resolve_session_info_inner(
+  profile_dir: &Path,
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  force_refresh: bool,
+  rotate: bool,
+) -> ProtocolOutcome<GeminiSessionInfo> {
   if !has_gemini_auth_cookie(cookie_header) {
     return ProtocolOutcome::NeedsAuth(
       "缺少 Gemini 登录 Cookie（需包含 __Secure-1PSID），请在外部浏览器登录 gemini.google.com 后导入 Cookie".to_string(),
     );
   }
-  if force_refresh {
+  if force_refresh && rotate {
     reset_keepalive_backoff(account_uuid);
   }
 
@@ -603,7 +626,9 @@ pub async fn resolve_session_info(
     } else {
       effective_cookie_header(profile_dir, cookie_header)
     };
-    if now_secs_u64().saturating_sub(entry.last_rotate_ms / 1000) >= GEMINI_ROTATE_INTERVAL_SECS {
+    if rotate
+      && now_secs_u64().saturating_sub(entry.last_rotate_ms / 1000) >= GEMINI_ROTATE_INTERVAL_SECS
+    {
       match rotate_cookies_detailed(proxy_url, &effective_cookie).await {
         GeminiRotateOutcome::Rotated(new_ts) => {
           save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
@@ -638,7 +663,13 @@ pub async fn resolve_session_info(
   }
 
   let mut effective_cookie = effective_cookie_header(profile_dir, cookie_header);
-  match rotate_cookies_detailed(proxy_url, &effective_cookie).await {
+  // 只读模式跳过轮换：用当前有效 Cookie（含 sidecar 合并）直接取页面。
+  let rotate_outcome = if rotate {
+    rotate_cookies_detailed(proxy_url, &effective_cookie).await
+  } else {
+    GeminiRotateOutcome::Unchanged
+  };
+  match rotate_outcome {
     GeminiRotateOutcome::Rotated(new_ts) => {
       save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
       effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
@@ -683,7 +714,9 @@ pub async fn resolve_session_info(
     .unwrap_or_default();
 
   if status == 401 || status == 403 || final_host.contains("accounts.google.com") {
-    invalidate_account_caches(account_uuid);
+    if rotate {
+      invalidate_account_caches(account_uuid);
+    }
     return ProtocolOutcome::NeedsAuth(
       "Gemini 登录态已失效或触发 Google 安全验证，请在外部浏览器重新登录后导入最新 Cookie"
         .to_string(),
@@ -706,7 +739,9 @@ pub async fn resolve_session_info(
   };
 
   let Some(snlm0e) = extract_str_token(&html, "SNlM0e") else {
-    invalidate_account_caches(account_uuid);
+    if rotate {
+      invalidate_account_caches(account_uuid);
+    }
     return ProtocolOutcome::NeedsAuth(
       "未能提取 Gemini 会话令牌 (SNlM0e)，Cookie 可能已过期，请从外部浏览器重新导入".to_string(),
     );
@@ -736,6 +771,15 @@ pub async fn resolve_session_info(
   };
 
   if let Ok(mut guard) = sessions_map().lock() {
+    // 只读解析不刷新 last_rotate_ms，避免掩盖保活轮换到期。
+    let last_rotate_ms = if rotate {
+      now_ms
+    } else {
+      guard
+        .get(account_uuid)
+        .map(|e| e.last_rotate_ms)
+        .unwrap_or(0)
+    };
     guard.insert(
       account_uuid.to_string(),
       CachedGeminiSession {
@@ -744,7 +788,7 @@ pub async fn resolve_session_info(
         auth_user,
         info: info.clone(),
         rotated_1psidts,
-        last_rotate_ms: now_ms,
+        last_rotate_ms,
         fetched_at: Instant::now(),
       },
     );
@@ -914,8 +958,9 @@ fn gemini_usage_status(
 }
 
 /// 只读用量探测：复用已解析 session（不强制刷新、不新增轮换），
-/// 经账号代理 HTTP/1.1 调 batchexecute。任何失败返回 None，
-/// 不影响登录态判定与发送。
+/// 经账号代理 HTTP/1.1 调 batchexecute。客户端无 Cookie store，
+/// 响应 Set-Cookie 直接丢弃，不写网页仓/sidecar。任何失败返回
+/// None，不影响登录态判定与发送。
 pub async fn fetch_usage_status(
   session: &GeminiSessionInfo,
   proxy_url: Option<&url::Url>,
