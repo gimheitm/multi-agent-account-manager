@@ -2092,7 +2092,16 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .or_else(|| tb_obj.get("thread_url"))
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
-            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            // muse://session/<id> 是 Muse 群聊专属会话绑定
+            // （issue #37），不是网页 URL，加载/合并时不能滤掉。
+            .filter(|s| {
+              s.starts_with("https://")
+                || s.starts_with("http://")
+                || (s.starts_with("muse://session/")
+                  && s.len() > "muse://session/".len())
+                || (s.starts_with("muse://session-reset/")
+                  && s.len() > "muse://session-reset/".len())
+            })
             .unwrap_or_default();
           if thread_url.is_empty()
             || !members.contains(&m_key)

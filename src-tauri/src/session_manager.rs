@@ -6393,9 +6393,23 @@ async fn auto_resolve_protocol_approvals(
     };
 
     let next_outcome = if provider_id.is_muse() {
-      crate::protocol_muse::resolve_approval_and_resume(
+      // 群聊专属会话的审批要在该会话里续跑订阅/历史，不能回主聊；
+      // 会话号优先取审批条目自带的，其次取本轮已绑定的 thread_url。
+      let muse_session_id = approval
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+          last_thread_url
+            .as_deref()
+            .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+        });
+      crate::protocol_muse::resolve_approval_and_resume_in_session(
         proxy_url,
         cookie_header,
+        muse_session_id.as_deref(),
         &approval.approval_id,
         &decision,
         approval.message_revision,
@@ -12715,9 +12729,10 @@ impl SessionManager {
             )
             .await
           } else if key.provider_id.is_muse() {
-            crate::protocol_muse::resolve_approval_and_resume(
+            crate::protocol_muse::resolve_approval_and_resume_in_session(
               proxy_url.as_ref(),
               &cookie_header,
+              approval.conversation_id.as_deref(),
               &approval.approval_id,
               &clean_decision,
               approval.message_revision,
@@ -21718,6 +21733,17 @@ impl SessionManager {
     locked.store.group_chats[idx]
       .thread_bindings
       .retain(|tb| tb.member != target_key);
+    // Muse 群专属会话按确定性标题 find-or-create：只删绑定，
+    // 下次群发会按标题把旧会话找回来，重置等于没重置。留一个
+    // muse://session-reset/<ts> 标记，标题带上这个时间戳后
+    // ensure 必然新建；发送成功后标记被真实 muse:// 绑定覆盖。
+    if target_key.provider_id.is_muse() {
+      locked.store.group_chats[idx].thread_bindings.push(GroupThreadBinding {
+        member: target_key.clone(),
+        thread_url: format!("muse://session-reset/{}", now_ms()),
+        updated_at_ms: now_ms(),
+      });
+    }
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].thread_bindings = prev_bindings;
       return Err(err);
@@ -23295,12 +23321,19 @@ impl SessionManager {
     };
     let snap_opt = {
       let mut locked = self.inner.lock().await;
-      let valid_url = resolve_provider(&member_key.provider_id).is_some_and(|spec| {
-        matches!(
-          classify_top_level_url(&spec, &parsed_url, false),
-          NavigationDecision::AllowHttps
-        )
-      });
+      // Muse 群聊专属会话绑定是 muse://session/<id>（协议会话，
+      // 不是网页 URL）：只对 Muse 成员、且能解析出会话号时放行。
+      // 上游 v0.9.1 漏了这条，绑定存不下、每重启靠标题重找。
+      let is_muse_session_binding = member_key.provider_id.is_muse()
+        && crate::protocol_muse::parse_muse_session_id_from_thread_url(&thread_url).is_some()
+        && thread_url.trim_start().starts_with("muse://session/");
+      let valid_url = is_muse_session_binding
+        || resolve_provider(&member_key.provider_id).is_some_and(|spec| {
+          matches!(
+            classify_top_level_url(&spec, &parsed_url, false),
+            NavigationDecision::AllowHttps
+          )
+        });
       if !valid_url {
         return;
       }
@@ -24338,21 +24371,25 @@ impl SessionManager {
           // [协调标记] 代理半边的 fail-closed 若也改此处，以此语义为准合并。
           match Self::resolve_account_effective_proxy(&locked.store, acc) {
             Ok(proxy) => {
-              let bound = locked
-                .store
-                .group_chats
-                .iter()
-                .find(|g| g.id == group_id)
+              let group_record = locked.store.group_chats.iter().find(|g| g.id == group_id);
+              let bound = group_record
                 .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
                 .map(|tb| tb.thread_url.clone());
-              Ok((proxy, acc.timezone.clone(), bound))
+              let group_name = group_record
+                .map(|g| g.name.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "未命名群聊".to_string());
+              // 新话题清绑定后靠这个时间戳换标题，否则 ensure
+              // 按旧标题把旧专属会话找回来，新话题等于没开。
+              let cleared_epoch = group_record.map(|g| g.messages_cleared_at_ms).unwrap_or(0);
+              Ok((proxy, acc.timezone.clone(), bound, group_name, cleared_epoch))
             }
             Err(err) => Err(err),
           }
         }
       }
     };
-    let (proxy_url, timezone, bound_thread_url) = match protocol_config {
+    let (proxy_url, timezone, bound_thread_url, group_name, cleared_epoch) = match protocol_config {
       Ok(config) => config,
       Err(err) => {
         if must_deliver_attachments {
@@ -24409,7 +24446,10 @@ impl SessionManager {
 
     // 走已有 read_protocol_cookie_header_for_key：Windows 五分钟协议 Cookie
     // 缓存（不在 warm pool 时）、macOS/移动端同原内联版；读不到回退网页
-    // （带附件时不回退，整回合报错）。
+    // （带附件时不回退，整回合报错）。Muse 例外：协议已开启时网页
+    // 回退只能进主聊（issue #37），读不到 Cookie 直接报错不回退；
+    // 协议未开启时根本走不到这里（protocol_config 已回 None 回退网页，
+    // 用户手动停在专用对话的用法不受影响）。
     let cookie_header = match self
       .read_protocol_cookie_header_for_key(app, member_key)
       .await
@@ -24421,6 +24461,22 @@ impl SessionManager {
             .fail_group_attachment_turn(app, group_id, msg_id, &err)
             .await;
         }
+        if member_key.provider_id.is_muse() {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(format!(
+                "Muse 群聊协议发送未完成，未回退网页（避免落入主聊）：{err}"
+              ))),
+              true,
+            )
+            .await;
+          return Some(GroupMemberTurnOutcome::Failed);
+        }
         return None;
       }
     };
@@ -24430,6 +24486,23 @@ impl SessionManager {
         return self
           .fail_group_attachment_turn(app, group_id, msg_id, "缺少登录 Cookie，请先打开该账号确认登录")
           .await;
+      }
+      if member_key.provider_id.is_muse() {
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::NeedsAuth,
+            None,
+            Some(Some(
+              "缺少 Muse 登录 Cookie，请先打开该账号确认登录；未回退网页，避免群消息落入主聊"
+                .to_string(),
+            )),
+            true,
+          )
+          .await;
+        return Some(GroupMemberTurnOutcome::Failed);
       }
       return None;
     }
@@ -24492,7 +24565,26 @@ impl SessionManager {
       )
       .await
     } else {
-      crate::protocol_muse::send_and_stream_reply(
+      // Muse 群聊只进群专属会话（issue #37 问题一），不再落主聊。
+      // 标题带群 id 前 8 位：同名群在同一账号下也不会共用一个会话。
+      let group_short_id: String = group_id.chars().take(8).collect();
+      // 重置标记的时间戳优先于新话题的清空时间戳（更新的那个
+      // 决定标题纪元）；都没有时标题不带纪元，与上游同名可复用。
+      let reset_epoch = bound_thread_url
+        .as_deref()
+        .and_then(|u| u.trim().strip_prefix("muse://session-reset/"))
+        .and_then(|ts| ts.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+      let title_epoch = reset_epoch.max(cleared_epoch);
+      let muse_group_title = if title_epoch > 0 {
+        format!("叠号群聊 · {group_name}（{group_short_id}·{title_epoch}）")
+      } else {
+        format!("叠号群聊 · {group_name}（{group_short_id}）")
+      };
+      crate::protocol_muse::send_group_session_stream_reply(
+        &member_key.uuid,
+        &muse_group_title,
+        bound_thread_url.as_deref(),
         proxy_url.as_ref(),
         &cookie_header,
         &prompt,
@@ -24663,6 +24755,25 @@ impl SessionManager {
           return self
             .fail_group_attachment_turn(app, group_id, msg_id, &reason)
             .await;
+        }
+        if member_key.provider_id.is_muse() {
+          // Muse 群协议失败不回退网页：网页只能进主聊，正是
+          // issue #37 要修的污染；提问确认没发出去，定版 Error
+          // 等手动重试（或自动选号换号，各自建自己的群会话）。
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(format!(
+                "Muse 群聊协议发送未完成，未回退网页（避免落入主聊）：{reason}"
+              ))),
+              true,
+            )
+            .await;
+          return Some(GroupMemberTurnOutcome::Failed);
         }
         if member_key.provider_id.is_gemini() {
           // Gemini 无内置 WebView 可回退，协议失败直接定版 Error。
