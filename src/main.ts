@@ -2100,14 +2100,14 @@ function resolveQuotaState(acc: AccountRecord): {
       ((extraUsed !== null && extraUsed >= 85) ||
         extraVal.includes("偏低") ||
         extraVal.includes("LOW"));
-    const extraIsCap = Boolean(d.extraLabel && /月|monthly/i.test(d.extraLabel));
+    const extraIsCap = Boolean(d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel));
 
     if (extraIsCap) {
       if (planDepleted) {
-        return { status: "critical", label: "日满", extraDepleted };
+        return { status: "critical", label: "已满", extraDepleted };
       }
       if (extraDepleted) {
-        return { status: "critical", label: "月满", extraDepleted };
+        return { status: "critical", label: "已满", extraDepleted };
       }
       if (planLow || extraLow) {
         return { status: "low", label: "偏低", extraDepleted };
@@ -2165,7 +2165,7 @@ function scoreAccountAvailability(
     if (d.planUsedPercent === null && /无限|UNLIMITED/i.test(d.planValue)) {
       return { tier: 6, score: 100, available: true };
     }
-    const extraIsCap = Boolean(d.extraLabel && /月|monthly/i.test(d.extraLabel));
+    const extraIsCap = Boolean(d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel));
     if (q.status === "extra") {
       const extraRem =
         typeof d.extraUsedPercent === "number" ? Math.max(0, 100 - d.extraUsedPercent) : 50;
@@ -2224,7 +2224,7 @@ function formatShortExtraText(
   ) {
     return null;
   }
-  const prefix = detail.extraLabel && /月|monthly/i.test(detail.extraLabel) ? "月" : "额外";
+  const prefix = detail.extraLabel && /月|周|monthly|weekly/i.test(detail.extraLabel) ? (/周|weekly/i.test(detail.extraLabel) ? "周" : "月") : "额外";
   if (extraDepleted) {
     return `${prefix} 100% · 已耗尽`;
   }
@@ -5263,10 +5263,10 @@ function renderMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): st
           ${
             showSmartTools
               ? `
-            <button id="smart-switch-btn" class="toolbar-chip" type="button" title="${provider.id === "gemini" ? "Gemini 暂无额度数据，无法按余量切换" : "切换到剩余可用额度最多的账号"}">
+            <button id="smart-switch-btn" class="toolbar-chip" type="button" title="${"切换到剩余可用额度最多的账号"}">
               ${ICON_BOLT}<span>余量最多</span>
             </button>
-            <button id="sort-quota-btn" class="toolbar-chip" type="button" title="${provider.id === "gemini" ? "Gemini 暂无额度数据，无法按额度排序" : "按剩余可用额度从高到低排序"}">
+            <button id="sort-quota-btn" class="toolbar-chip" type="button" title="${"按剩余可用额度从高到低排序"}">
               ${ICON_SORT}<span>按额度</span>
             </button>
           `
@@ -9987,13 +9987,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
     const candidates = state.accounts.filter((a) => a.providerId === targetPid);
     if (candidates.length === 0) return;
-    // Gemini 无额度探测：按钮保留对齐布局，但不假装能按余量选号。
+    // Gemini 用量未同步时不假装能按余量选号。
     if (
       targetPid === "gemini" &&
       !candidates.some((a) => typeof a.quotaPercent === "number" || a.quotaDetail)
     ) {
       if (snapshot) {
-        snapshot = { ...snapshot, notice: "Gemini 暂无额度数据，无法按余量切换" };
+        snapshot = { ...snapshot, notice: "Gemini 用量尚未同步，无法按余量切换（点同步刷新）" };
         rerenderPreservingScroll();
       }
       return;
@@ -10049,7 +10049,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       !candidates.some((a) => typeof a.quotaPercent === "number" || a.quotaDetail)
     ) {
       if (snapshot) {
-        snapshot = { ...snapshot, notice: "Gemini 暂无额度数据，无法按额度排序" };
+        snapshot = { ...snapshot, notice: "Gemini 用量尚未同步，无法按额度排序（点同步刷新）" };
         rerenderPreservingScroll();
       }
       return;

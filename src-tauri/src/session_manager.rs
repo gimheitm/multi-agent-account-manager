@@ -11431,6 +11431,13 @@ impl SessionManager {
       {
         crate::protocol_client::ProtocolOutcome::Ok(info) => {
           let identity = info.email.clone().or(info.display_name.clone());
+          // 用量限额只读探测（jSf9Qc）：失败诚实无数据，不影响状态同步。
+          let usage =
+            crate::protocol_gemini::fetch_usage_status(&info, proxy_url.as_ref()).await;
+          let (quota_text, quota_percent, quota_detail) = match usage {
+            Some(u) => (u.quota_text, u.quota_percent, u.quota_detail),
+            None => (None, None, None),
+          };
           let _ = self
             .apply_detected_metadata(
               app,
@@ -11439,14 +11446,14 @@ impl SessionManager {
               identity,
               None,
               info.avatar_url.clone(),
-              None,
-              None,
-              None,
+              quota_text,
+              quota_percent,
+              quota_detail,
             )
             .await;
           let mut locked = self.inner.lock().await;
           if emit_notice {
-            locked.notice = Some("已同步 Gemini 原生协议状态".to_string());
+            locked.notice = Some("已同步 Gemini 原生协议状态与用量".to_string());
           }
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);

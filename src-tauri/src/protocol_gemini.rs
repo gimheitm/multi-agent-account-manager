@@ -5,7 +5,7 @@ use crate::protocol_client::{
   build_gemini_http_client, extract_markdown_media, format_reqwest_error, ProtocolOutcome,
   ProtocolReply, CHROME_UA, DirectUploadAttachment,
 };
-use crate::storage::GroupMediaAttachment;
+use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use base64::Engine as _;
 use reqwest::header::{
   HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, ORIGIN,
@@ -753,6 +753,224 @@ pub async fn resolve_session_info(
   ProtocolOutcome::Ok(info)
 }
 
+/// Gemini 用量限额（网页「用量限额」同一数据源）：batchexecute
+/// RPC `jSf9Qc`。响应行 [remaining, used_ratio, type, [[reset_secs,
+/// reset_micros]]]，type 1=当前（5 小时）窗口、2=每周窗口；
+/// Workspace 号 Google 不报用量，解析不到就返回 None 诚实无数据。
+#[derive(Debug, Clone)]
+pub struct GeminiUsageStatus {
+  pub quota_text: Option<String>,
+  pub quota_percent: Option<u8>,
+  pub quota_detail: Option<QuotaDetail>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GeminiUsageBucket {
+  used_percent: u8,
+  reset_at_ms: Option<u64>,
+}
+
+fn parse_gemini_usage_row(row: &Value) -> Option<(i64, GeminiUsageBucket)> {
+  let arr = row.as_array()?;
+  let used_ratio = arr.get(1).and_then(|v| v.as_f64())?;
+  if !used_ratio.is_finite() || !(0.0..=1.0).contains(&used_ratio) {
+    return None;
+  }
+  let kind = arr.get(2).and_then(|v| v.as_i64()).unwrap_or(0);
+  let reset_at_ms = arr
+    .get(3)
+    .and_then(|v| v.as_array())
+    .and_then(|v| v.first())
+    .and_then(|v| v.as_array())
+    .and_then(|pair| {
+      let secs = pair.first().and_then(|v| v.as_f64())?;
+      if !secs.is_finite() || secs <= 0.0 {
+        return None;
+      }
+      let micros = pair.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+      Some((secs * 1000.0 + micros / 1000.0) as u64)
+    });
+  Some((
+    kind,
+    GeminiUsageBucket {
+      used_percent: (used_ratio * 100.0).round().clamp(0.0, 100.0) as u8,
+      reset_at_ms,
+    },
+  ))
+}
+
+fn parse_gemini_usage_response(body: &str) -> Option<(Option<GeminiUsageBucket>, Option<GeminiUsageBucket>)> {
+  let cleaned = body.trim_start_matches(")]}'");
+  let mut payload: Option<Value> = None;
+  for line in cleaned.lines() {
+    let line = line.trim();
+    if !line.starts_with('[') {
+      continue;
+    }
+    let Ok(frame) = serde_json::from_str::<Value>(line) else {
+      continue;
+    };
+    let Some(entries) = frame.as_array() else {
+      continue;
+    };
+    for entry in entries {
+      let Some(parts) = entry.as_array() else {
+        continue;
+      };
+      if parts.first().and_then(|v| v.as_str()) == Some("wrb.fr")
+        && parts.get(1).and_then(|v| v.as_str()) == Some("jSf9Qc")
+      {
+        if let Some(raw) = parts.get(2).and_then(|v| v.as_str()) {
+          payload = serde_json::from_str::<Value>(raw).ok();
+        }
+      }
+    }
+    if payload.is_some() {
+      break;
+    }
+  }
+  let rows = payload?.get(1)?.as_array()?.clone();
+  let mut short = None;
+  let mut weekly = None;
+  for row in &rows {
+    if let Some((kind, bucket)) = parse_gemini_usage_row(row) {
+      match kind {
+        1 => short = Some(bucket),
+        2 => weekly = Some(bucket),
+        _ => {}
+      }
+    }
+  }
+  // 类型字段缺失时按顺序兜底（当前窗口在前、每周在后，与用量页一致）。
+  if short.is_none() && weekly.is_none() && !rows.is_empty() {
+    short = rows.first().and_then(|r| parse_gemini_usage_row(r)).map(|(_, b)| b);
+    weekly = rows.get(1).and_then(|r| parse_gemini_usage_row(r)).map(|(_, b)| b);
+  }
+  if short.is_none() && weekly.is_none() {
+    return None;
+  }
+  Some((short, weekly))
+}
+
+fn format_gemini_reset(reset_at_ms: Option<u64>) -> Option<String> {
+  let target_ms = reset_at_ms?;
+  let now_ms = now_ms_u64();
+  if target_ms <= now_ms + 60_000 {
+    return Some("即将重置".to_string());
+  }
+  let diff_mins = (target_ms - now_ms).div_ceil(60_000);
+  if diff_mins < 60 {
+    return Some(format!("约 {diff_mins} 分钟后重置"));
+  }
+  let hours = diff_mins / 60;
+  if hours < 24 {
+    let rem_m = diff_mins % 60;
+    return Some(if rem_m == 0 {
+      format!("约 {hours} 小时后重置")
+    } else {
+      format!("约 {hours}小时{rem_m}分 后重置")
+    });
+  }
+  let days = hours / 24;
+  let rem_h = hours % 24;
+  Some(if rem_h == 0 {
+    format!("约 {days} 天后重置")
+  } else {
+    format!("约 {days}天{rem_h}小时 后重置")
+  })
+}
+
+fn gemini_usage_status(
+  short: Option<GeminiUsageBucket>,
+  weekly: Option<GeminiUsageBucket>,
+) -> Option<GeminiUsageStatus> {
+  let (plan_label, plan_bucket, extra) = match (short, weekly) {
+    (Some(s), w) => ("当前用量（5 小时）", s, w),
+    (None, Some(w)) => ("每周限额", w, None),
+    (None, None) => return None,
+  };
+  let plan_value = format!("已使用 {}%", plan_bucket.used_percent);
+  // 余量取两窗口较小者：每周耗尽时 5 小时窗口也不再适用。
+  let remaining = [Some(plan_bucket), extra]
+    .into_iter()
+    .flatten()
+    .map(|b| 100u8.saturating_sub(b.used_percent))
+    .min()
+    .unwrap_or(100);
+  Some(GeminiUsageStatus {
+    quota_text: Some(plan_value.clone()),
+    quota_percent: Some(remaining),
+    quota_detail: Some(QuotaDetail {
+      plan_label: plan_label.to_string(),
+      plan_value,
+      plan_subtext: format_gemini_reset(plan_bucket.reset_at_ms),
+      plan_used_percent: Some(plan_bucket.used_percent),
+      extra_label: extra.map(|_| "每周限额".to_string()),
+      extra_value: extra.map(|b| format!("已使用 {}%", b.used_percent)),
+      extra_subtext: extra.and_then(|b| format_gemini_reset(b.reset_at_ms)),
+      extra_used_percent: extra.map(|b| b.used_percent),
+    }),
+  })
+}
+
+/// 只读用量探测：复用已解析 session（不强制刷新、不新增轮换），
+/// 经账号代理 HTTP/1.1 调 batchexecute。任何失败返回 None，
+/// 不影响登录态判定与发送。
+pub async fn fetch_usage_status(
+  session: &GeminiSessionInfo,
+  proxy_url: Option<&url::Url>,
+) -> Option<GeminiUsageStatus> {
+  let client = build_gemini_http_client(proxy_url, 20).ok()?;
+  let prefix = match session.auth_user {
+    Some(n) => format!("/u/{n}"),
+    None => String::new(),
+  };
+  let mut url = url::Url::parse(&format!(
+    "https://gemini.google.com{prefix}/_/BardChatUi/data/batchexecute"
+  ))
+  .ok()?;
+  let req_id = GEMINI_REQ_COUNTER.fetch_add(100_000, Ordering::Relaxed) % 9_000_000 + 100_000;
+  {
+    let mut qp = url.query_pairs_mut();
+    qp.append_pair("rpcids", "jSf9Qc");
+    qp.append_pair("source-path", &format!("{prefix}/usage"));
+    qp.append_pair("bl", &session.bl);
+    if !session.fsid.is_empty() {
+      qp.append_pair("f.sid", &session.fsid);
+    }
+    qp.append_pair("hl", "zh-CN");
+    qp.append_pair("_reqid", &req_id.to_string());
+    qp.append_pair("rt", "c");
+  }
+  let f_req = json!([[["jSf9Qc", "[]", null, "generic"]]]).to_string();
+  let form_body = url::form_urlencoded::Serializer::new(String::new())
+    .append_pair("f.req", &f_req)
+    .append_pair("at", &session.snlm0e)
+    .finish();
+  let mut h = HeaderMap::new();
+  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  h.insert(
+    CONTENT_TYPE,
+    HeaderValue::from_static("application/x-www-form-urlencoded;charset=UTF-8"),
+  );
+  h.insert(ORIGIN, HeaderValue::from_static("https://gemini.google.com"));
+  h.insert(REFERER, HeaderValue::from_static("https://gemini.google.com/"));
+  h.insert(
+    HeaderName::from_static("x-same-domain"),
+    HeaderValue::from_static("1"),
+  );
+  if let Ok(v) = HeaderValue::from_str(&session.cookie_header) {
+    h.insert(COOKIE, v);
+  }
+  let resp = client.post(url).headers(h).body(form_body).send().await.ok()?;
+  if !(200..300).contains(&resp.status().as_u16()) {
+    return None;
+  }
+  let body = resp.text().await.ok()?;
+  let (short, weekly) = parse_gemini_usage_response(&body)?;
+  gemini_usage_status(short, weekly)
+}
+
 pub fn parse_thread_state(thread_url: Option<&str>) -> (String, String, String) {
   let Some(raw) = thread_url.map(str::trim).filter(|s| !s.is_empty()) else {
     return (String::new(), String::new(), String::new());
@@ -1274,6 +1492,33 @@ pub async fn send_and_stream_reply(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn usage_rpc_response_parses_short_and_weekly_buckets() {
+    // 构造与用量页一致的 batchexecute 帧：当前已用 9%、每周已用 6%。
+    let payload = json!([0, [
+      [910, 0.09, 1, [[1893456000, 0]]],
+      [940, 0.06, 2, [[1893542400, 500000]]]
+    ]])
+    .to_string();
+    let body = format!(
+      ")]}}\n[[\"wrb.fr\",\"jSf9Qc\",{},null,null,null,\"generic\"]]",
+      serde_json::to_string(&payload).unwrap()
+    );
+    let (short, weekly) = parse_gemini_usage_response(&body).expect("usage parsed");
+    assert_eq!(short.map(|b| b.used_percent), Some(9));
+    assert_eq!(weekly.map(|b| b.used_percent), Some(6));
+    assert_eq!(
+      weekly.and_then(|b| b.reset_at_ms),
+      Some(1893542400500)
+    );
+    let status = gemini_usage_status(short, weekly).expect("status");
+    assert_eq!(status.quota_percent, Some(91));
+    let detail = status.quota_detail.expect("detail");
+    assert_eq!(detail.plan_used_percent, Some(9));
+    assert_eq!(detail.extra_used_percent, Some(6));
+    assert!(parse_gemini_usage_response(")]}'\n[[\"wrb.fr\",\"other\",\"[]\"]]").is_none());
+  }
 
   #[test]
   fn cookie_detection_and_rotation_merge_work() {
