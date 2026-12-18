@@ -179,6 +179,8 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "googleusercontent.com".to_string(),
         "lh3.googleusercontent.com".to_string(),
         "content-push.googleapis.com".to_string(),
+        "gstatic.com".to_string(),
+        "googleapis.com".to_string(),
       ],
     },
     ProviderSpec {

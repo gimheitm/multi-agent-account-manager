@@ -391,6 +391,10 @@ fn known_event(cat: &str, ev: &str) -> bool {
       | ("life", "load_rescued")
       | ("life", "load_probe")
       | ("life", "navigation")
+      | ("life", "scripts")
+      | ("life", "popup_blocked")
+      | ("life", "external_open")
+      | ("life", "download")
       | ("life", "page_load")
       | ("life", "view_close")
       | ("life", "reload_account")
@@ -483,7 +487,10 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
       "timeout", "load_fail", "other", "login_redirect", "blocked_host", "blank",
       "not_ready", "probe_fail", "canceled", "unknown_status", "proxy_auth", "http_error",
     ],
-    "result" => &["ok", "failed", "canceled", "unknown", "http_error", "rescued", "discarded"],
+    "result" => &[
+      "ok", "failed", "canceled", "unknown", "http_error", "rescued", "discarded",
+      "gemini_minimal", "external", "denied", "requested", "finished",
+    ],
     "ready_state" => &["loading", "interactive", "complete", "unknown"],
     "err" => &[
       "none",

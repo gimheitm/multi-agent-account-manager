@@ -16168,7 +16168,7 @@ impl SessionManager {
                 if let Some(main_win) = app.get_window("main") {
                   let _ = main_win.set_title(&title);
                 }
-                let need_watcher = !watcher_running;
+                let need_watcher = !watcher_running && !key.provider_id.is_gemini();
                 if let Some(entry) = locked.warm_pool.get_mut(&key) {
                   entry.last_used_ms = now_ms();
                   if need_watcher {
@@ -16764,13 +16764,29 @@ impl SessionManager {
     if key_for_load.provider_id.is_muse() {
       builder = builder.initialization_script(crate::page_obs::PAGE_OBS_INIT_JS);
     }
-    let mut builder = builder
-    .initialization_script(LOGIN_CAPTURE_INIT_JS)
-    .initialization_script(BACKGROUND_RAF_INIT_JS)
-    .initialization_script(EMOJI_FALLBACK_INIT_JS)
-    .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
-    .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
-    .initialization_script(external_links_script);
+    // Gemini 网页实验尽量接近原生网页：不装 Muse/Hark 的登录捕获、
+    // 网络钩子、emoji 观察器与协议抓包脚本。它们会包装 fetch/XHR/WS、
+    // 克隆响应流并跑 MutationObserver/interval，在 Gemini 重页面上
+    // 抢主线程，表现为卡顿与功能点击迟迟无响应。只保留外链拦截；
+    // 导航/弹窗/下载仍由 Rust 侧回调把关，登录拦截语义不变。
+    let mut builder = if key_for_load.provider_id.is_gemini() {
+      crate::page_obs::record_key(
+        &key_for_load,
+        Some(view_instance_id),
+        "life",
+        "scripts",
+        serde_json::json!({ "result": "gemini_minimal" }),
+      );
+      builder.initialization_script(external_links_script)
+    } else {
+      builder
+        .initialization_script(LOGIN_CAPTURE_INIT_JS)
+        .initialization_script(BACKGROUND_RAF_INIT_JS)
+        .initialization_script(EMOJI_FALLBACK_INIT_JS)
+        .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
+        .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
+        .initialization_script(external_links_script)
+    };
 
     if key_for_load.provider_id.is_hark() {
       builder = builder.initialization_script(
@@ -16844,6 +16860,21 @@ impl SessionManager {
           false
         }
         NavigationDecision::Deny => {
+          crate::page_obs::record_key(
+            &key_for_nav,
+            Some(view_instance_id),
+            "life",
+            if Self::has_explicit_download_hint(url) || Self::is_probable_download_url(url) {
+              "download"
+            } else {
+              "external_open"
+            },
+            serde_json::json!({
+              "host": crate::page_obs::url_host_cat(url),
+              "path": crate::page_obs::url_path_cat(url),
+              "result": "denied"
+            }),
+          );
           if Self::has_explicit_download_hint(url) {
             return true;
           }
@@ -16879,6 +16910,17 @@ impl SessionManager {
           NavigationDecision::ExternalGoogleOAuth | NavigationDecision::AllowBlank
         )
       {
+        crate::page_obs::record_key(
+          &key_for_popup,
+          Some(view_instance_id),
+          "life",
+          "popup_blocked",
+          serde_json::json!({
+            "host": crate::page_obs::url_host_cat(&url),
+            "path": crate::page_obs::url_path_cat(&url),
+            "result": "external"
+          }),
+        );
         if matches!(url.scheme(), "https" | "http") && !Self::has_explicit_download_hint(&url) {
           let _ = open::that_detached(url.as_str());
         }
@@ -18229,7 +18271,10 @@ impl SessionManager {
           entry.staged_painted = true;
         }
         entry.last_url = Some(loaded_url);
-        if !entry.watcher_running {
+        // Gemini 网页实验不跑身份/额度 watcher：探针对 Gemini 只会
+        // 返回 loading，却每几秒 eval 扫 DOM 抢主线程。登录失效由
+        // 导航拦截与协议校验把关。
+        if !entry.watcher_running && !key.provider_id.is_gemini() {
           entry.watcher_running = true;
           need_watcher = true;
         }
