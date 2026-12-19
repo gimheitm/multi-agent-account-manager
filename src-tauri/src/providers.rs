@@ -271,6 +271,94 @@ pub(crate) fn is_gemini_workspace_url(url: &Url) -> bool {
       .is_some_and(|host| GEMINI_WORKSPACE_HOSTS.iter().any(|allowed| host_matches(host, allowed)))
 }
 
+/// Workspace 链接自带的账号序号：查询参数 `authuser=<n>` 或路径
+/// `/u/<n>/` 形式（docs 的 /document/u/<n>/d/...、drive 的
+/// /drive/u/<n>/...）。authuser 也可能是邮箱等非数字值，此时
+/// 返回 None，但 has 判定仍为真（不覆盖链接自带身份）。
+pub(crate) fn gemini_workspace_authuser(url: &Url) -> Option<u32> {
+  for (key, value) in url.query_pairs() {
+    if key == "authuser" {
+      return value.parse::<u32>().ok();
+    }
+  }
+  let segments: Vec<&str> = url.path_segments()?.collect();
+  segments.windows(2).find_map(|pair| {
+    if pair[0] == "u" {
+      pair[1].parse::<u32>().ok()
+    } else {
+      None
+    }
+  })
+}
+
+pub(crate) fn gemini_workspace_has_authuser(url: &Url) -> bool {
+  if url.query_pairs().any(|(key, _)| key == "authuser") {
+    return true;
+  }
+  let Some(segments) = url.path_segments() else {
+    return false;
+  };
+  let segments: Vec<&str> = segments.collect();
+  segments
+    .windows(2)
+    .any(|pair| pair[0] == "u" && pair[1].parse::<u32>().is_ok())
+}
+
+/// 链接无 authuser 时补账号持久化序号：Gemini 入口走 /u/<n>/agent
+/// 时，文档链接若不带序号，docs/drive 会按 profile 默认账号打开，
+/// 序号与文档所属账号不一致时 Google 返回 401 错误页。已有
+/// authuser（数字或邮箱）原样保留，不改链接自带身份；其余查询
+/// 参数与 fragment 原样保留。只补查询参数形式，不改写路径为
+/// /u/<n>/：docs/drive 两种形式都认，查询参数不动文档路径结构。
+pub(crate) fn gemini_workspace_with_authuser(url: &Url, auth_user: u32) -> Url {
+  let mut out = url.clone();
+  if gemini_workspace_has_authuser(url) {
+    return out;
+  }
+  out
+    .query_pairs_mut()
+    .append_pair("authuser", &auth_user.to_string());
+  out
+}
+
+/// 去掉链接自带的 authuser（查询参数 + 路径 /u/<n>/ 段）：仅作
+/// 401 兜底重试——链接序号与账号持久化序号不一致（或账号无持久
+/// 化序号、入口走默认账号）时，序号指向 profile 里不存在的账号
+/// 槽位正是 Google 401 的典型成因，去掉后按默认账号重试一次。
+pub(crate) fn gemini_workspace_without_authuser(url: &Url) -> Url {
+  let mut out = url.clone();
+  let kept: Vec<(String, String)> = url
+    .query_pairs()
+    .filter(|(key, _)| key != "authuser")
+    .map(|(key, value)| (key.into_owned(), value.into_owned()))
+    .collect();
+  if kept.is_empty() {
+    out.set_query(None);
+  } else {
+    out
+      .query_pairs_mut()
+      .clear()
+      .extend_pairs(kept.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+  }
+  if let Some(segments) = url.path_segments() {
+    let segments: Vec<&str> = segments.collect();
+    if let Some(idx) = segments
+      .windows(2)
+      .position(|pair| pair[0] == "u" && pair[1].parse::<u32>().is_ok())
+    {
+      let mut kept_segments: Vec<&str> = segments[..idx].to_vec();
+      kept_segments.extend_from_slice(&segments[idx + 2..]);
+      let trailing_slash = url.path().ends_with('/') && !kept_segments.is_empty();
+      let mut path = format!("/{}", kept_segments.join("/"));
+      if trailing_slash && !path.ends_with('/') {
+        path.push('/');
+      }
+      out.set_path(&path);
+    }
+  }
+  out
+}
+
 fn is_embedded_widget_url(url: &Url, host: &str) -> bool {
   if EMBEDDED_WIDGET_HOSTS.iter().any(|allowed| host_matches(host, allowed)) {
     return true;
@@ -356,6 +444,63 @@ mod tests {
     ] {
       assert!(!is_gemini_workspace_url(&Url::parse(raw).unwrap()), "{raw}");
     }
+  }
+
+  #[test]
+  fn gemini_workspace_authuser_added_only_when_missing() {
+    // 无序号：补持久化序号，其余参数与 fragment 保留。
+    let url = Url::parse("https://docs.google.com/document/d/abc/edit?usp=sharing#heading=h.1")
+      .unwrap();
+    assert!(!gemini_workspace_has_authuser(&url));
+    assert_eq!(gemini_workspace_authuser(&url), None);
+    assert_eq!(
+      gemini_workspace_with_authuser(&url, 2).as_str(),
+      "https://docs.google.com/document/d/abc/edit?usp=sharing&authuser=2#heading=h.1"
+    );
+    // 已有查询序号：不改。
+    let url = Url::parse("https://docs.google.com/document/d/abc/edit?authuser=1").unwrap();
+    assert!(gemini_workspace_has_authuser(&url));
+    assert_eq!(gemini_workspace_authuser(&url), Some(1));
+    assert_eq!(gemini_workspace_with_authuser(&url, 2), url);
+    // 路径 /u/<n>/ 形式（docs/drive 规范化后的形态）：不改。
+    for (raw, idx) in [
+      ("https://docs.google.com/document/u/3/d/abc/edit", 3),
+      ("https://drive.google.com/drive/u/0/my-drive", 0),
+    ] {
+      let url = Url::parse(raw).unwrap();
+      assert!(gemini_workspace_has_authuser(&url), "{raw}");
+      assert_eq!(gemini_workspace_authuser(&url), Some(idx), "{raw}");
+      assert_eq!(gemini_workspace_with_authuser(&url, 2), url, "{raw}");
+    }
+    // authuser 为邮箱：算已有身份，序号未知，不覆盖。
+    let url = Url::parse("https://drive.google.com/file/d/abc/view?authuser=a%40b.example")
+      .unwrap();
+    assert!(gemini_workspace_has_authuser(&url));
+    assert_eq!(gemini_workspace_authuser(&url), None);
+    assert_eq!(gemini_workspace_with_authuser(&url, 2), url);
+  }
+
+  #[test]
+  fn gemini_workspace_without_authuser_strips_query_and_path() {
+    let url = Url::parse("https://docs.google.com/document/d/abc/edit?authuser=2&usp=sharing")
+      .unwrap();
+    assert_eq!(
+      gemini_workspace_without_authuser(&url).as_str(),
+      "https://docs.google.com/document/d/abc/edit?usp=sharing"
+    );
+    let url = Url::parse("https://docs.google.com/document/u/2/d/abc/edit").unwrap();
+    assert_eq!(
+      gemini_workspace_without_authuser(&url).as_str(),
+      "https://docs.google.com/document/d/abc/edit"
+    );
+    let url = Url::parse("https://drive.google.com/drive/u/1/my-drive").unwrap();
+    assert_eq!(
+      gemini_workspace_without_authuser(&url).as_str(),
+      "https://drive.google.com/drive/my-drive"
+    );
+    // 无序号时原样。
+    let url = Url::parse("https://docs.google.com/document/d/abc/edit?usp=sharing").unwrap();
+    assert_eq!(gemini_workspace_without_authuser(&url), url);
   }
 }
 

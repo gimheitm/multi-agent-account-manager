@@ -310,6 +310,20 @@ pub fn path_cat(path: &str) -> &'static str {
     "agent"
   } else if seg("/app") {
     "app"
+  } else if seg("/document") {
+    // Google 文档（含 /document/u/<n>/d/...）：文档 ID 不落盘。
+    "document"
+  } else if seg("/spreadsheets") {
+    "spreadsheet"
+  } else if seg("/presentation") {
+    "presentation"
+  } else if seg("/forms") {
+    "form"
+  } else if seg("/file") {
+    // Drive 文件页 /file/d/<id>/...：文件 ID 不落盘。
+    "drive_file"
+  } else if seg("/drive") {
+    "drive_home"
   } else if seg("/blocked") {
     "blocked"
   } else if seg("/thread") {
@@ -404,6 +418,8 @@ fn known_event(cat: &str, ev: &str) -> bool {
       | ("life", "scripts")
       | ("life", "tracking_prevention")
       | ("life", "card_probe")
+      | ("life", "workspace_nav")
+      | ("life", "workspace_probe")
       | ("life", "popup_blocked")
       | ("life", "external_open")
       | ("life", "download")
@@ -445,6 +461,13 @@ const PATH_CATS: &[&str] = &[
   "app_user",
   "agent",
   "agent_user",
+  // Gemini workspace（docs/drive）路径类别。
+  "document",
+  "spreadsheet",
+  "presentation",
+  "form",
+  "drive_file",
+  "drive_home",
   "other",
 ];
 /// from/to 在路径、watcher 状态、头像状态三处复用，取并集；
@@ -518,6 +541,8 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
       "gemini_minimal", "external", "denied", "requested", "finished",
       // Gemini 文档/云端硬盘弹窗改同页导航（life/popup_blocked）。
       "in_page",
+      // Gemini workspace 导航/探针（life/workspace_nav|workspace_probe）。
+      "authuser_added", "unchanged", "retry_without_authuser", "http_401", "error_page",
       // Gemini 跟踪防护设置结果（life/tracking_prevention）。
       "readback_none", "readback_other", "set_failed", "no_profile3", "no_core",
       "timeout",
@@ -564,6 +589,12 @@ fn bool_key(key: &str) -> bool {
       | "truncated"
       // Gemini 卡片探针（life/card_probe）：页面含卡片错误文案。
       | "error"
+      // Gemini workspace 导航：链接是否带 authuser、与账号持久化
+      // 序号是否一致（未知时不记该键）、是否补了序号。序号本身
+      // 与文档 ID 永不落盘。
+      | "has_authuser"
+      | "authuser_match"
+      | "authuser_added"
   )
 }
 
@@ -1151,6 +1182,30 @@ mod tests {
     assert_eq!(detail["error"], true);
     let detail = sanitize_detail(&json!({ "result": "自由文本" }));
     assert!(detail.get("result").is_none());
+    // Gemini workspace 导航/探针：只记 host/path 类别与 authuser
+    // 布尔，文档 ID / 完整 URL / 序号本身不进日志。
+    assert!(known_event("life", "workspace_nav"));
+    assert!(known_event("life", "workspace_probe"));
+    assert_eq!(path_cat("/document/u/2/d/secret-doc-id/edit"), "document");
+    assert_eq!(path_cat("/drive/u/0/my-drive"), "drive_home");
+    assert_eq!(path_cat("/file/d/secret-file-id/view"), "drive_file");
+    let detail = sanitize_detail(&json!({
+      "host": "google_docs",
+      "path": "document",
+      "has_authuser": true,
+      "authuser_match": false,
+      "authuser_added": false,
+      "result": "http_401",
+      "authuser": 2,
+      "url": "https://docs.google.com/document/d/secret-doc-id/edit?authuser=2"
+    }));
+    assert_eq!(detail["host"], "google_docs");
+    assert_eq!(detail["path"], "document");
+    assert_eq!(detail["has_authuser"], true);
+    assert_eq!(detail["authuser_match"], false);
+    assert_eq!(detail["result"], "http_401");
+    assert!(detail.get("authuser").is_none(), "序号本身不落盘");
+    assert!(detail.get("url").is_none(), "完整 URL 不落盘");
   }
 
   #[test]

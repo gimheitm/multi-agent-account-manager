@@ -40,6 +40,11 @@ const GROUP_SHARED_CONTEXT_PROMPT_CHAR_LIMIT: usize = 3000;
 /// 本轮 A2A 接力已认领的 (跳数, 成员)：同一跳内每位成员最多被触发一次，
 /// 跨跳可以再次被 @（总跳数仍受 max_relay_hops 上限约束）。
 type GroupA2aRelayClaims = Arc<std::sync::Mutex<HashSet<(u8, AccountKey)>>>;
+/// Gemini workspace（docs/drive）同页导航防重入记录：键是
+/// (用途, URL) 的哈希，URL 本身不落盘。补 authuser 改写、401
+/// 去序号重试、探针去抖共用，防 docs 重定向丢参数时循环拦截。
+#[cfg(desktop)]
+type GeminiWorkspaceNavGuard = Arc<std::sync::Mutex<HashMap<u64, std::time::Instant>>>;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -11098,6 +11103,279 @@ impl SessionManager {
       && ((acc.provider_id.is_hark() || acc.provider_id.is_muse()) && acc.lightweight_chat)
   }
 
+  /// 账号持久化多账号序号：网页仓现读 Cookie 校验 PSID 后查侧车
+  /// （与 Gemini 入口 /u/<n>/agent 同一来源、同一 google.com 读取
+  /// 作用域，不扩大）。读失败/无序号返回 None，调用方按默认账号
+  /// 处理。非 Windows 入口本就不带序号，恒 None。
+  #[cfg(desktop)]
+  async fn gemini_persisted_auth_user_for_webview(
+    webview: &tauri::Webview,
+    profile_dir: &Path,
+  ) -> Option<u32> {
+    #[cfg(not(windows))]
+    {
+      let _ = (webview, profile_dir);
+      None
+    }
+    #[cfg(windows)]
+    {
+      let specs =
+        platform::read_windows_cookie_specs(webview, vec!["google.com".to_string()])
+          .await
+          .ok()?;
+      let header = specs
+        .iter()
+        .filter(|s| !s.name.trim().is_empty())
+        .map(|s| format!("{}={}", s.name.trim(), s.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+      crate::protocol_gemini::persisted_auth_user(profile_dir, &header)
+    }
+  }
+
+  #[cfg(desktop)]
+  fn workspace_guard_key(tag: &str, url: &Url) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tag.hash(&mut hasher);
+    url.as_str().hash(&mut hasher);
+    hasher.finish()
+  }
+
+  #[cfg(desktop)]
+  fn workspace_guard_seen(
+    guard: &GeminiWorkspaceNavGuard,
+    key: u64,
+    ttl: std::time::Duration,
+  ) -> bool {
+    guard
+      .lock()
+      .map(|map| map.get(&key).is_some_and(|at| at.elapsed() < ttl))
+      .unwrap_or(false)
+  }
+
+  #[cfg(desktop)]
+  fn workspace_guard_mark(guard: &GeminiWorkspaceNavGuard, key: u64) {
+    if let Ok(mut map) = guard.lock() {
+      if map.len() > 256 {
+        map.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(600));
+        if map.len() > 256 {
+          map.clear();
+        }
+      }
+      map.insert(key, std::time::Instant::now());
+    }
+  }
+
+  /// Gemini workspace 链接同页打开：链接无 authuser 且账号有持久
+  /// 化序号时补 authuser=<n>（docs/drive 按默认账号打开会与文档
+  /// 所属账号不一致，Google 返回 401）；已有 authuser 原样保留。
+  /// 序号解析限时 3 秒，超时/失败原样打开，不拖住点击。导航前
+  /// 在 guard 里登记原始与目标 URL，同页导航回调据此放行我们自
+  /// 己的 navigate，不二次拦截。只记 host/path 类别与 authuser
+  /// 布尔，文档 ID/完整 URL/序号本身不落盘。
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
+  async fn navigate_gemini_workspace(
+    app: AppHandle,
+    label: String,
+    key: AccountKey,
+    view_instance_id: u64,
+    profile_dir: PathBuf,
+    guard: GeminiWorkspaceNavGuard,
+    url: Url,
+  ) {
+    let Some(webview) = app.get_webview(&label) else {
+      return;
+    };
+    let persisted = tokio::time::timeout(
+      std::time::Duration::from_secs(3),
+      Self::gemini_persisted_auth_user_for_webview(&webview, &profile_dir),
+    )
+    .await
+    .ok()
+    .flatten();
+    let has_authuser = crate::providers::gemini_workspace_has_authuser(&url);
+    let link_authuser = crate::providers::gemini_workspace_authuser(&url);
+    let authuser_match = match (link_authuser, persisted) {
+      (Some(link), Some(saved)) => Some(link == saved),
+      _ => None,
+    };
+    let (target, added) = match persisted {
+      Some(auth_user) if !has_authuser => (
+        crate::providers::gemini_workspace_with_authuser(&url, auth_user),
+        true,
+      ),
+      _ => (url.clone(), false),
+    };
+    Self::workspace_guard_mark(&guard, Self::workspace_guard_key("nav", &url));
+    if target != url {
+      Self::workspace_guard_mark(&guard, Self::workspace_guard_key("nav", &target));
+    }
+    crate::page_obs::record_key(
+      &key,
+      Some(view_instance_id),
+      "life",
+      "workspace_nav",
+      serde_json::json!({
+        "host": crate::page_obs::url_host_cat(&url),
+        "path": crate::page_obs::url_path_cat(&url),
+        "has_authuser": has_authuser,
+        "authuser_match": authuser_match,
+        "authuser_added": added,
+        "result": if added { "authuser_added" } else { "unchanged" }
+      }),
+    );
+    let _ = webview.navigate(target);
+  }
+
+  /// Gemini workspace 落地探针：导航放行约 5 秒后只读看当前页是
+  /// 否 Google 401 错误页，记 life/workspace_probe 结果类别。
+  /// 401 且链接序号与账号持久化序号不一致（或账号无持久化序
+  /// 号、入口走默认账号）时，序号多半指向 profile 里不存在的账
+  /// 号槽位，去掉 authuser 按默认账号重试一次（同一文档 10 分
+  /// 钟内只重试一次，防重定向把序号加回来后循环）。序号一致还
+  /// 401 说明成因不在序号，不动链接，用户顶栏刷新回 Gemini 入
+  /// 口。探针只回传 href/host/布尔，href 只在 Rust 侧比对、不
+  /// 落盘。
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
+  fn spawn_gemini_workspace_probe(
+    app: AppHandle,
+    label: String,
+    key: AccountKey,
+    view_instance_id: u64,
+    profile_dir: PathBuf,
+    guard: GeminiWorkspaceNavGuard,
+    alive_flag: Arc<AtomicBool>,
+    url: Url,
+  ) {
+    let probe_key = Self::workspace_guard_key("probe", &url);
+    if Self::workspace_guard_seen(&guard, probe_key, std::time::Duration::from_secs(15)) {
+      return;
+    }
+    Self::workspace_guard_mark(&guard, probe_key);
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+      if !alive_flag.load(Ordering::SeqCst) {
+        return;
+      }
+      let Some(webview) = app.get_webview(&label) else {
+        return;
+      };
+      let script = r#"(() => {
+        try {
+          const text = document.body ? (document.body.innerText || '') : '';
+          const head = text.slice(0, 600);
+          const http401 = /(^|\s)401\./.test(head) && (
+            head.includes('服务器无法处理') ||
+            head.includes('这就是我们所知道的全部信息') ||
+            head.includes('cannot process the request') ||
+            head.includes("That's all we know") ||
+            head.includes('That’s all we know'));
+          return JSON.stringify({
+            href: location.href,
+            host: (location.hostname || '').toLowerCase(),
+            http401,
+            ready: document.readyState
+          });
+        } catch (_) {
+          return null;
+        }
+      })()"#;
+      let Some(val) = Self::eval_json_callback(&webview, script).await else {
+        return;
+      };
+      if !alive_flag.load(Ordering::SeqCst) {
+        return;
+      }
+      let host = val.get("host").and_then(|v| v.as_str()).unwrap_or_default();
+      let host_cat = crate::page_obs::host_cat(Some(host));
+      let http401 = val
+        .get("http401")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let ready = val.get("ready").and_then(|v| v.as_str()).unwrap_or_default();
+      let current_url = val
+        .get("href")
+        .and_then(|v| v.as_str())
+        .and_then(|href| Url::parse(href).ok())
+        .filter(|current| crate::providers::is_gemini_workspace_url(current));
+      let workspace_host = matches!(host_cat, "google_docs" | "google_drive");
+      let result = if http401 && workspace_host {
+        "http_401"
+      } else if workspace_host && matches!(ready, "interactive" | "complete") {
+        "ok"
+      } else {
+        "unknown"
+      };
+      // 以落地 URL 为准（docs/drive 会规范化成 /u/<n>/ 形式），
+      // 解析不到时退回导航目标。
+      let landed = current_url.as_ref().unwrap_or(&url);
+      let has_authuser = crate::providers::gemini_workspace_has_authuser(landed);
+      let link_authuser = crate::providers::gemini_workspace_authuser(landed);
+      let persisted = if has_authuser {
+        tokio::time::timeout(
+          std::time::Duration::from_secs(3),
+          Self::gemini_persisted_auth_user_for_webview(&webview, &profile_dir),
+        )
+        .await
+        .ok()
+        .flatten()
+      } else {
+        None
+      };
+      let authuser_match = match (link_authuser, persisted) {
+        (Some(link), Some(saved)) => Some(link == saved),
+        _ => None,
+      };
+      crate::page_obs::record_key(
+        &key,
+        Some(view_instance_id),
+        "life",
+        "workspace_probe",
+        serde_json::json!({
+          "host": host_cat,
+          "path": crate::page_obs::url_path_cat(landed),
+          "has_authuser": has_authuser,
+          "authuser_match": authuser_match,
+          "result": result
+        }),
+      );
+      if result != "http_401" || !has_authuser || authuser_match == Some(true) {
+        return;
+      }
+      let Some(current) = current_url else {
+        return;
+      };
+      let stripped = crate::providers::gemini_workspace_without_authuser(&current);
+      if stripped == current {
+        return;
+      }
+      let retry_key = Self::workspace_guard_key("retry", &stripped);
+      if Self::workspace_guard_seen(&guard, retry_key, std::time::Duration::from_secs(600)) {
+        return;
+      }
+      Self::workspace_guard_mark(&guard, retry_key);
+      Self::workspace_guard_mark(&guard, Self::workspace_guard_key("nav", &stripped));
+      crate::page_obs::record_key(
+        &key,
+        Some(view_instance_id),
+        "life",
+        "workspace_nav",
+        serde_json::json!({
+          "host": crate::page_obs::url_host_cat(&current),
+          "path": crate::page_obs::url_path_cat(&current),
+          "has_authuser": true,
+          "authuser_match": authuser_match,
+          "authuser_added": false,
+          "result": "retry_without_authuser"
+        }),
+      );
+      let _ = webview.navigate(stripped);
+    });
+  }
+
   /// 协议轮换出的 __Secure-1PSIDTS 同步进网页 Cookie 仓（导航前 /
   /// 协议发送后调用）：克隆现有规格只换值，domain（含前导点作用域）、
   /// path、Secure、HttpOnly、SameSite、过期原样保留；无现有规格时
@@ -16851,6 +17129,13 @@ impl SessionManager {
     let allow_blank_nav = Arc::clone(&allow_blank);
     let spec_for_nav = provider_spec.clone();
     let key_for_nav = key.clone();
+    let label_for_nav = webview_label.to_string();
+    let profile_dir_for_nav = profile_dir.to_path_buf();
+    // Gemini workspace 同页导航防重入（补 authuser / 401 重试 /
+    // 探针去抖共用一份，视图级生命周期）。
+    let workspace_guard: GeminiWorkspaceNavGuard =
+      Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let guard_for_nav = Arc::clone(&workspace_guard);
 
     let alive_popup = Arc::clone(&alive_flag);
     let active_vid_popup = Arc::clone(&self.active_view_id);
@@ -16859,6 +17144,8 @@ impl SessionManager {
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
     let label_for_popup = webview_label.to_string();
+    let profile_dir_for_popup = profile_dir.to_path_buf();
+    let guard_for_popup = Arc::clone(&workspace_guard);
     let popup_counter = Arc::new(AtomicU64::new(1));
 
     let alive_load = Arc::clone(&alive_flag);
@@ -17037,6 +17324,55 @@ impl SessionManager {
           }
         }),
       );
+      // Gemini workspace（docs/drive）同页导航：链接无 authuser
+      // 时拦下原导航，异步补账号持久化序号后同页打开（文档按默
+      // 认账号打开与所属账号不一致会 401）；已有 authuser 或我们
+      // 自己改写/重试的导航直接放行，并挂落地探针记结果类别、
+      // 401 时去序号重试一次。下载链接不拦，accounts.google.com
+      // 不在此列，登录拦截不变。
+      if key_for_nav.provider_id.is_gemini()
+        && crate::providers::is_gemini_workspace_url(url)
+        && !Self::has_explicit_download_hint(url)
+      {
+        if crate::providers::gemini_workspace_has_authuser(url)
+          || Self::workspace_guard_seen(
+            &guard_for_nav,
+            Self::workspace_guard_key("nav", url),
+            std::time::Duration::from_secs(60),
+          )
+        {
+          Self::spawn_gemini_workspace_probe(
+            app_for_nav.clone(),
+            label_for_nav.clone(),
+            key_for_nav.clone(),
+            view_instance_id,
+            profile_dir_for_nav.clone(),
+            Arc::clone(&guard_for_nav),
+            Arc::clone(&alive_nav),
+            url.clone(),
+          );
+          return true;
+        }
+        let app_ws = app_for_nav.clone();
+        let label_ws = label_for_nav.clone();
+        let key_ws = key_for_nav.clone();
+        let profile_dir_ws = profile_dir_for_nav.clone();
+        let guard_ws = Arc::clone(&guard_for_nav);
+        let target = url.clone();
+        tauri::async_runtime::spawn(async move {
+          Self::navigate_gemini_workspace(
+            app_ws,
+            label_ws,
+            key_ws,
+            view_instance_id,
+            profile_dir_ws,
+            guard_ws,
+            target,
+          )
+          .await;
+        });
+        return false;
+      }
       match decision {
         NavigationDecision::AllowBlank => true,
         NavigationDecision::AllowHttps => true,
@@ -17114,13 +17450,25 @@ impl SessionManager {
             "result": "in_page"
           }),
         );
+        // 同页打开前补 authuser（链接无序号且账号有持久化序号
+        // 时）；落地探针由同页导航回调挂载，401 去序号重试一次。
         let app_nav = app_for_popup.clone();
         let label_nav = label_for_popup.clone();
+        let key_nav = key_for_popup.clone();
+        let profile_dir_nav = profile_dir_for_popup.clone();
+        let guard_nav = Arc::clone(&guard_for_popup);
         let target = url.clone();
         tauri::async_runtime::spawn(async move {
-          if let Some(wv) = app_nav.get_webview(&label_nav) {
-            let _ = wv.navigate(target);
-          }
+          Self::navigate_gemini_workspace(
+            app_nav,
+            label_nav,
+            key_nav,
+            view_instance_id,
+            profile_dir_nav,
+            guard_nav,
+            target,
+          )
+          .await;
         });
         return tauri::webview::NewWindowResponse::Deny;
       }
@@ -17746,21 +18094,10 @@ impl SessionManager {
     let entry_url_str = if key.provider_id.is_gemini()
       && entry_url_str == "https://gemini.google.com/app"
     {
-      match platform::read_windows_cookie_specs(webview, vec!["google.com".to_string()]).await {
-        Ok(specs) => {
-          let header = specs
-            .iter()
-            .filter(|s| !s.name.trim().is_empty())
-            .map(|s| format!("{}={}", s.name.trim(), s.value))
-            .collect::<Vec<_>>()
-            .join("; ");
-          let auth_user =
-            crate::protocol_gemini::persisted_auth_user(&profile_dir, &header);
-          crate::protocol_gemini::gemini_web_entry_url(auth_user)
-        }
-        // Cookie 读失败也保持 Agent 入口（无序号），不回落 /app。
-        Err(_) => crate::protocol_gemini::gemini_web_entry_url(None),
-      }
+      // Cookie 读失败也保持 Agent 入口（无序号），不回落 /app。
+      let auth_user =
+        Self::gemini_persisted_auth_user_for_webview(webview, &profile_dir).await;
+      crate::protocol_gemini::gemini_web_entry_url(auth_user)
     } else {
       entry_url_str
     };
