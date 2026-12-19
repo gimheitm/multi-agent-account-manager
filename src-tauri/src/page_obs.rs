@@ -277,6 +277,7 @@ pub fn host_cat(host: Option<&str>) -> &'static str {
     || is("googleapis.com")
     || is("gstatic.com")
     || is("googleusercontent.com")
+    || is("usercontent.goog")
   {
     "google"
   } else {
@@ -1169,6 +1170,7 @@ mod tests {
     assert_eq!(host_cat(Some("vm-123.muse.ai")), "muse");
     assert_eq!(host_cat(Some("notmuse.ai")), "other");
     assert_eq!(host_cat(Some("accounts.google.com")), "google");
+    assert_eq!(host_cat(Some("abc.scf.usercontent.goog")), "google");
     assert_eq!(host_cat(None), "unknown");
     assert_eq!(
       path_cat("/thread/9f2c1b4a-0000-4000-8000-000000000000"),

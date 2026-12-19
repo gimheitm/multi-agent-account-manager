@@ -248,6 +248,11 @@ pub(crate) const EMBEDDED_WIDGET_HOSTS: &[&str] = &[
   "firebaseapp.com",
   "stripe.com",
   "stripecdn.com",
+  // Gemini Canvas/报告卡片在 *.scf.usercontent.goog 沙箱 iframe
+  // 里渲染；不放行时顶层跳转/卡片内链接会被当外链拦截，卡片
+  // 只剩 “Couldn't load this content”。只进嵌入名单，不进
+  // allowed_hosts，避免扩大 Cookie 读取/同步作用域。
+  "usercontent.goog",
 ];
 
 fn is_embedded_widget_url(url: &Url, host: &str) -> bool {
@@ -284,6 +289,31 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
     NavigationDecision::AllowHttps
   } else {
     NavigationDecision::Deny
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn gemini_canvas_usercontent_iframe_host_is_allowed() {
+    let spec = resolve_provider(&ProviderId::gemini()).unwrap();
+    let url = Url::parse("https://abc123.scf.usercontent.goog/card").unwrap();
+    assert_eq!(
+      classify_top_level_url(&spec, &url, false),
+      NavigationDecision::AllowHttps
+    );
+    // 只进嵌入名单：Cookie 读取/同步作用域不扩大到该域。
+    assert!(!spec
+      .allowed_hosts
+      .iter()
+      .any(|h| host_matches("abc123.scf.usercontent.goog", h)));
+    let evil = Url::parse("https://usercontent.goog.evil.example/card").unwrap();
+    assert_eq!(
+      classify_top_level_url(&spec, &evil, false),
+      NavigationDecision::Deny
+    );
   }
 }
 

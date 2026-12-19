@@ -1416,6 +1416,43 @@ pub async fn configure_windows_timezone(
   }
 }
 
+/// Gemini Canvas/报告卡片在 *.scf.usercontent.goog 跨站 iframe
+/// 里渲染，编辑器需要登录态跨站携带；WebView2 默认跟踪防护
+/// （Balanced）会拦这类第三方 Cookie，卡片只剩
+/// “Couldn't load this content”，浏览器/手机端却正常。
+/// 只对 Gemini 的账号隔离 profile 关闭跟踪防护，导航前设置；
+/// 失败不阻断打开（旧运行时无 Profile3 时保持原样）。
+#[cfg(windows)]
+pub async fn relax_windows_gemini_tracking_prevention(webview: &tauri::Webview) {
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let tx_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+  let scheduled = webview.with_webview(move |platform_wv| unsafe {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+      ICoreWebView2Profile3, ICoreWebView2_13,
+      COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
+    };
+    use windows::core::Interface;
+
+    if let Ok(core) = platform_wv.controller().CoreWebView2() {
+      if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
+        if let Ok(profile) = core13.Profile() {
+          if let Ok(profile3) = profile.cast::<ICoreWebView2Profile3>() {
+            let _ = profile3.SetPreferredTrackingPreventionLevel(
+              COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
+            );
+          }
+        }
+      }
+    }
+    if let Some(sender) = tx_slot.lock().unwrap().take() {
+      let _ = sender.send(());
+    }
+  });
+  if scheduled.is_ok() {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), rx).await;
+  }
+}
+
 #[cfg(windows)]
 fn normalize_win_path(path: &Path) -> String {
   let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

@@ -17595,6 +17595,10 @@ impl SessionManager {
     platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
     #[cfg(windows)]
     platform::configure_windows_timezone(webview, timezone.as_deref()).await?;
+    #[cfg(windows)]
+    if key.provider_id.is_gemini() {
+      platform::relax_windows_gemini_tracking_prevention(webview).await;
+    }
     #[cfg(not(windows))]
     let _ = timezone;
     #[cfg(target_os = "macos")]
