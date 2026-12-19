@@ -269,6 +269,10 @@ pub fn host_cat(host: Option<&str>) -> &'static str {
     "gemini"
   } else if host == "accounts.google.com" {
     "google_auth"
+  } else if is("docs.google.com") {
+    "google_docs"
+  } else if is("drive.google.com") {
+    "google_drive"
   } else if is("muse.ai") {
     "muse"
   } else if is("meta.com") || is("facebook.com") || is("fbcdn.net") || is("instagram.com") {
@@ -490,7 +494,10 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
       "unknown",
     ],
     "tag" => &["script", "img", "video", "link", "other"],
-    "host" => &["muse", "meta", "google", "gemini", "google_auth", "other", "unknown", "blank"],
+    "host" => &[
+      "muse", "meta", "google", "gemini", "google_auth", "google_docs", "google_drive",
+      "other", "unknown", "blank",
+    ],
     "method" => &[
       "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "other",
     ],
@@ -509,6 +516,8 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
     "result" => &[
       "ok", "failed", "canceled", "unknown", "http_error", "rescued", "discarded",
       "gemini_minimal", "external", "denied", "requested", "finished",
+      // Gemini 文档/云端硬盘弹窗改同页导航（life/popup_blocked）。
+      "in_page",
       // Gemini 跟踪防护设置结果（life/tracking_prevention）。
       "readback_none", "readback_other", "set_failed", "no_profile3", "no_core",
       "timeout",
@@ -840,6 +849,8 @@ pub const PAGE_OBS_INIT_JS: &str = r#"(() => {
       const is = (d) => host === d || host.endsWith('.' + d);
       if (is('muse.ai')) return 'muse';
       if (is('meta.com') || is('facebook.com') || is('fbcdn.net') || is('instagram.com')) return 'meta';
+      if (is('docs.google.com')) return 'google_docs';
+      if (is('drive.google.com')) return 'google_drive';
       if (is('google.com') || is('googleapis.com') || is('gstatic.com') || is('googleusercontent.com')) return 'google';
       return 'other';
     };
@@ -1194,7 +1205,9 @@ mod tests {
     assert_eq!(host_cat(Some("muse.ai")), "muse");
     assert_eq!(host_cat(Some("vm-123.muse.ai")), "muse");
     assert_eq!(host_cat(Some("notmuse.ai")), "other");
-    assert_eq!(host_cat(Some("accounts.google.com")), "google");
+    assert_eq!(host_cat(Some("accounts.google.com")), "google_auth");
+    assert_eq!(host_cat(Some("docs.google.com")), "google_docs");
+    assert_eq!(host_cat(Some("drive.google.com")), "google_drive");
     assert_eq!(host_cat(Some("abc.scf.usercontent.goog")), "google");
     assert_eq!(host_cat(None), "unknown");
     assert_eq!(

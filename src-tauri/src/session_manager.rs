@@ -16858,6 +16858,7 @@ impl SessionManager {
     let app_for_popup = app.clone();
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
+    let label_for_popup = webview_label.to_string();
     let popup_counter = Arc::new(AtomicU64::new(1));
 
     let alive_load = Arc::clone(&alive_flag);
@@ -17092,6 +17093,36 @@ impl SessionManager {
           let _ = open::that_detached(unwrapped.as_str());
           return tauri::webview::NewWindowResponse::Deny;
         }
+      }
+      // Gemini 回复里的 Google 文档/云端硬盘链接多为新窗口打开：
+      // 交系统浏览器会丢账号隔离 profile 登录态与账号代理，文档
+      // 打不开/渲染错误。改同页导航（同 profile/代理/登录态），
+      // 顶栏刷新回 Gemini 入口；accounts.google.com 不在此列，
+      // 仍走登录拦截，Cookie 读取/同步作用域不扩大。
+      if key_for_popup.provider_id.is_gemini()
+        && crate::providers::is_gemini_workspace_url(&url)
+        && !Self::has_explicit_download_hint(&url)
+      {
+        crate::page_obs::record_key(
+          &key_for_popup,
+          Some(view_instance_id),
+          "life",
+          "popup_blocked",
+          serde_json::json!({
+            "host": crate::page_obs::url_host_cat(&url),
+            "path": crate::page_obs::url_path_cat(&url),
+            "result": "in_page"
+          }),
+        );
+        let app_nav = app_for_popup.clone();
+        let label_nav = label_for_popup.clone();
+        let target = url.clone();
+        tauri::async_runtime::spawn(async move {
+          if let Some(wv) = app_nav.get_webview(&label_nav) {
+            let _ = wv.navigate(target);
+          }
+        });
+        return tauri::webview::NewWindowResponse::Deny;
       }
       // Gemini 弹窗窗没有账号 profile/代理绑定（通用弹窗实现），
       // 放行会静默直连且无登录态：实验版一律拦截，https 外链交

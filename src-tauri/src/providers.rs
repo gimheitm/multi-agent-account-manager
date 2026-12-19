@@ -255,6 +255,22 @@ pub(crate) const EMBEDDED_WIDGET_HOSTS: &[&str] = &[
   "usercontent.goog",
 ];
 
+/// Gemini 回复里的 Google 文档/云端硬盘链接：顶层导航本就经
+/// allowed_hosts 的 google.com 放行，但链接多为 target=_blank，
+/// 走弹窗路径时会被 Gemini 弹窗拦截交系统浏览器——丢账号隔离
+/// profile 登录态与账号代理，文档打不开/渲染错误。这两个域名
+/// 改为同页导航（同 profile/代理/登录态）；不进 allowed_hosts
+/// 新增项（google.com 已覆盖导航判定），Cookie 读取/同步作用域
+/// 不扩大，accounts.google.com 登录拦截不变。
+pub(crate) const GEMINI_WORKSPACE_HOSTS: &[&str] = &["docs.google.com", "drive.google.com"];
+
+pub(crate) fn is_gemini_workspace_url(url: &Url) -> bool {
+  url.scheme() == "https"
+    && url
+      .host_str()
+      .is_some_and(|host| GEMINI_WORKSPACE_HOSTS.iter().any(|allowed| host_matches(host, allowed)))
+}
+
 fn is_embedded_widget_url(url: &Url, host: &str) -> bool {
   if EMBEDDED_WIDGET_HOSTS.iter().any(|allowed| host_matches(host, allowed)) {
     return true;
@@ -314,6 +330,32 @@ mod tests {
       classify_top_level_url(&spec, &evil, false),
       NavigationDecision::Deny
     );
+  }
+
+  #[test]
+  fn gemini_workspace_docs_drive_urls_are_in_page() {
+    let spec = resolve_provider(&ProviderId::gemini()).unwrap();
+    for raw in [
+      "https://docs.google.com/document/d/abc/edit",
+      "https://drive.google.com/file/d/abc/view",
+    ] {
+      let url = Url::parse(raw).unwrap();
+      assert!(is_gemini_workspace_url(&url), "{raw}");
+      // 顶层导航本就放行（google.com），同页打开不新增作用域。
+      assert_eq!(
+        classify_top_level_url(&spec, &url, false),
+        NavigationDecision::AllowHttps
+      );
+    }
+    // 登录与仿冒域名不进同页路径。
+    for raw in [
+      "https://accounts.google.com/signin",
+      "https://docs.google.com.evil.example/document/d/abc",
+      "http://docs.google.com/document/d/abc",
+      "https://gemini.google.com/app",
+    ] {
+      assert!(!is_gemini_workspace_url(&Url::parse(raw).unwrap()), "{raw}");
+    }
   }
 }
 
