@@ -1422,34 +1422,68 @@ pub async fn configure_windows_timezone(
 /// “Couldn't load this content”，浏览器/手机端却正常。
 /// 只对 Gemini 的账号隔离 profile 关闭跟踪防护，导航前设置；
 /// 失败不阻断打开（旧运行时无 Profile3 时保持原样）。
+/// 返回结果类别供 page_obs 记录（#72 后卡片仍间歇失败，先确认
+/// 设置真的生效）：readback_none=设置后读回确为 None；
+/// ok=设置成功但读回接口失败；readback_other=读回不是 None；
+/// set_failed / no_profile3 / no_core / timeout 按字面。
 #[cfg(windows)]
-pub async fn relax_windows_gemini_tracking_prevention(webview: &tauri::Webview) {
-  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+pub async fn relax_windows_gemini_tracking_prevention(
+  webview: &tauri::Webview,
+) -> &'static str {
+  let (tx, rx) = tokio::sync::oneshot::channel::<&'static str>();
   let tx_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
   let scheduled = webview.with_webview(move |platform_wv| unsafe {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
       ICoreWebView2Profile3, ICoreWebView2_13,
+      COREWEBVIEW2_TRACKING_PREVENTION_LEVEL,
       COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
     };
     use windows::core::Interface;
 
-    if let Ok(core) = platform_wv.controller().CoreWebView2() {
-      if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
-        if let Ok(profile) = core13.Profile() {
-          if let Ok(profile3) = profile.cast::<ICoreWebView2Profile3>() {
-            let _ = profile3.SetPreferredTrackingPreventionLevel(
-              COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
-            );
-          }
-        }
+    let result: &'static str = 'classify: {
+      let Ok(core) = platform_wv.controller().CoreWebView2() else {
+        break 'classify "no_core";
+      };
+      let Ok(core13) = core.cast::<ICoreWebView2_13>() else {
+        break 'classify "no_profile3";
+      };
+      let Ok(profile) = core13.Profile() else {
+        break 'classify "no_profile3";
+      };
+      let Ok(profile3) = profile.cast::<ICoreWebView2Profile3>() else {
+        break 'classify "no_profile3";
+      };
+      if profile3
+        .SetPreferredTrackingPreventionLevel(
+          COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
+        )
+        .is_err()
+      {
+        break 'classify "set_failed";
       }
-    }
+      let mut level = COREWEBVIEW2_TRACKING_PREVENTION_LEVEL(-1);
+      if profile3
+        .PreferredTrackingPreventionLevel(&mut level)
+        .is_err()
+      {
+        break 'classify "ok";
+      }
+      if level == COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE {
+        "readback_none"
+      } else {
+        "readback_other"
+      }
+    };
     if let Some(sender) = tx_slot.lock().unwrap().take() {
-      let _ = sender.send(());
+      let _ = sender.send(result);
     }
   });
-  if scheduled.is_ok() {
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), rx).await;
+  if scheduled.is_err() {
+    return "no_core";
+  }
+  match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
+    Ok(Ok(result)) => result,
+    _ => "timeout",
   }
 }
 

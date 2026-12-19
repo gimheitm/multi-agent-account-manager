@@ -398,6 +398,8 @@ fn known_event(cat: &str, ev: &str) -> bool {
       | ("life", "load_probe")
       | ("life", "navigation")
       | ("life", "scripts")
+      | ("life", "tracking_prevention")
+      | ("life", "card_probe")
       | ("life", "popup_blocked")
       | ("life", "external_open")
       | ("life", "download")
@@ -507,6 +509,9 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
     "result" => &[
       "ok", "failed", "canceled", "unknown", "http_error", "rescued", "discarded",
       "gemini_minimal", "external", "denied", "requested", "finished",
+      // Gemini 跟踪防护设置结果（life/tracking_prevention）。
+      "readback_none", "readback_other", "set_failed", "no_profile3", "no_core",
+      "timeout",
     ],
     "ready_state" => &["loading", "interactive", "complete", "unknown"],
     "err" => &[
@@ -548,6 +553,8 @@ fn bool_key(key: &str) -> bool {
       | "rescued"
       | "copy_err"
       | "truncated"
+      // Gemini 卡片探针（life/card_probe）：页面含卡片错误文案。
+      | "error"
   )
 }
 
@@ -557,6 +564,8 @@ fn num_max(key: &str) -> Option<u64> {
     "n" | "streak" => 100_000,
     "ms" | "age_ms" => 30 * 24 * 3600 * 1000,
     "hosts" => 100,
+    // Gemini 卡片探针 iframe 计数（life/card_probe）。
+    "frames" | "google_frames" => 1000,
     "ready" => 4,
     "w" => 8192,
     "status" => 599,
@@ -1115,6 +1124,22 @@ mod tests {
     assert!(detail.get("ms").is_none());
     assert_eq!(detail["n"], 3);
     assert_eq!(sanitize_detail(&json!("原文")), json!({}));
+    // Gemini 卡片诊断事件：枚举 / 数值 clamp / 布尔过白名单，
+    // 未知 result 值丢弃。
+    assert!(known_event("life", "tracking_prevention"));
+    assert!(known_event("life", "card_probe"));
+    let detail = sanitize_detail(&json!({
+      "result": "readback_none",
+      "frames": 99999,
+      "google_frames": 2,
+      "error": true
+    }));
+    assert_eq!(detail["result"], "readback_none");
+    assert_eq!(detail["frames"], 1000);
+    assert_eq!(detail["google_frames"], 2);
+    assert_eq!(detail["error"], true);
+    let detail = sanitize_detail(&json!({ "result": "自由文本" }));
+    assert!(detail.get("result").is_none());
   }
 
   #[test]

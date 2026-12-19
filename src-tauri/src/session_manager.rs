@@ -1981,6 +1981,70 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
   } catch (_) {}
 })();"#;
 
+/// Gemini Canvas/报告卡片自动重试（仅 Gemini 网页实验，与外链拦截
+/// 同为最小脚本集）：跨站 iframe（usercontent.goog）间歇超时/认证
+/// 竞态时卡片只剩 “Couldn't load this content” + Retry，手动点
+/// Retry 多能恢复。只点文本恰为 Retry/重试、且近祖先（≤6 层）含
+/// 该错误文案的按钮——普通消息重试按钮祖先里没有这句，不误点。
+/// 每按钮最多自动点 2 次、间隔 ≥4 秒，页面不可见时不点；
+/// 无外发、无日志桥。MutationObserver 只做 2 秒节流的触发信号，
+/// 扫描本身轻量（按钮数有限），不包装 fetch/WS。
+#[cfg(desktop)]
+const GEMINI_CARD_RETRY_INIT_JS: &str = r#"(() => {
+  try {
+    if ((location.hostname || '').toLowerCase() !== 'gemini.google.com') return;
+    if (window.__maamGeminiCardRetry) return;
+    window.__maamGeminiCardRetry = true;
+    const ERRORS = ["Couldn't load this content", "Couldn’t load this content"];
+    let lastScan = 0;
+    let scheduled = false;
+    const scan = () => {
+      scheduled = false;
+      lastScan = Date.now();
+      try {
+        if (document.visibilityState !== 'visible') return;
+        const buttons = document.querySelectorAll('button');
+        for (const btn of buttons) {
+          const label = (btn.textContent || '').trim();
+          if (label !== 'Retry' && label !== '重试') continue;
+          let node = btn;
+          let inCardError = false;
+          for (let depth = 0; depth < 6 && node; depth++) {
+            node = node.parentElement;
+            if (!node) break;
+            const text = node.textContent || '';
+            if (ERRORS.some((e) => text.includes(e))) { inCardError = true; break; }
+          }
+          if (!inCardError) continue;
+          const count = Number(btn.dataset.maamCardRetryCount || 0);
+          const lastAt = Number(btn.dataset.maamCardRetryAt || 0);
+          if (count >= 2 || Date.now() - lastAt < 4000) continue;
+          btn.dataset.maamCardRetryCount = String(count + 1);
+          btn.dataset.maamCardRetryAt = String(Date.now());
+          btn.click();
+        }
+      } catch (_) {}
+    };
+    const schedule = () => {
+      if (scheduled) return;
+      const wait = Math.max(0, 2000 - (Date.now() - lastScan));
+      scheduled = true;
+      setTimeout(scan, wait);
+    };
+    const start = () => {
+      try {
+        new MutationObserver(schedule).observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+        });
+      } catch (_) {}
+      schedule();
+    };
+    if (document.documentElement) start();
+    else document.addEventListener('DOMContentLoaded', start, { once: true });
+  } catch (_) {}
+})();"#;
+
 #[cfg(desktop)]
 const DOM_PAINT_READY_JS: &str = r#"(() => {
   try {
@@ -16957,7 +17021,8 @@ impl SessionManager {
     // Gemini 网页实验尽量接近原生网页：不装 Muse/Hark 的登录捕获、
     // 网络钩子、emoji 观察器与协议抓包脚本。它们会包装 fetch/XHR/WS、
     // 克隆响应流并跑 MutationObserver/interval，在 Gemini 重页面上
-    // 抢主线程，表现为卡顿与功能点击迟迟无响应。只保留外链拦截；
+    // 抢主线程，表现为卡顿与功能点击迟迟无响应。只保留外链拦截
+    // 与卡片错误自动重试（都无外发/无日志桥）；
     // 导航/弹窗/下载仍由 Rust 侧回调把关，登录拦截语义不变。
     let mut builder = if key_for_load.provider_id.is_gemini() {
       crate::page_obs::record_key(
@@ -16967,7 +17032,9 @@ impl SessionManager {
         "scripts",
         serde_json::json!({ "result": "gemini_minimal" }),
       );
-      builder.initialization_script(external_links_script)
+      builder
+        .initialization_script(external_links_script)
+        .initialization_script(GEMINI_CARD_RETRY_INIT_JS)
     } else {
       builder
         .initialization_script(LOGIN_CAPTURE_INIT_JS)
@@ -17597,7 +17664,14 @@ impl SessionManager {
     platform::configure_windows_timezone(webview, timezone.as_deref()).await?;
     #[cfg(windows)]
     if key.provider_id.is_gemini() {
-      platform::relax_windows_gemini_tracking_prevention(webview).await;
+      let result = platform::relax_windows_gemini_tracking_prevention(webview).await;
+      crate::page_obs::record_key(
+        key,
+        Some(view_instance_id),
+        "life",
+        "tracking_prevention",
+        serde_json::json!({ "result": result }),
+      );
     }
     #[cfg(not(windows))]
     let _ = timezone;
@@ -17884,6 +17958,102 @@ impl SessionManager {
       .to_string();
     let text_len = val.get("textLen").and_then(|v| v.as_u64()).unwrap_or(0);
     Some((url, ready, text_len))
+  }
+
+  /// Gemini 卡片探针诊断：paint_ready 后约 12 秒只读统计 iframe
+  /// 数量、usercontent.goog/Google 帧数量、页面是否含卡片错误
+  /// 文案，记 life/card_probe。帧内跨站加载 Rust 侧看不见，这条
+  /// 用来区分「帧没建起来 / 帧在但报错 / 帧在且无错」。每次导航
+  /// （view_instance_id + load_gen）最多一次；视图失效或 eval
+  /// 失败静默，不回传 URL/正文。
+  #[cfg(desktop)]
+  fn spawn_gemini_card_probe(
+    app: AppHandle,
+    key: AccountKey,
+    view_instance_id: u64,
+    webview_label: String,
+    alive_flag: Arc<AtomicBool>,
+    load_gen: Arc<AtomicU64>,
+    expected_load_gen: u64,
+  ) {
+    static PROBED: std::sync::OnceLock<std::sync::Mutex<HashSet<(u64, u64)>>> =
+      std::sync::OnceLock::new();
+    {
+      let probed = PROBED.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+      let Ok(mut probed) = probed.lock() else {
+        return;
+      };
+      if probed.len() > 512 {
+        probed.clear();
+      }
+      if !probed.insert((view_instance_id, expected_load_gen)) {
+        return;
+      }
+    }
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+      let still_valid = || {
+        alive_flag.load(Ordering::SeqCst)
+          && load_gen.load(Ordering::SeqCst) == expected_load_gen
+      };
+      if !still_valid() {
+        return;
+      }
+      let Some(webview) = app.get_webview(&webview_label) else {
+        return;
+      };
+      let script = r#"(() => {
+        try {
+          if ((location.hostname || '').toLowerCase() !== 'gemini.google.com') return null;
+          const frames = document.querySelectorAll('iframe');
+          let googleFrames = 0;
+          for (const frame of frames) {
+            try {
+              const host = new URL(frame.src || '', location.href).hostname.toLowerCase();
+              if (host === 'usercontent.goog' || host.endsWith('.usercontent.goog') ||
+                  host === 'google.com' || host.endsWith('.google.com') ||
+                  host.endsWith('.googleapis.com') || host.endsWith('.gstatic.com') ||
+                  host.endsWith('.googleusercontent.com')) {
+                googleFrames += 1;
+              }
+            } catch (_) {}
+          }
+          const text = document.body ? (document.body.innerText || '') : '';
+          return JSON.stringify({
+            frames: frames.length,
+            googleFrames,
+            error: text.includes("Couldn't load this content") ||
+              text.includes('Couldn’t load this content')
+          });
+        } catch (_) {
+          return null;
+        }
+      })()"#;
+      let Some(val) = Self::eval_json_callback(&webview, script).await else {
+        return;
+      };
+      if !still_valid() {
+        return;
+      }
+      let (Some(frames), Some(google_frames), Some(error)) = (
+        val.get("frames").and_then(|v| v.as_u64()),
+        val.get("googleFrames").and_then(|v| v.as_u64()),
+        val.get("error").and_then(|v| v.as_bool()),
+      ) else {
+        return;
+      };
+      crate::page_obs::record_key(
+        &key,
+        Some(view_instance_id),
+        "life",
+        "card_probe",
+        serde_json::json!({
+          "frames": frames,
+          "google_frames": google_frames,
+          "error": error
+        }),
+      );
+    });
   }
 
   /// Gemini 网页实验加载 watchdog（30 秒分阶段）：
@@ -18529,6 +18699,18 @@ impl SessionManager {
         (Some(Self::snapshot_from_locked(&locked)), need_watcher, Some(probe_notify))
       }
     };
+
+    if key.provider_id.is_gemini() {
+      Self::spawn_gemini_card_probe(
+        app.clone(),
+        key.clone(),
+        view_instance_id,
+        wv_label.clone(),
+        Arc::clone(&alive_flag),
+        Arc::clone(&load_gen),
+        expected_load_gen,
+      );
+    }
 
     if let Some(probe_notify) = probe_notify_opt {
       if start_watcher {
