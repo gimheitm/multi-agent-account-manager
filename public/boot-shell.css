@@ -1,0 +1,30 @@
+/* Boot shell styles live in an external file on purpose: an inline
+   <style> in index.html makes Tauri add a CSP hash for style-src, which
+   overrides 'unsafe-inline' and silently blocks inline style attributes
+   (quota bar widths rendered full). Keep this external. */
+html, body { margin: 0; padding: 0; background: #f7f9fc; }
+#boot-shell {
+  min-height: 100vh; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 14px;
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+#boot-shell .boot-spinner {
+  width: 34px; height: 34px; border-radius: 50%;
+  border: 3px solid #d7dee8; border-top-color: #4a7dd4;
+  animation: boot-spin 0.9s linear infinite;
+}
+#boot-shell .boot-label { font-size: 13px; color: #8a94a6; }
+#boot-shell .boot-timeout-title { font-size: 15px; color: #333; margin-bottom: 8px; }
+#boot-shell .boot-timeout-desc { font-size: 13px; color: #777; margin-bottom: 16px; }
+#boot-shell .boot-reload-btn {
+  padding: 8px 20px; border: 1px solid #ccc; border-radius: 8px;
+  background: #fff; cursor: pointer; font-size: 14px;
+}
+@keyframes boot-spin { to { transform: rotate(360deg); } }
+@media (prefers-color-scheme: dark) {
+  html, body { background: #171a1f; }
+  #boot-shell .boot-spinner { border-color: #333a44; border-top-color: #6b9ae0; }
+  #boot-shell .boot-timeout-title { color: #e5e9f0; }
+  #boot-shell .boot-timeout-desc { color: #9aa4b5; }
+  #boot-shell .boot-reload-btn { background: #22262e; color: #e5e9f0; border-color: #3a4048; }
+}

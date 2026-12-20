@@ -2352,7 +2352,7 @@ function renderQuotaDetailPanel(
       : null;
   const barHtml =
     clamped !== null
-      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}" style="width:${clamped}%"></div></div>`
+      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""} qw-${clamped}"></div></div>`
       : `<div class="quota-compact-spacer"></div>`;
 
   const rawReset = detail.planSubtext ?? "";
@@ -4612,7 +4612,7 @@ function renderAccountRowHtml(
     const statusCls = isEmpty ? "critical" : isLow ? "low" : "";
     const barHtml =
       pct !== null
-        ? `<div class="quota-bar-track ${statusCls}"><div class="quota-bar-fill ${statusCls} ${pct > 0 ? "has-fill" : ""}" style="width:${pct}%"></div></div>`
+        ? `<div class="quota-bar-track ${statusCls}"><div class="quota-bar-fill ${statusCls} ${pct > 0 ? "has-fill" : ""} qw-${pct}"></div></div>`
         : `<div class="quota-compact-spacer"></div>`;
     cardBodyHtml = `
       <div class="quota-compact-main">
