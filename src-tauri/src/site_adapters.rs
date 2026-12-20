@@ -600,7 +600,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
     // 对它无收益（wsText 永远是空的，生成判定也排除 asyncAgent），
     // 不包 Proxy，让审批/聊天推送走原生 WebSocket。
     const netHost = (location.hostname || '').toLowerCase();
-    const skipNetWs = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com'].some((d) => netHost === d || netHost.endsWith('.' + d));
+    const skipNetWs = ['muse.ai', 'museai.com', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com', 'meta-agents-apps.workers.dev', 'd2wd4rtwmj1kpu.cloudfront.net'].some((d) => netHost === d || netHost.endsWith('.' + d));
     if (!skipNetWs && typeof window.WebSocket === 'function') {
       const OrigWS = window.WebSocket;
       window.WebSocket = new Proxy(OrigWS, {

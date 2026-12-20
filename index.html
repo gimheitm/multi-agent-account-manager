@@ -5,9 +5,34 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <link rel="icon" type="image/svg+xml" href="/logos/app-logo.svg" />
     <title>叠号</title>
+    <style>
+      html, body { margin: 0; padding: 0; background: #f7f9fc; }
+      #boot-shell {
+        min-height: 100vh; display: flex; flex-direction: column;
+        align-items: center; justify-content: center; gap: 14px;
+        font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+      }
+      #boot-shell .boot-spinner {
+        width: 34px; height: 34px; border-radius: 50%;
+        border: 3px solid #d7dee8; border-top-color: #4a7dd4;
+        animation: boot-spin 0.9s linear infinite;
+      }
+      #boot-shell .boot-label { font-size: 13px; color: #8a94a6; }
+      @keyframes boot-spin { to { transform: rotate(360deg); } }
+      @media (prefers-color-scheme: dark) {
+        html, body { background: #171a1f; }
+        #boot-shell .boot-spinner { border-color: #333a44; border-top-color: #6b9ae0; }
+      }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div id="boot-shell">
+        <div class="boot-spinner"></div>
+        <div class="boot-label">叠号加载中…</div>
+      </div>
+    </div>
+    <script src="/boot-shell.js"></script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -66,6 +66,10 @@ const MIN_WINDOW_HEIGHT: f64 = 520.0;
 /// save is only a crash / kill fallback.
 #[cfg(desktop)]
 static LAST_WINDOW_STATE_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+/// Resize 合并序号（上游 v0.9.1）：拖拽时 Resized 逐帧涌入，每次事件
+/// 递增序号并延迟 16ms，只有最后一帧真正 recompute 布局。
+#[cfg(desktop)]
+static RESIZE_LAYOUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Last known maximized state. Kept in sync by the window-event handler
 /// (observed on every Resized/Moved) and the top-bar maximize button
@@ -1975,8 +1979,12 @@ pub fn run() {
             }
             let app_inner = app_for_resize.clone();
             let mgr_inner = Arc::clone(&mgr_for_resize);
+            let seq = RESIZE_LAYOUT_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
             tauri::async_runtime::spawn(async move {
-              mgr_inner.recompute_desktop_bounds(&app_inner).await;
+              tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+              if RESIZE_LAYOUT_SEQ.load(Ordering::SeqCst) == seq {
+                mgr_inner.recompute_desktop_bounds(&app_inner).await;
+              }
             });
             // Throttled best-effort save (crash / kill fallback): at most
             // once per 500ms, so a drag does not write the file on every

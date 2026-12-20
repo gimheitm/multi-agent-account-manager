@@ -1530,6 +1530,33 @@ pub async fn resolve_approval_and_resume(
   decision_value: &str,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  resolve_approval_and_resume_with_ignored(
+    proxy_url,
+    cookie_header,
+    conversation_id,
+    dispatch_id,
+    request_id,
+    decision_value,
+    progress_tx,
+    &HashSet::new(),
+  )
+  .await
+}
+
+/// 上游 v0.9.5：extra_ignored_ids 传入外层已处理审批，续跑轮询
+/// 不把旧审批又抛回来；提交 400/422 非否定决策时降级 allow/approve
+/// 兜底（服务端明确拒绝才降级，传输错误仍按确定性落 SentUnconfirmed）。
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_approval_and_resume_with_ignored(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  conversation_id: &str,
+  dispatch_id: &str,
+  request_id: &str,
+  decision_value: &str,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  extra_ignored_ids: &HashSet<String>,
+) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
   }
@@ -1542,7 +1569,7 @@ pub async fn resolve_approval_and_resume(
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let mut ignored_ids = HashSet::new();
+  let mut ignored_ids: HashSet<String> = extra_ignored_ids.clone();
   if !request_id.trim().is_empty() {
     ignored_ids.insert(request_id.trim().to_string());
   }
@@ -1646,20 +1673,29 @@ pub async fn resolve_approval_and_resume(
     Ok(None) => {}
   }
 
-  let body = serde_json::json!({
-    "conversationId": cid,
-    "dispatchId": dispatch_id,
-    "requestId": request_id,
-    "type": "user_input",
-    "value": decision_value,
-  });
-  let resp = match client
-    .post(format!("{HARK_API_BASE}/messages/tool-response"))
-    .headers(hark_headers(cookie_header))
-    .json(&body)
-    .send()
-    .await
-  {
+  let submit_decision = |value: String| {
+    let client = client.clone();
+    let cookie = cookie_header.to_string();
+    let cid_owned = cid.to_string();
+    let dispatch_owned = dispatch_id.to_string();
+    let request_owned = request_id.to_string();
+    async move {
+      let body = serde_json::json!({
+        "conversationId": cid_owned,
+        "dispatchId": dispatch_owned,
+        "requestId": request_owned,
+        "type": "user_input",
+        "value": value,
+      });
+      client
+        .post(format!("{HARK_API_BASE}/messages/tool-response"))
+        .headers(hark_headers(&cookie))
+        .json(&body)
+        .send()
+        .await
+    }
+  };
+  let mut resp = match submit_decision(decision_value.to_string()).await {
     Ok(r) => r,
     Err(e) => {
       return ProtocolOutcome::from_send_error(
@@ -1672,6 +1708,41 @@ pub async fn resolve_approval_and_resume(
       );
     }
   };
+  // 400/422 = 服务端明确拒绝该决策词：非否定决策依次降级 allow、
+  // approve 兜底。兜底请求的传输错误可能已达服务端，按确定性
+  // 落 SentUnconfirmed，不吞错误冒充首发失败。
+  if matches!(resp.status().as_u16(), 400 | 422) {
+    let low = decision_value.trim().to_ascii_lowercase();
+    let is_negative = ["deny", "reject", "cancel", "decline", "block", "never"]
+      .iter()
+      .any(|kw| low.contains(kw));
+    if !is_negative {
+      for fallback in ["allow", "approve"] {
+        if low == fallback {
+          continue;
+        }
+        match submit_decision(fallback.to_string()).await {
+          Ok(r) => {
+            let st = r.status().as_u16();
+            resp = r;
+            if (200..300).contains(&st) || matches!(st, 401 | 403 | 404 | 409 | 410) {
+              break;
+            }
+          }
+          Err(e) => {
+            return ProtocolOutcome::from_send_error(
+              ProtocolSendError {
+                certainty: classify_http_send_error(&e),
+                message: format!("Hark 审批兜底提交失败: {e}"),
+              },
+              String::new(),
+              Some(format!("https://app.hark.com/chat/{cid}")),
+            );
+          }
+        }
+      }
+    }
+  }
   let status = resp.status().as_u16();
   if status == 401 || status == 403 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
@@ -1695,6 +1766,12 @@ pub async fn resolve_approval_and_resume(
   }
 
   for m in messages.values_mut() {
+    if m.pending_approval
+      .as_ref()
+      .is_some_and(|pa| ignored_ids.contains(&pa.approval_id))
+    {
+      m.pending_approval = None;
+    }
     let low = m.job_status.to_ascii_lowercase();
     if matches!(
       low.as_str(),

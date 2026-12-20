@@ -56,6 +56,33 @@ const LEFT_PANE_WIDTH: f64 = 380.0;
 const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
+/// 布局去重缓存（上游 v0.9.1 desktop_layout_cache 适配）：label ->
+/// (x, y, w, h)。rect 未变不重复 set_bounds，拖拽/resize 逐帧调用时
+/// 省掉对每个 warm 页的 Win32 尺寸设置。label 含 view_instance_id，
+/// 重建的页面 label 必不同，不会误跳。只去重 bounds，hide/show 照常
+/// 调用，避免与布局外路径的显隐变更脱节。
+#[cfg(desktop)]
+static DESKTOP_LAYOUT_BOUNDS_CACHE: std::sync::Mutex<Option<HashMap<String, (i32, i32, u32, u32)>>> =
+  std::sync::Mutex::new(None);
+#[cfg(desktop)]
+fn layout_set_bounds(webview: &tauri::Webview, x: i32, y: i32, w: u32, h: u32) {
+  let label = webview.label().to_string();
+  {
+    let mut guard = DESKTOP_LAYOUT_BOUNDS_CACHE.lock().unwrap();
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if cache.get(&label) == Some(&(x, y, w, h)) {
+      return;
+    }
+    if cache.len() > 256 {
+      cache.clear();
+    }
+    cache.insert(label, (x, y, w, h));
+  }
+  let _ = webview.set_bounds(tauri::Rect {
+    position: tauri::PhysicalPosition::new(x, y).into(),
+    size: tauri::PhysicalSize::new(w, h).into(),
+  });
+}
 #[cfg(desktop)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
@@ -213,7 +240,7 @@ const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
       // 不改 prototype.send，避免无收益地站在审批/聊天推送路径上。
       // 诊断开启后刷新账号页，本脚本会带着 true 重新安装。
       const captureHost = (location.hostname || '').toLowerCase();
-      const skipCaptureWs = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com'].some((d) => captureHost === d || captureHost.endsWith('.' + d))
+      const skipCaptureWs = ['muse.ai', 'museai.com', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com', 'meta-agents-apps.workers.dev', 'd2wd4rtwmj1kpu.cloudfront.net'].some((d) => captureHost === d || captureHost.endsWith('.' + d))
         && window.__maamProtoCapture !== true;
       if (!skipCaptureWs && typeof window.WebSocket === 'function') {
         const PrevWS = window.WebSocket;
@@ -1762,7 +1789,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         };
       }
       const OrigWS = window.WebSocket;
-      const skipWsHook = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com'].some((d) => initHost === d || initHost.endsWith('.' + d));
+      const skipWsHook = ['muse.ai', 'museai.com', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com', 'meta-agents-apps.workers.dev', 'd2wd4rtwmj1kpu.cloudfront.net'].some((d) => initHost === d || initHost.endsWith('.' + d));
       if (!skipWsHook && typeof OrigWS === 'function') {
         window.WebSocket = new Proxy(OrigWS, {
           construct(target, args, newTarget) {
@@ -1795,6 +1822,9 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         const EMBEDDED_CARD_SEL = '[class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
         const MODAL_BOX_SEL = DIALOG_SEL + ', ' + EMBEDDED_CARD_SEL;
         const clickedAt = new WeakMap();
+        // 上游 v0.9.5 去重轮换（适配 hybrid 单目标+single 优先语义，
+        // 不采 always 优先/全页并扫）：同一按钮点满 2 次后换下一个候选。
+        const clickCounts = new WeakMap();
         const getBtnLabel = (b) => ((b.textContent || b.innerText || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
         const isElVisible = (el) => {
           if (!el || !el.isConnected) return false;
@@ -1867,7 +1897,10 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                   let qualified = mode === 'embedded' ? hasReject : (hasReject || isModal);
                   if (allShort && !(hasReject || (isModal && PROMPT_RE.test(txt)))) qualified = false;
                   if (qualified && approveBtns.length > 0) {
-                    const picked = approveBtns.find((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))) || approveBtns[0];
+                    const ordered = approveBtns.filter((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x)))
+                      .concat(approveBtns.filter((x) => !SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))));
+                    const picked = ordered.find((x) => (clickCounts.get(x) || 0) < 2)
+                      || ordered[ordered.length - 1];
                     return { box: cur, button: picked, text: txt };
                   }
                 }
@@ -1912,7 +1945,9 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           const last = clickedAt.get(target.button) || 0;
           if (now - last < 4000) return false;
           clickedAt.set(target.button, now);
+          clickCounts.set(target.button, (clickCounts.get(target.button) || 0) + 1);
           if (typeof window.__maamObsPush === 'function') window.__maamObsPush('page', 'approval_click', {});
+          try { target.button.focus({ preventScroll: true }); } catch (_) {}
           target.button.click();
           return true;
         };
@@ -2169,6 +2204,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       host === 'facebook.com' || host.endsWith('.facebook.com') ||
       host === 'appleid.apple.com';
     const makeLoggedOut = (staleSession = false) => {
+      window.__maamIdentityCache = null;
       window.__maamQuota = null;
       window.__maamQuotaDetail = null;
       try {
@@ -2724,7 +2760,12 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       }
     };
 
-    const avatar = extractAvatar();
+    // identity 缓存（上游 v0.9.0）：头像/邮箱/显示名 120s 内复用，
+    // 跳过头像 selector 扫描与邮箱全源扫描；auth/quota 判定照常每轮跑。
+    const idCache = window.__maamIdentityCache;
+    const idCacheFresh = Boolean(idCache && (Date.now() - idCache.at) < 120000
+      && (idCache.email || idCache.avatar));
+    const avatar = idCacheFresh && idCache.avatar ? idCache.avatar : extractAvatar();
     const quota = extractQuota();
     if (isPrimary) {
       if (!window.__maamApiEmail && typeof window.__maamRefreshIdentity === 'function') {
@@ -2738,6 +2779,22 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       }
     }
 
+    if (idCacheFresh && idCache.email) {
+      return JSON.stringify({
+        auth: true,
+        loggedOut: false,
+        staleSession: false,
+        pageError: '',
+        typed: typed || phone,
+        email: idCache.email,
+        displayName: idCache.displayName || '',
+        avatar,
+        quotaText: quota.text || '',
+        quotaPct: quota.pct,
+        quotaDetail: quota.detail || null,
+        pendingHotkey
+      });
+    }
     const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
     const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|meta\.com|facebook\.com)$/i;
     const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
@@ -2837,6 +2894,9 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
     }
     const foundEmail = validEmails.find((e) => !providerMail.test(e)) || validEmails[0] || '';
     const displayName = (window.__maamApiName || window.__maamNextFName || '').trim();
+    if (foundEmail || avatar) {
+      window.__maamIdentityCache = { at: Date.now(), email: foundEmail, displayName, avatar };
+    }
     return JSON.stringify({
       auth: true,
       loggedOut: false,
@@ -6494,7 +6554,7 @@ async fn auto_resolve_protocol_approvals(
         })
         .unwrap_or_default();
       let did = approval.dispatch_id.as_deref().unwrap_or("");
-      crate::protocol_hark::resolve_approval_and_resume(
+      crate::protocol_hark::resolve_approval_and_resume_with_ignored(
         proxy_url,
         cookie_header,
         &cid,
@@ -6502,6 +6562,7 @@ async fn auto_resolve_protocol_approvals(
         &approval.approval_id,
         &decision,
         step_tx,
+        &seen_ids,
       )
       .await
     };
@@ -8152,14 +8213,7 @@ impl SessionManager {
       if let Some(active_label) = &active_committed_label {
         if !locked.modal_active && right_phys > 1 && wv_height_phys > 1 {
           if let Some(acc_wv) = app.get_webview(active_label) {
-            let _ = acc_wv.set_bounds(tauri::Rect {
-              position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
-              size: tauri::PhysicalSize::new(
-                right_phys,
-                wv_height_phys,
-              )
-              .into(),
-            });
+            layout_set_bounds(&acc_wv, left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
           }
         }
       }
@@ -8169,10 +8223,7 @@ impl SessionManager {
     }
 
     if let Some(mgr_wv) = app.get_webview("manager") {
-      let _ = mgr_wv.set_bounds(tauri::Rect {
-        position: tauri::PhysicalPosition::new(0, 0).into(),
-        size: tauri::PhysicalSize::new(phys_size.width, phys_size.height).into(),
-      });
+      layout_set_bounds(&mgr_wv, 0, 0, phys_size.width, phys_size.height);
     }
 
     for entry in locked.warm_pool.values() {
@@ -8186,10 +8237,7 @@ impl SessionManager {
         && locked.in_flight_group_members.contains_key(&entry.account_key);
       if keep_group_behind {
         if let Some(wv) = app.get_webview(&entry.webview_label) {
-          let _ = wv.set_bounds(tauri::Rect {
-            position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
-            size: tauri::PhysicalSize::new(right_phys, wv_height_phys).into(),
-          });
+          layout_set_bounds(&wv, left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
           let _ = wv.show();
         }
       } else if keep_group_offscreen_win {
@@ -8197,10 +8245,7 @@ impl SessionManager {
           let offscreen_x = (phys_size.width.max(3000) + 1200) as i32;
           let park_w = right_phys.max(800);
           let park_h = wv_height_phys.max(600);
-          let _ = wv.set_bounds(tauri::Rect {
-            position: tauri::PhysicalPosition::new(offscreen_x, top_phys as i32).into(),
-            size: tauri::PhysicalSize::new(park_w, park_h).into(),
-          });
+          layout_set_bounds(&wv, offscreen_x, top_phys as i32, park_w, park_h);
           let _ = wv.show();
         }
       } else if !keep_visible {
@@ -8229,10 +8274,7 @@ impl SessionManager {
             }
           }
         } else {
-          let _ = acc_wv.set_bounds(tauri::Rect {
-            position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
-            size: tauri::PhysicalSize::new(right_phys, wv_height_phys).into(),
-          });
+          layout_set_bounds(&acc_wv, left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
           let _ = acc_wv.show();
           platform::raise_desktop_webview_to_front(&acc_wv);
           Self::set_right_webview_input_frozen(&acc_wv, false);
@@ -8246,10 +8288,7 @@ impl SessionManager {
           active_loading_label.filter(|_| right_phys > 1 && wv_height_phys > 1)
         {
           if let Some(loading_wv) = app.get_webview(&loading_label) {
-            let _ = loading_wv.set_bounds(tauri::Rect {
-              position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
-              size: tauri::PhysicalSize::new(right_phys, wv_height_phys).into(),
-            });
+            layout_set_bounds(&loading_wv, left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
             let _ = loading_wv.show();
             platform::raise_desktop_webview_to_front(&mgr_wv);
           }
@@ -23580,7 +23619,7 @@ impl SessionManager {
 
     #[cfg(desktop)]
     {
-      let (member_key, raw_user_content, app_data_dir) = {
+      let (member_key, raw_user_content, app_data_dir, muse_bound_sid, muse_proxy_url) = {
         let locked = self.inner.lock().await;
         if !locked.conflicts.is_empty() {
           return Err("存在 UUID 归属冲突，请先处理冲突后再同步".to_string());
@@ -23629,9 +23668,107 @@ impl SessionManager {
           .find(|m| m.role == "user" && !m.content.trim().is_empty())
           .map(|m| m.content.clone())
           .unwrap_or_default();
+        // Muse 协议同步（上游 v0.9.5）：有专属会话绑定时先走只读
+        // 协议同步（待审批/最新回复），失败再回退网页抓取。
+        let muse_bound_sid = if member_key.provider_id.is_muse() {
+          locked.store.group_chats[g_idx]
+            .thread_bindings
+            .iter()
+            .find(|tb| tb.member == member_key)
+            .and_then(|tb| {
+              crate::protocol_muse::parse_muse_session_id_from_thread_url(&tb.thread_url)
+            })
+        } else {
+          None
+        };
+        let muse_proxy_url = if muse_bound_sid.is_some() {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == member_key.provider_id && a.uuid == member_key.uuid)
+            .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok())
+            .flatten()
+        } else {
+          None
+        };
 
-        (member_key, raw_user_content, locked.app_data_dir.clone())
+        (
+          member_key,
+          raw_user_content,
+          locked.app_data_dir.clone(),
+          muse_bound_sid,
+          muse_proxy_url,
+        )
       };
+
+      if let Some(bound_sid) = &muse_bound_sid {
+        let _channel_guard = self.acquire_account_protocol_channel(&member_key).await;
+        if let Ok(cookie_header) = self
+          .read_protocol_cookie_header_for_key(app, &member_key)
+          .await
+        {
+          use crate::protocol_client::ProtocolOutcome;
+          match crate::protocol_muse::sync_session_reply_or_approval(
+            muse_proxy_url.as_ref(),
+            &cookie_header,
+            Some(bound_sid),
+          )
+          .await
+          {
+            ProtocolOutcome::Ok(reply) if !reply.text.trim().is_empty() => {
+              let snap = {
+                let mut locked = self.inner.lock().await;
+                let g = locked
+                  .store
+                  .group_chats
+                  .iter_mut()
+                  .find(|g| g.id == group_id)
+                  .ok_or_else(|| "未找到对应的群聊".to_string())?;
+                let m = g
+                  .messages
+                  .iter_mut()
+                  .find(|m| m.id == msg_id && m.role == "assistant")
+                  .ok_or_else(|| "未找到可同步的回复消息".to_string())?;
+                m.content = reply.text;
+                m.error = None;
+                m.pending_approval = None;
+                m.status = GroupReplyStatus::Done;
+                m.updated_at_ms = now_ms();
+                save_store_atomic(&locked.store_path, &locked.store)?;
+                Self::snapshot_from_locked(&locked)
+              };
+              self.emit_snapshot(app, &snap);
+              return Ok(snap);
+            }
+            ProtocolOutcome::NeedsApproval { approval, .. } => {
+              let snap = {
+                let mut locked = self.inner.lock().await;
+                let g = locked
+                  .store
+                  .group_chats
+                  .iter_mut()
+                  .find(|g| g.id == group_id)
+                  .ok_or_else(|| "未找到对应的群聊".to_string())?;
+                let m = g
+                  .messages
+                  .iter_mut()
+                  .find(|m| m.id == msg_id && m.role == "assistant")
+                  .ok_or_else(|| "未找到可同步的回复消息".to_string())?;
+                m.pending_approval = Some(approval);
+                m.status = GroupReplyStatus::WaitingApproval;
+                m.updated_at_ms = now_ms();
+                save_store_atomic(&locked.store_path, &locked.store)?;
+                Self::snapshot_from_locked(&locked)
+              };
+              self.emit_snapshot(app, &snap);
+              return Ok(snap);
+            }
+            ProtocolOutcome::NeedsAuth(msg) => return Err(msg),
+            _ => {}
+          }
+        }
+      }
 
       let (wv, _) = self
         .ensure_group_member_webview_ready(app, &member_key)

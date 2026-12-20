@@ -379,6 +379,22 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   h
 }
 
+
+/// 401/403 WAF 区分（上游 v0.9.5）：403 且 body 是 HTML/Cloudflare
+/// 挑战页 = 风控拦截（查代理节点），不是登录过期；误判方向是提示
+/// 查代理而非误报重登。401 恒为登录失效。
+fn is_waf_403_body(body: &str) -> bool {
+  let low = body.trim_start().to_ascii_lowercase();
+  low.starts_with('<')
+    || low.contains("<!doctype html")
+    || low.contains("<html")
+    || low.contains("just a moment")
+    || low.contains("cloudflare")
+    || low.contains("attention required")
+    || low.contains("captcha")
+    || low.contains("access denied")
+}
+
 pub async fn auth_check(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -401,7 +417,15 @@ pub async fn auth_check(
   };
   let status = resp.status().as_u16();
   let body_text = resp.text().await.unwrap_or_default();
-  if status == 401 || status == 403 {
+  if status == 401 {
+    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if status == 403 {
+    if is_waf_403_body(&body_text) {
+      return ProtocolOutcome::FallbackWebView(
+        "Muse 鉴权被风控拦截(403)，请检查代理节点".to_string(),
+      );
+    }
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
   }
   if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
@@ -849,7 +873,16 @@ pub async fn fetch_gateway_creds(
           continue;
         }
       };
-      if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+      if resp.status().as_u16() == 401 {
+        return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+      }
+      if resp.status().as_u16() == 403 {
+        let body_text = resp.text().await.unwrap_or_default();
+        if is_waf_403_body(&body_text) {
+          return ProtocolOutcome::FallbackWebView(
+            "Muse lease-vm 触发站点风控(403)，请检查代理节点".to_string(),
+          );
+        }
         return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
       }
       if !resp.status().is_success() {
@@ -926,6 +959,24 @@ pub async fn fetch_gateway_creds(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 获取 token 失败: {e}")),
   };
+  let tok_status = tok_resp.status().as_u16();
+  if tok_status == 401 {
+    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if tok_status == 403 {
+    let body_text = tok_resp.text().await.unwrap_or_default();
+    if is_waf_403_body(&body_text) {
+      return ProtocolOutcome::FallbackWebView(
+        "Muse 获取 token 触发站点风控(403)，请检查代理节点".to_string(),
+      );
+    }
+    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if !(200..300).contains(&tok_status) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Muse 获取 token 返回 HTTP {tok_status}"
+    ));
+  }
   let Ok(tok_json) = tok_resp.json::<Value>().await else {
     return ProtocolOutcome::FallbackWebView("Muse token JSON 无效".to_string());
   };
@@ -1768,34 +1819,30 @@ impl MuseNoiseConn {
       })
       .and_then(|v| v.as_array())
       .or_else(|| val.as_array())?;
-    for item in arr {
+    for raw_item in arr {
+      // 上游 v0.9.5 解析放宽：条目可被 approval 字段包裹；状态判定
+      // 改终态黑名单，未知状态当 pending；aid 字段多别名。
+      let item = raw_item.get("approval").unwrap_or(raw_item);
       let st = item
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or("pending")
+        .trim()
         .to_ascii_lowercase();
-      if st != "pending" {
+      if is_muse_terminal_approval_status(&st) {
         continue;
       }
-      let aid = item
-        .get("approval_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+      let aid = muse_approval_id_of(item)
+        .or_else(|| muse_approval_id_of(raw_item))
+        .unwrap_or_default();
       if aid.is_empty() || ignored_ids.contains(&aid) {
         continue;
       }
-      // 群聊专属会话只认本会话的审批：审批条目带了 session_id 且
+      // 群聊专属会话只认本会话的审批：审批条目带了会话号且
       // 不等就跳过，避免把主聊/别的旁聊的审批误抓进群回合。
-      // 条目没带 session_id 时保持旧行为（服务端不保证都带）。
+      // 条目没带会话号时保持旧行为（服务端不保证都带）。
       if let Some(sid) = clean_sid {
-        if let Some(item_sid) = item
-          .get("session_id")
-          .and_then(|v| v.as_str())
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-        {
+        if let Some(item_sid) = muse_approval_session_of(item) {
           if item_sid != sid {
             continue;
           }
@@ -1805,6 +1852,82 @@ impl MuseNoiseConn {
     }
     None
   }
+}
+
+/// 终态黑名单（上游 v0.9.5）：未知状态一律当 pending，不漏审批。
+fn is_muse_terminal_approval_status(st: &str) -> bool {
+  matches!(
+    st,
+    "approved"
+      | "auto_allowed"
+      | "auto_allow"
+      | "denied"
+      | "rejected"
+      | "resolved"
+      | "timed_out"
+      | "timeout"
+      | "expired"
+      | "dismissed"
+      | "cancelled"
+      | "canceled"
+      | "completed"
+      | "failed"
+  )
+}
+
+fn muse_approval_id_of(item: &Value) -> Option<String> {
+  ["approval_id", "approvalId", "id", "request_id"]
+    .iter()
+    .find_map(|k| item.get(k).and_then(|v| v.as_str()))
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string)
+}
+
+fn muse_approval_session_of(item: &Value) -> Option<String> {
+  ["session_id", "sessionId", "conversation_id", "conversationId"]
+    .iter()
+    .find_map(|k| item.get(k).and_then(|v| v.as_str()))
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string)
+}
+
+/// embedded 提取（上游 v0.9.5 适配）：从事件 payload 本体/子对象/
+/// 数组里直接挖审批，不必等 sentinel 接口。终态与 ignored 跳过。
+fn extract_embedded_muse_approval(
+  payload: &Value,
+  ignored_ids: &HashSet<String>,
+) -> Option<DirectApprovalRequest> {
+  let mut candidates: Vec<&Value> = vec![payload];
+  for key in ["approval", "pending_approval", "permission", "request"] {
+    if let Some(v) = payload.get(key) {
+      candidates.push(v);
+    }
+  }
+  for key in ["approvals", "pending_approvals", "actions"] {
+    if let Some(arr) = payload.get(key).and_then(|v| v.as_array()) {
+      candidates.extend(arr.iter());
+    }
+  }
+  for cand in candidates {
+    let item = cand.get("approval").unwrap_or(cand);
+    let st = item
+      .get("status")
+      .and_then(|v| v.as_str())
+      .unwrap_or("pending")
+      .trim()
+      .to_ascii_lowercase();
+    if is_muse_terminal_approval_status(&st) {
+      continue;
+    }
+    if let Some(aid) = muse_approval_id_of(item).or_else(|| muse_approval_id_of(cand)) {
+      if !ignored_ids.contains(&aid) {
+        return Some(build_muse_approval_request(item, aid));
+      }
+    }
+  }
+  None
 }
 
 fn map_muse_decision_option(raw: &str) -> DirectApprovalOption {
@@ -1837,6 +1960,13 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     .and_then(|d| d.get("summary").or_else(|| d.get("description")).or_else(|| d.get("subtitle")))
     .or_else(|| item.get("summary"))
     .or_else(|| item.get("description"))
+    .or_else(|| item.get("body"))
+    .or_else(|| item.get("reason"))
+    .or_else(|| item.get("message"))
+    .or_else(|| item.get("prompt"))
+    .or_else(|| item.get("url"))
+    .or_else(|| item.get("domain"))
+    .or_else(|| item.get("tool_name"))
     .or_else(|| item.get("command"))
     .or_else(|| item.get("destination"))
     .or_else(|| item.get("connector_slug"))
@@ -1922,12 +2052,7 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
   DirectApprovalRequest {
     provider: "muse".to_string(),
     approval_id,
-    conversation_id: item
-      .get("session_id")
-      .and_then(|v| v.as_str())
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .map(ToString::to_string),
+    conversation_id: muse_approval_session_of(item),
     dispatch_id: None,
     display_hint: item
       .get("approval_type")
@@ -3141,24 +3266,20 @@ async fn process_muse_event_line(
           || ev_low.contains("egress")
           || payload_hint.is_some())
       {
-        if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids, state.session_id.as_deref()).await {
+        // embedded 优先（事件自带审批），sentinel 兜底。
+        if let Some(approval) = extract_embedded_muse_approval(payload, ignored_approval_ids) {
           return Some(ProtocolOutcome::NeedsApproval {
             partial_text: state.reply_text.clone(),
             thread_url: None,
             approval,
           });
         }
-        if let Some(aid) = payload_hint {
-          if !ignored_approval_ids.contains(aid)
-            && (payload_status.is_empty() || payload_status == "pending")
-          {
-            let approval = build_muse_approval_request(payload, aid.to_string());
-            return Some(ProtocolOutcome::NeedsApproval {
-              partial_text: state.reply_text.clone(),
-              thread_url: None,
-              approval,
-            });
-          }
+        if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids, state.session_id.as_deref()).await {
+          return Some(ProtocolOutcome::NeedsApproval {
+            partial_text: state.reply_text.clone(),
+            thread_url: None,
+            approval,
+          });
         }
         eprintln!("[muse-event] ignored non-pending event: {}", ev_name);
       }
@@ -3878,53 +3999,192 @@ pub async fn resolve_approval_and_resume_in_session(
   conn.await_subscribe_ack(Duration::from_secs(2)).await;
 
   let clean_decision = match decision.trim().to_ascii_lowercase().as_str() {
-    "allow" => "allow_once".to_string(),
+    "allow" | "approve" | "approve_once" | "allow_this_time" => "allow_once".to_string(),
     "allow_always_scoped" => "allow_always".to_string(),
     other => other.to_string(),
   };
-  let mut decide_body = serde_json::json!({
-    "approval_id": clean_aid,
-    "decision": clean_decision,
-    "notification_channel": "ui",
-  });
-  if clean_decision == "allow_always" || clean_decision == "deny_always" {
-    let scope = allow_always_scope
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .unwrap_or("destination_domain");
-    decide_body["always_scope"] = Value::from(scope);
-    if clean_decision == "allow_always" {
-      decide_body["allow_always_scope"] = Value::from(scope);
-    }
-  }
-  if let Some(rev) = expected_message_revision {
-    decide_body["expected_message_revision"] = Value::from(rev);
-  }
+  // decide 可靠化（上游 v0.9.5 矩阵，适配 hybrid 确定性）：
+  // 409 先查 pending 列表确认是否已被处理/拿新鲜 revision 重试；
+  // 400/422 非否定决策降级 allow_once -> 丢 revision -> allow；
+  // 404/410 视为已解决继续续跑。传输错误不重试（可能已生效），
+  // 按 from_send_error 落 SentUnconfirmed。否定决策绝不降级。
   let decide_path = format!("/approvals/{clean_aid}/decide");
-  let (status, resp_val) = match conn
-    .unary_json(
-      SERVICE_SENTINEL,
-      "POST",
-      &decide_path,
-      decide_body.to_string().as_bytes(),
-      Duration::from_secs(15),
-    )
-    .await
-  {
-    Ok(r) => r,
-    Err(e) => {
-      return ProtocolOutcome::from_send_error(
-        ProtocolSendError {
-          certainty: e.certainty,
-          message: format!("Muse 提交审批失败: {}", e.message),
-        },
-        String::new(),
-        None,
-      )
+  let decide_once = |decision_val: &str,
+                         revision: Option<i64>,
+                         scope: Option<&str>|
+   -> (String, String) {
+    let mut b = serde_json::json!({
+      "approval_id": clean_aid,
+      "decision": decision_val,
+      "notification_channel": "ui",
+    });
+    if decision_val == "allow_always" || decision_val == "deny_always" {
+      let scope_val = scope
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("destination_domain");
+      b["always_scope"] = Value::from(scope_val);
+      if decision_val == "allow_always" {
+        b["allow_always_scope"] = Value::from(scope_val);
+      }
     }
+    if let Some(rev) = revision {
+      b["expected_message_revision"] = Value::from(rev);
+    }
+    (decide_path.clone(), b.to_string())
   };
+  let is_negative = ["deny", "reject", "cancel", "decline"]
+    .iter()
+    .any(|kw| clean_decision.contains(kw));
+  let mut status: u64;
+  let mut resp_val: Value;
+  {
+    let (path, body) = decide_once(
+      &clean_decision,
+      expected_message_revision,
+      allow_always_scope,
+    );
+    match conn
+      .unary_json(SERVICE_SENTINEL, "POST", &path, body.as_bytes(), Duration::from_secs(15))
+      .await
+    {
+      Ok(r) => {
+        status = r.0;
+        resp_val = r.1;
+      }
+      Err(e) => {
+        return ProtocolOutcome::from_send_error(
+          ProtocolSendError {
+            certainty: e.certainty,
+            message: format!("Muse 提交审批失败: {}", e.message),
+          },
+          String::new(),
+          None,
+        );
+      }
+    }
+  }
+  if status == 409 {
+    // 查 pending：不在列表 = 已被处理；还在 = 新鲜 revision/scope 重试。
+    let pending = conn
+      .unary_json(SERVICE_SENTINEL, "GET", "/approvals", &[], Duration::from_secs(8))
+      .await
+      .ok()
+      .filter(|(st, _)| (200..300).contains(st))
+      .map(|(_, v)| v);
+    let mut fresh: Option<DirectApprovalRequest> = None;
+    if let Some(val) = &pending {
+      let arr = val
+        .get("pending_approvals")
+        .or_else(|| val.get("pending"))
+        .or_else(|| val.get("approvals"))
+        .or_else(|| val.get("items"))
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+      if let Some(arr) = arr {
+        for raw_item in arr {
+          let item = raw_item.get("approval").unwrap_or(raw_item);
+          if muse_approval_id_of(item).as_deref() == Some(clean_aid) {
+            fresh = Some(build_muse_approval_request(item, clean_aid.to_string()));
+            break;
+          }
+        }
+        if fresh.is_none() {
+          // 已不在 pending：视为已解决，继续续跑等回复。
+          status = 200;
+          resp_val = Value::Null;
+        }
+      }
+    }
+    if let Some(fresh_req) = fresh {
+      let (path, body) = decide_once(
+        &clean_decision,
+        fresh_req.message_revision.or(expected_message_revision),
+        fresh_req.allow_always_scope.as_deref().or(allow_always_scope),
+      );
+      match conn
+        .unary_json(SERVICE_SENTINEL, "POST", &path, body.as_bytes(), Duration::from_secs(15))
+        .await
+      {
+        Ok(r) => {
+          status = r.0;
+          resp_val = r.1;
+        }
+        Err(e) => {
+          return ProtocolOutcome::from_send_error(
+            ProtocolSendError {
+              certainty: e.certainty,
+              message: format!("Muse 提交审批失败: {}", e.message),
+            },
+            String::new(),
+            None,
+          );
+        }
+      }
+      if matches!(status, 400 | 409 | 422) {
+        let (path, body) = decide_once(&clean_decision, None, allow_always_scope);
+        match conn
+          .unary_json(SERVICE_SENTINEL, "POST", &path, body.as_bytes(), Duration::from_secs(15))
+          .await
+        {
+          Ok(r) => {
+            status = r.0;
+            resp_val = r.1;
+          }
+          Err(e) => {
+            return ProtocolOutcome::from_send_error(
+              ProtocolSendError {
+                certainty: e.certainty,
+                message: format!("Muse 提交审批失败: {}", e.message),
+              },
+              String::new(),
+              None,
+            );
+          }
+        }
+      }
+    }
+  }
+  if matches!(status, 400 | 422) && !is_negative {
+    // 降级链：allow_once（带 revision）-> 丢 revision -> allow。
+    let mut chain: Vec<(&str, Option<i64>)> = Vec::new();
+    if clean_decision != "allow_once" {
+      chain.push(("allow_once", expected_message_revision));
+      chain.push(("allow_once", None));
+    }
+    chain.push(("allow", None));
+    for (decision_val, revision) in chain {
+      let (path, body) = decide_once(decision_val, revision, None);
+      match conn
+        .unary_json(SERVICE_SENTINEL, "POST", &path, body.as_bytes(), Duration::from_secs(15))
+        .await
+      {
+        Ok(r) => {
+          status = r.0;
+          resp_val = r.1;
+        }
+        Err(e) => {
+          return ProtocolOutcome::from_send_error(
+            ProtocolSendError {
+              certainty: e.certainty,
+              message: format!("Muse 提交审批失败: {}", e.message),
+            },
+            String::new(),
+            None,
+          );
+        }
+      }
+      if !matches!(status, 400 | 409 | 422) {
+        break;
+      }
+    }
+  }
   if status == 401 || status == 403 {
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if matches!(status, 404 | 410) {
+    // 已被服务端处理/取消：继续续跑等回复，不回退重发。
+    status = 200;
   }
   if !(200..300).contains(&status) {
     return ProtocolOutcome::from_send_error(
@@ -3944,6 +4204,109 @@ pub async fn resolve_approval_and_resume_in_session(
     Some(sid) => attach_muse_thread_url(res, sid),
     None => res,
   }
+}
+
+
+/// 同步回复（上游 v0.9.5 适配）：只读协议同步——先查待审批，
+/// 有则 NeedsApproval；否则拉 history 取最新一轮 assistant 文本。
+/// 不发送任何提问，失败回退网页同步路径。
+pub async fn sync_session_reply_or_approval(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: Option<&str>,
+) -> ProtocolOutcome<ProtocolReply> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::SentUnconfirmed { reason, .. } => {
+      return ProtocolOutcome::FallbackWebView(reason)
+    }
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  if let Some(approval) = conn
+    .fetch_pending_approval(&HashSet::new(), session_id)
+    .await
+  {
+    return ProtocolOutcome::NeedsApproval {
+      partial_text: String::new(),
+      thread_url: session_id.map(format_muse_session_thread_url),
+      approval,
+    };
+  }
+  let path = muse_history_path(session_id);
+  let (status, val) = match conn
+    .unary_json(SERVICE_DAEMON, "GET", &path, &[], Duration::from_secs(12))
+    .await
+  {
+    Ok(r) => r,
+    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 同步历史失败: {}", e.message)),
+  };
+  if status == 401 || status == 403 {
+    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return ProtocolOutcome::FallbackWebView(format!("Muse 同步历史返回 HTTP {status}"));
+  }
+  let text = extract_latest_history_reply_text(&val);
+  if text.trim().is_empty() {
+    return ProtocolOutcome::FallbackWebView(
+      "服务端暂未生成可同步的回复内容".to_string(),
+    );
+  }
+  ProtocolOutcome::Ok(ProtocolReply {
+    text,
+    media: Vec::new(),
+    thread_url: session_id.map(format_muse_session_thread_url),
+  })
+}
+
+/// 最新一轮（最后一条 user 之后）的 assistant 文本，同步回复专用；
+/// 与按 sent_node_id 的恢复不同，这里没有本轮锚点，取最新轮。
+fn extract_latest_history_reply_text(hist_val: &Value) -> String {
+  let root = hist_val.get("data").unwrap_or(hist_val);
+  let Some(entries) = root
+    .get("chat_events")
+    .or_else(|| root.get("messages"))
+    .or_else(|| root.get("items"))
+    .unwrap_or(root)
+    .as_array()
+  else {
+    return String::new();
+  };
+  let start = entries
+    .iter()
+    .rposition(|e| history_entry_role(e) == "user")
+    .map(|i| i + 1)
+    .unwrap_or(0);
+  let mut chunks: Vec<String> = Vec::new();
+  for entry in &entries[start..] {
+    let payload = entry.get("payload").unwrap_or(entry);
+    if history_entry_role(entry) != "assistant" || is_muse_subagent_event(entry, payload) {
+      continue;
+    }
+    let candidate = entry
+      .get("display_text")
+      .and_then(extract_muse_value_text)
+      .or_else(|| payload.get("display_text").and_then(extract_muse_value_text))
+      .or_else(|| entry.get("content").and_then(extract_muse_value_text))
+      .or_else(|| payload.get("content").and_then(extract_muse_value_text))
+      .or_else(|| entry.get("text").and_then(extract_muse_value_text))
+      .or_else(|| payload.get("text").and_then(extract_muse_value_text));
+    if let Some(txt) = candidate {
+      if !chunks.iter().any(|existing| existing == &txt) {
+        chunks.push(txt);
+      }
+    }
+  }
+  chunks.join("\n\n")
 }
 
 #[cfg(test)]

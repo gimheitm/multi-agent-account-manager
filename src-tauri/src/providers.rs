@@ -129,6 +129,8 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "fb.com".to_string(),
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
+        // 上游 v0.9.5：Muse 备用域，进 allowed_hosts（导航+Cookie）。
+        "museai.com".to_string(),
       ],
     },
     ProviderSpec {
@@ -253,6 +255,11 @@ pub(crate) const EMBEDDED_WIDGET_HOSTS: &[&str] = &[
   // 只剩 “Couldn't load this content”。只进嵌入名单，不进
   // allowed_hosts，避免扩大 Cookie 读取/同步作用域。
   "usercontent.goog",
+  // 上游 v0.9.5 新增媒体/嵌入域：按 hybrid 先例只进嵌入名单
+  // （导航放行、不扩 Cookie 读取/同步作用域），不进 allowed_hosts。
+  "d2wd4rtwmj1kpu.cloudfront.net",
+  "youtube.com",
+  "youtube-nocookie.com",
 ];
 
 /// Gemini 回复里的 Google 文档/云端硬盘链接：顶层导航本就经
