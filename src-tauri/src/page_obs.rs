@@ -275,6 +275,8 @@ pub fn host_cat(host: Option<&str>) -> &'static str {
     "google_drive"
   } else if is("muse.ai") {
     "muse"
+  } else if is("hark.com") {
+    "hark"
   } else if is("meta.com") || is("facebook.com") || is("fbcdn.net") || is("instagram.com") {
     "meta"
   } else if is("google.com")
@@ -440,6 +442,7 @@ fn known_event(cat: &str, ev: &str) -> bool {
       | ("watcher", "state")
       | ("watcher", "probe_fail")
       | ("watcher", "probe_recovered")
+      | ("watcher", "probe_slow")
       | ("watcher", "page_error_confirmed")
       | ("bridge", "route_created")
       | ("bridge", "upstream_changed")
@@ -518,7 +521,7 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
     ],
     "tag" => &["script", "img", "video", "link", "other"],
     "host" => &[
-      "muse", "meta", "google", "gemini", "google_auth", "google_docs", "google_drive",
+      "muse", "hark", "meta", "google", "gemini", "google_auth", "google_docs", "google_drive",
       "other", "unknown", "blank",
     ],
     "method" => &[

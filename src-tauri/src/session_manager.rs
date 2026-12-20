@@ -338,7 +338,9 @@ const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
     const origRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
     const origCancel = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
     if (!origRaf) return;
-    let nextId = 1;
+    // 编号从高位起，与原生 RAF 编号空间错开；未知编号绝不回落
+    // 原生 cancel（旧实现会误杀站点自己的动画回调，Hark 仍走 shim）。
+    let nextId = 1073741824;
     const timers = new Map();
     const natives = new Map();
     window.requestAnimationFrame = (cb) => {
@@ -367,9 +369,9 @@ const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
         const nid = natives.get(id);
         natives.delete(id);
         if (origCancel) origCancel(nid);
-      } else if (origCancel) {
-        origCancel(id);
       }
+      // 未知编号直接忽略：它不是我们发出的，回落原生 cancel 会
+      // 撞上站点原生回调编号并误杀（stale-cancel）。
     };
   } catch (_) {}
 })()"#;
@@ -605,18 +607,20 @@ const EMOJI_FALLBACK_INIT_JS: &str = r#"(() => {
         scanTimer = 0;
         const roots = Array.from(pendingRoots);
         pendingRoots.clear();
-        roots.forEach((item) => scan(item, 3000));
-      }, 200);
+        roots.forEach((item) => scan(item, 1200));
+      }, 800);
     };
 
     const start = () => {
       if (!document.documentElement) return;
-      scan(document.body || document.documentElement, 8000);
+      scan(document.body || document.documentElement, 4000);
       if (typeof MutationObserver !== 'function') return;
       const observer = new MutationObserver((mutations) => {
         for (const mutation of mutations) {
           if (mutation.type === 'characterData') {
-            queueScan(mutation.target);
+            // 流式输出每 token 都改 characterData：无 emoji 直接跳过，
+            // 避免长回复期间反复全量扫描抢主线程。
+            if (EMOJI_RE.test(mutation.target.nodeValue || '')) queueScan(mutation.target);
           } else {
             mutation.addedNodes.forEach((node) => {
               if (node.id !== '__maam-emoji-fallback-style' &&
@@ -1791,7 +1795,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         const EMBEDDED_CARD_SEL = '[class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
         const MODAL_BOX_SEL = DIALOG_SEL + ', ' + EMBEDDED_CARD_SEL;
         const clickedAt = new WeakMap();
-        const getBtnLabel = (b) => ((b.innerText || b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
+        const getBtnLabel = (b) => ((b.textContent || b.innerText || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
         const isElVisible = (el) => {
           if (!el || !el.isConnected) return false;
           const r = el.getBoundingClientRect();
@@ -1824,9 +1828,11 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         const scanApprovalScope = (root, mode) => {
           const allBtns = root.querySelectorAll('button, [role="button"]');
           for (const b of allBtns) {
-            if (!isActionableBtn(b)) continue;
+            // 先文案后可见性：长会话几百个按钮，逐个 getComputedStyle
+            // 祖先链是扫描大头；文案不命中直接跳过。
             const lbl = getBtnLabel(b);
             if (!APPROVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl) || DANGER_RE.test(lbl)) continue;
+            if (!isActionableBtn(b)) continue;
             let cur = b.parentElement;
             for (let step = 0; step < 7 && cur && cur !== document.body && cur !== document.documentElement; step++) {
               if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE' || cur.tagName === 'HEADER') break;
@@ -1840,7 +1846,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                 continue;
               }
               if (!isModal && cur.querySelector && cur.querySelector('textarea, [contenteditable="true"]')) break;
-              const txt = (cur.innerText || cur.textContent || '').trim();
+              const txt = (cur.textContent || '').trim();
               if (txt.length > 2200) break;
               if (txt.length >= 6) {
                 if (DANGER_RE.test(txt)) break;
@@ -1923,7 +1929,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           approveTimer = setTimeout(() => {
             approveTimer = null;
             window.__maamScanAutoApprove();
-          }, 350);
+          }, 700);
         };
         window.__maamSyncAutoApproveWatcher = () => {
           const enabled = window.__maamAutoApprove === true;
@@ -2048,8 +2054,8 @@ const DOM_PAINT_READY_JS: &str = r#"(() => {
     let domReady = false;
     if (isHark) {
       const root = document.getElementById('root');
-      const rootText = root ? (root.innerText || '').trim() : '';
-      if (!(rootText.length < 4 && (body.innerText || '').trim() === 'Unauthorized')) {
+      const rootText = root ? (root.textContent || '').slice(0, 64).trim() : '';
+      if (!(rootText.length < 4 && (body.textContent || '').slice(0, 64).trim() === 'Unauthorized')) {
         let ready = true;
         if (root) {
           let rootReady = rootText.length >= 2;
@@ -2075,7 +2081,7 @@ const DOM_PAINT_READY_JS: &str = r#"(() => {
         domReady = ready;
       }
     } else {
-      const bodyText = (body.innerText || '').trim();
+      const bodyText = (body.textContent || '').slice(0, 256).trim();
       const interactiveSel = 'input:not([type="hidden"]), textarea, [contenteditable="true"], button, [role="button"], a[href]';
       const hasVisibleInteractive = (sel) => {
         const els = body.querySelectorAll(sel);
@@ -2549,7 +2555,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
         }
         const creditEls = document.querySelectorAll('[class*="credit" i], [class*="usage" i], [data-testid*="credit"], [data-testid*="usage"]');
         for (const el of creditEls) {
-          const txt = (el.innerText || '').trim();
+          const txt = (el.textContent || '').trim();
           const m = txt.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
           if (m) {
             const cur = parseFloat(m[1]);
@@ -20122,16 +20128,18 @@ impl SessionManager {
           }
         }
         tick_count = tick_count.saturating_add(1);
-        // Gemini 前台时隐藏 Muse/Hark 页降速：8 个 warm 页每 6.5s
-        // eval 身份探针+quota 手术会跟 Gemini 重页面抢主线程/GPU，
-        // 表现为滚动卡顿重影。tick>=6 后额外等 23.5s（约 30s 一轮），
-        // 切回 Muse/Hark 自动恢复；群聊保活与 background_throttling 不动。
-        if tick_count >= 6 && !key.provider_id.is_gemini() {
-          let gemini_foreground = {
+        // 非当前平台的隐藏页降速（#77 只降 Gemini 前台时，现对称化：
+        // Hark 前台时 Muse 后台页同样每 6.5s eval 身份探针+quota
+        // 手术跟前台重页面抢主线程/GPU，表现为卡顿/加载慢）。
+        // tick>=6 后额外等 23.5s（约 30s 一轮），切回该平台自动恢复；
+        // 当前平台账号保持 6.5s，quota 更新不受影响；群聊保活与
+        // background_throttling 不动，probe_notify 可唤醒。
+        if tick_count >= 6 {
+          let background_platform = {
             let locked = mgr.inner.lock().await;
-            locked.selected_provider_id.is_gemini()
+            locked.selected_provider_id != key.provider_id
           };
-          if gemini_foreground {
+          if background_platform {
             tokio::select! {
               _ = tokio::time::sleep(std::time::Duration::from_millis(23500)) => {},
               _ = probe_notify.notified() => {},
@@ -20200,9 +20208,20 @@ impl SessionManager {
           }
           break;
         };
-        let Some(probe) =
-          Self::eval_identity_probe(&main_wv, key.provider_id.is_muse()).await
-        else {
+        let probe_started = std::time::Instant::now();
+        let probe_result =
+          Self::eval_identity_probe(&main_wv, key.provider_id.is_muse()).await;
+        let probe_ms = probe_started.elapsed().as_millis() as u64;
+        if probe_ms >= 800 {
+          crate::page_obs::record_key(
+            &key,
+            Some(view_instance_id),
+            "watcher",
+            "probe_slow",
+            serde_json::json!({ "ms": probe_ms }),
+          );
+        }
+        let Some(probe) = probe_result else {
           // eval 失败 / 1200ms 超时 / 解析失败都算探针失败：只记 streak 起点。
           obs_probe_fail_streak += 1;
           if obs_probe_fail_streak == 1 {
