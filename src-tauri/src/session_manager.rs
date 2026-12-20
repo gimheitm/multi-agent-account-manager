@@ -2220,7 +2220,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
           perfFailed,
           digests: digests.slice(0, 5),
           net,
-          body: ((document.body && document.body.innerText) || '').slice(0, 300),
+          body: ((document.body && document.body.textContent) || '').slice(0, 300),
           html: ((document.querySelector('main') || document.body) ? ((document.querySelector('main') || document.body).innerHTML || '').slice(0, 500) : '')
         });
       } catch (_) {}
@@ -2250,7 +2250,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
         return makeLoggedOut(false);
       }
       if (isMetaAccountCenter && document.readyState !== 'loading') {
-        const metaBodyText = (document.body && document.body.innerText) || '';
+        const metaBodyText = (document.body && document.body.textContent) || '';
         const badMeta = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
         const providerMeta = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|meta\.com|facebook\.com)$/i;
         const metaEmailRe = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
@@ -2292,7 +2292,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
     if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
       return makeLoggedOut(false);
     }
-    const bodyText = (document.body && document.body.innerText) || '';
+    const bodyText = (document.body && document.body.textContent) || '';
     const isDomLoginSuspected =
       (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && (hasVisibleLoginInput() || hasFocusedInput)) ||
       (!hasChatComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText));
@@ -3375,7 +3375,7 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
       if ((window.__maamAuthCheck && window.__maamAuthCheck.status === 'invalid') || hasLoginForm || /^\/(login|signin|signup|auth)\b/.test(path)) {
         return JSON.stringify({ ok: false, status: 'logged_out', error: '该账号登录态已失效，请前往重新登录' });
       }
-      const bodyTxt = (document.body && document.body.innerText) || '';
+      const bodyTxt = (document.body && document.body.textContent) || '';
       const hasRetryBtn = Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
         if (!isVisibleEl(el, 16, 12)) return false;
         const label = ((el.innerText || el.getAttribute('aria-label') || '') + '').trim();
@@ -3588,7 +3588,7 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
     const baselineNeedleCount = (baselineMainText && promptNeedle) ? (baselineMainText.split(promptNeedle).length - 1) : 0;
     const baselineHeadCount = (baselineMainText && promptHead) ? (baselineMainText.split(promptHead).length - 1) : 0;
     const busyRe = /Researching\s+\w+|Searching\s+for\b|正在搜索|正在联网搜索|正在检索|正在读取|正在解析|正在加载|正在生成|正在处理|努力思考中|努力工作中/gi;
-    const baselineBodyBusyCount = ((document.body && document.body.innerText) ? (document.body.innerText.match(busyRe) || []).length : 0);
+    const baselineBodyBusyCount = ((document.body && document.body.textContent) ? (document.body.textContent.match(busyRe) || []).length : 0);
 
     if (window.__maamNet) {
       window.__maamNet.esText = '';
@@ -4026,7 +4026,7 @@ fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
     }
 
     const busyRe = /Researching\s+\w+|Searching\s+for\b|正在搜索|正在联网搜索|正在检索|正在读取|正在解析|正在加载|正在生成|正在处理|努力思考中|努力工作中/gi;
-    const curBodyBusyCount = ((document.body && document.body.innerText) ? (document.body.innerText.match(busyRe) || []).length : 0);
+    const curBodyBusyCount = ((document.body && document.body.textContent) ? (document.body.textContent.match(busyRe) || []).length : 0);
     if (curBodyBusyCount > (job.baselineBodyBusyCount || 0)) {
       domGenerating = true;
     }
@@ -4580,7 +4580,7 @@ fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
       return JSON.stringify({ state: 'stalled_retry', text: '' });
     }
 
-    const bodyHead = ((document.body && document.body.innerText) || '').slice(0, 900);
+    const bodyHead = ((document.body && document.body.textContent) || '').slice(0, 900);
     const isWarmingUp = /(?:正在预热|预热中|正在连接|连接中|重连中|正在启动|初始化中|Warming up|Connecting|Reconnecting|Starting)/i.test(bodyHead);
     const detectDisabledSendBtn = () => {
       if (!activeComposer) return false;
@@ -11265,7 +11265,7 @@ impl SessionManager {
       };
       let script = r#"(() => {
         try {
-          const text = document.body ? (document.body.innerText || '') : '';
+          const text = document.body ? (document.body.textContent || '') : '';
           const head = text.slice(0, 600);
           const http401 = /(^|\s)401\./.test(head) && (
             head.includes('服务器无法处理') ||
@@ -18226,7 +18226,7 @@ impl SessionManager {
   ) -> Option<(Url, String, u64)> {
     let script = r#"(() => {
       try {
-        const text = document.body ? (document.body.innerText || '') : '';
+        const text = document.body ? (document.body.textContent || '') : '';
         return JSON.stringify({
           href: location.href,
           ready: document.readyState || 'unknown',
@@ -18279,7 +18279,7 @@ impl SessionManager {
     load_gen: Arc<AtomicU64>,
     expected_load_gen: u64,
   ) {
-    static PROBED: std::sync::OnceLock<std::sync::Mutex<HashSet<(u64, u64)>>> =
+    static PROBED: std::sync::OnceLock<std::sync::Mutex<HashSet<u64>>> =
       std::sync::OnceLock::new();
     {
       let probed = PROBED.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
@@ -18289,7 +18289,7 @@ impl SessionManager {
       if probed.len() > 512 {
         probed.clear();
       }
-      if !probed.insert((view_instance_id, expected_load_gen)) {
+      if !probed.insert(view_instance_id) {
         return;
       }
     }
@@ -18321,7 +18321,7 @@ impl SessionManager {
               }
             } catch (_) {}
           }
-          const text = document.body ? (document.body.innerText || '') : '';
+          const text = document.body ? (document.body.textContent || '') : '';
           return JSON.stringify({
             frames: frames.length,
             googleFrames,
@@ -20122,6 +20122,22 @@ impl SessionManager {
           }
         }
         tick_count = tick_count.saturating_add(1);
+        // Gemini 前台时隐藏 Muse/Hark 页降速：8 个 warm 页每 6.5s
+        // eval 身份探针+quota 手术会跟 Gemini 重页面抢主线程/GPU，
+        // 表现为滚动卡顿重影。tick>=6 后额外等 23.5s（约 30s 一轮），
+        // 切回 Muse/Hark 自动恢复；群聊保活与 background_throttling 不动。
+        if tick_count >= 6 && !key.provider_id.is_gemini() {
+          let gemini_foreground = {
+            let locked = mgr.inner.lock().await;
+            locked.selected_provider_id.is_gemini()
+          };
+          if gemini_foreground {
+            tokio::select! {
+              _ = tokio::time::sleep(std::time::Duration::from_millis(23500)) => {},
+              _ = probe_notify.notified() => {},
+            }
+          }
+        }
 
         let labels_opt = {
           let locked = mgr.inner.lock().await;
@@ -25919,7 +25935,7 @@ impl SessionManager {
         window.dispatchEvent(new Event('focus'));
         document.dispatchEvent(new Event('visibilitychange'));
         window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
-        const txt = (document.body && document.body.innerText) || '';
+        const txt = (document.body && document.body.textContent) || '';
         const connecting = /(?:正在连接|连接中|正在预热|预热中|正在启动|初始化中|Connecting|Reconnecting|Warming up|Starting|离线|重连中)/i.test(txt.slice(0, 900));
         return JSON.stringify({ connecting });
       } catch (_) {
