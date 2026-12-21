@@ -4457,7 +4457,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card">
           <div class="modal-title">外部浏览器打开「${escapeHtml(modal.account.alias)}」</div>
           <div class="modal-desc">用本机 Chrome 的独立配置打开该 Muse 账号，复用叠号里的登录。打开时会关闭叠号内该账号页面并暂停其预热。</div>
-          <div class="modal-desc">Muse 走该账号节点；其余网站走系统代理（CVR 规则照常分流），无系统代理时直连。官方 Muse 扩展需在该配置里手动装一次。</div>
+          <div class="modal-desc">Muse 走该账号节点；其余网站走系统代理（CVR 规则照常分流），无系统代理时直连。官方 Muse 扩展需在该配置里手动装一次。Google / Hark 登录走系统代理（CVR 日常出口），不走账号节点。</div>
           <div class="modal-hint">运行期间仅本机随机调试端口常开（无认证）；用完关闭该浏览器即可。</div>
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
           <div class="modal-footer">

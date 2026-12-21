@@ -87,8 +87,13 @@ fn already_running_outcome(browser_name: &str) -> LaunchOutcome {
 /// - googleusercontent.com：商店图标/截图（lh3 等子域）
 /// - gstatic.com：静态资源与字体文件（www.gstatic.com、fonts.gstatic.com）
 /// - fonts.googleapis.com：字体 CSS（只收这个子域，不整域 googleapis.com）
-/// - accounts.google.com / oauth2.googleapis.com：免登失败时手动登 Google、
-///   或扩展走 Google 登录要用
+/// 注意 accounts.google.com / oauth2.googleapis.com 故意不收录
+/// （2026-12-21 Boss 真机：外部浏览器里登 Google 被判「浏览器可能不安全」、
+/// Hark 的 Google 登录也失败）。此前它们走账号节点：全新隔离 profile 无
+/// Google 历史、出口又是 Muse 账号节点，与 Boss 平时登 Google 的出口不
+/// 一致，风控叠满；Hark 本体走 CVR、OAuth 跳转却切账号节点，出口中途
+/// 变更同样可疑。改交系统代理/CVR 后 Google 登录走 Boss 日常出口，
+/// 与 Hark 本体同出口。Muse 免登靠注入 Cookie，不依赖 Google 登录出口。
 const PROXY_DOMAINS: &[&str] = &[
   "muse.ai",
   "museai.com",
@@ -125,8 +130,6 @@ const PROXY_DOMAINS: &[&str] = &[
   "googleusercontent.com",
   "gstatic.com",
   "fonts.googleapis.com",
-  "accounts.google.com",
-  "oauth2.googleapis.com",
 ];
 
 fn normalize_host(host: &str) -> String {
@@ -312,6 +315,10 @@ fn build_launch_args(profile_dir: &Path, pac_url: &str) -> Vec<String> {
     "--remote-debugging-address=127.0.0.1".to_string(),
     "--remote-debugging-port=0".to_string(),
     format!("--proxy-pac-url={pac_url}"),
+    // 我们从不传 --enable-automation、不改 UA；再关 AutomationControlled
+    // 保证 navigator.webdriver 为 false，不给 Google 登录留自动化标记
+    // （2026-12-21 真机被判「浏览器可能不安全」后补的保险，本身无副作用）。
+    "--disable-blink-features=AutomationControlled".to_string(),
     "--no-first-run".to_string(),
     "--no-default-browser-check".to_string(),
     // QUIC 本应遵守代理设置，但关掉省心，杜绝 Muse 流量绕 PAC 的
@@ -1114,7 +1121,9 @@ mod tests {
     assert!(host_goes_proxy("chromewebstore.google.com"));
     assert!(host_goes_proxy("clients2.google.com"));
     assert!(host_goes_proxy("update.googleapis.com"));
-    assert!(host_goes_proxy("accounts.google.com"));
+    // Google 登录域故意不进账号代理，交 CVR 日常出口（见名单上方说明）。
+    assert!(!host_goes_proxy("accounts.google.com"));
+    assert!(!host_goes_proxy("oauth2.googleapis.com"));
     assert!(host_goes_proxy("lh3.googleusercontent.com"));
     assert!(host_goes_proxy("fonts.gstatic.com"));
     assert!(host_goes_proxy("fonts.googleapis.com"));
@@ -1195,6 +1204,11 @@ mod tests {
     assert!(!args.iter().any(|a| a.starts_with("--proxy-server")));
     assert!(!args.iter().any(|a| a.contains("direct://")));
     assert!(args.iter().any(|a| a == "--disable-quic"));
+    assert!(args
+      .iter()
+      .any(|a| a == "--disable-blink-features=AutomationControlled"));
+    assert!(!args.iter().any(|a| a == "--enable-automation"));
+    assert!(!args.iter().any(|a| a.starts_with("--user-agent")));
     assert!(args
       .iter()
       .any(|a| a == "--webrtc-ip-handling-policy=disable_non_proxied_udp"));
