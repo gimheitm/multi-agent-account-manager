@@ -45,15 +45,20 @@ fn side_chat_cache() -> &'static Mutex<HashMap<String, String>> {
 }
 
 fn muse_history_path(session_id: Option<&str>) -> String {
+  muse_history_path_with_limit(session_id, 15)
+}
+
+fn muse_history_path_with_limit(session_id: Option<&str>, limit: u32) -> String {
+  let limit = limit.clamp(1, 200).to_string();
   match session_id.map(str::trim).filter(|s| !s.is_empty()) {
     Some(sid) => {
       let encoded: String = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("limit", "15")
+        .append_pair("limit", &limit)
         .append_pair("session_id", sid)
         .finish();
       format!("/chat/history?{encoded}")
     }
-    None => "/chat/history?limit=15".to_string(),
+    None => format!("/chat/history?limit={limit}"),
   }
 }
 
@@ -2620,20 +2625,48 @@ fn is_muse_subagent_event(ev: &Value, payload: &Value) -> bool {
   false
 }
 
-/// 本轮窗口：唯一匹配的 user 条目之后、下一条 user 之前，再按
-/// origin/execution/reply_to 过滤。匹配到多条同 node 的 user 时放弃
-/// （防串轮），匹配不到也放弃——绝不拿最后一轮冒充本轮。
-fn muse_history_turn<'a>(hist_val: &'a Value, sent_node_id: &str) -> Vec<&'a Value> {
+fn muse_history_entries(hist_val: &Value) -> Vec<&Value> {
   let root = hist_val.get("data").unwrap_or(hist_val);
-  let Some(entries) = root
+  root
     .get("chat_events")
     .or_else(|| root.get("messages"))
     .or_else(|| root.get("items"))
     .unwrap_or(root)
     .as_array()
-  else {
+    .map(|arr| arr.iter().collect())
+    .unwrap_or_default()
+}
+
+/// 本轮原始窗口：唯一匹配的 user 条目之后、下一条 user 之前，
+/// 不做 origin/execution 过滤。widget/presentation 条目常不带
+/// origin 或带别的 origin，收集时扫原始窗口才不漏；正文/媒体
+/// 仍走下面过滤版，防串轮。匹配多条/零条同过滤版放弃。
+fn muse_history_turn_raw<'a>(hist_val: &'a Value, sent_node_id: &str) -> Vec<&'a Value> {
+  let entries = muse_history_entries(hist_val);
+  let node = sent_node_id.trim();
+  if node.is_empty() {
+    return Vec::new();
+  }
+  let mut matches = entries
+    .iter()
+    .enumerate()
+    .filter(|(_, entry)| history_entry_role(entry) == "user" && muse_user_matches(entry, node));
+  let Some((idx, _user)) = matches.next() else {
     return Vec::new();
   };
+  if matches.next().is_some() {
+    return Vec::new();
+  }
+  entries[idx + 1..]
+    .iter()
+    .take_while(|e| history_entry_role(e) != "user")
+    .copied()
+    .collect()
+}
+
+/// 本轮窗口：原始窗口再按 origin/execution/reply_to 过滤。
+fn muse_history_turn<'a>(hist_val: &'a Value, sent_node_id: &str) -> Vec<&'a Value> {
+  let entries = muse_history_entries(hist_val);
   let node = sent_node_id.trim();
   if node.is_empty() {
     return Vec::new();
@@ -2666,6 +2699,7 @@ fn muse_history_turn<'a>(hist_val: &'a Value, sent_node_id: &str) -> Vec<&'a Val
           || muse_field(user, "id") == Some(parent)
       })
     })
+    .copied()
     .collect()
 }
 
@@ -2712,7 +2746,663 @@ fn extract_muse_value_text(val: &Value) -> Option<String> {
   None
 }
 
+/// Muse widget/presentation（上游 v0.9.6 适配）：正文里只有
+/// `[[hatch_widget:<id>]]` 占位符，数据在 delta.presentation
+/// 事件或 history 条目的 widgets/presentations 容器里。解析成
+/// 选项块（前端渲染可点按钮）/ 文本 / 空，定版时替换占位符，
+/// 未解析残留一律剥离，绝不把占位符漏给用户。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MuseWidget {
+  Options(Vec<String>),
+  Text(String),
+  Empty,
+}
+
+impl MuseWidget {
+  fn rank(&self) -> u8 {
+    match self {
+      MuseWidget::Options(_) => 3,
+      MuseWidget::Text(_) => 2,
+      MuseWidget::Empty => 1,
+    }
+  }
+}
+
+type MuseWidgets = HashMap<String, MuseWidget>;
+
+fn muse_widget_id_of(entry: &Value) -> Option<String> {
+  // id 字段优先级（上游口径）；数字 id 也认，转字符串与占位符对齐。
+  for key in ["widget_id", "presentation_id", "id", "message_id"] {
+    match entry.get(key) {
+      Some(Value::String(s)) if !s.trim().is_empty() => {
+        return Some(s.trim().to_string());
+      }
+      Some(Value::Number(n)) => return Some(n.to_string()),
+      _ => {}
+    }
+  }
+  None
+}
+
+fn muse_widget_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+  keys.iter().find_map(|k| {
+    obj
+      .get(k)
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+  })
+}
+
+/// 选项标签单行化：折叠空白、去重、保序；空标签丢弃。
+fn muse_widget_option_label(item: &Value, extra_keys: &[&str]) -> Option<String> {
+  let raw = match item {
+    Value::String(s) => Some(s.as_str()),
+    Value::Object(_) => {
+      let mut keys = vec!["label", "text", "title", "value"];
+      keys.extend_from_slice(extra_keys);
+      muse_widget_str(item, &keys)
+    }
+    _ => None,
+  }?;
+  let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+  (!single.is_empty()).then_some(single)
+}
+
+fn muse_widget_options_from(
+  data: &Value,
+  entry: &Value,
+  container_keys: &[&str],
+  extra_label_keys: &[&str],
+) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  for source in [data, entry] {
+    for key in container_keys {
+      let Some(arr) = source.get(key).and_then(|v| v.as_array()) else {
+        continue;
+      };
+      for item in arr {
+        if let Some(label) = muse_widget_option_label(item, extra_label_keys) {
+          if !out.contains(&label) {
+            out.push(label);
+          }
+        }
+      }
+      if !out.is_empty() {
+        return out;
+      }
+    }
+  }
+  out
+}
+
+fn muse_widget_fallback_text(data: &Value, entry: &Value) -> Option<String> {
+  for source in [data, entry] {
+    if let Some(t) = muse_widget_str(
+      source,
+      &["markdown", "fallback_text", "display_text", "title"],
+    ) {
+      return Some(t.to_string());
+    }
+  }
+  for source in [data, entry] {
+    if let Some(t) = muse_widget_str(source, &["text", "body", "content", "message"]) {
+      return Some(t.to_string());
+    }
+  }
+  None
+}
+
+fn muse_widget_list_text(data: &Value, entry: &Value) -> Option<String> {
+  for source in [data, entry] {
+    for key in ["ideas", "items", "list", "entries", "cards", "options"] {
+      let Some(arr) = source.get(key).and_then(|v| v.as_array()) else {
+        continue;
+      };
+      let mut lines: Vec<String> = Vec::new();
+      for item in arr {
+        let line = match item {
+          Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| format!("- {t}"))
+          }
+          Value::Object(_) => {
+            let title = muse_widget_str(item, &["title", "label", "name", "text", "heading"]);
+            let desc = muse_widget_str(
+              item,
+              &["description", "subtitle", "summary", "body", "detail"],
+            )
+            .filter(|d| Some(*d) != title);
+            let url = muse_widget_str(item, &["url", "href", "link"])
+              .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+            match (title, desc, url) {
+              (Some(t), Some(d), Some(u)) => {
+                Some(format!("- [{}]({u})：{d}", t.replace(['[', ']'], "")))
+              }
+              (Some(t), None, Some(u)) => {
+                Some(format!("- [{}]({u})", t.replace(['[', ']'], "")))
+              }
+              (Some(t), Some(d), None) => Some(format!("- **{t}**：{d}")),
+              (Some(t), None, None) => Some(format!("- {t}")),
+              (None, Some(d), _) => Some(format!("- {d}")),
+              _ => None,
+            }
+          }
+          _ => None,
+        };
+        if let Some(line) = line {
+          if !lines.contains(&line) {
+            lines.push(line);
+          }
+        }
+      }
+      if !lines.is_empty() {
+        return Some(lines.join("\n"));
+      }
+    }
+  }
+  None
+}
+
+fn muse_widget_text_with_button(data: &Value, entry: &Value) -> Option<String> {
+  let mut lines: Vec<String> = Vec::new();
+  for source in [data, entry] {
+    if let Some(t) = muse_widget_str(
+      source,
+      &["markdown", "text", "body", "message", "title", "subtitle", "description"],
+    ) {
+      if !lines.iter().any(|l| l == t) {
+        lines.push(t.to_string());
+      }
+      break;
+    }
+  }
+  // 按钮：button 对象，或 button_label/button_text + button_url/url。
+  let mut button: Option<(String, String)> = None;
+  for source in [data, entry] {
+    if let Some(btn) = source.get("button").filter(|b| b.is_object()) {
+      if let (Some(label), Some(url)) = (
+        muse_widget_str(btn, &["label", "text", "title", "value"]),
+        muse_widget_str(btn, &["url", "href", "link"]),
+      ) {
+        button = Some((label.to_string(), url.to_string()));
+        break;
+      }
+    }
+    if let (Some(label), Some(url)) = (
+      muse_widget_str(source, &["button_label", "button_text", "cta_label", "cta_text"]),
+      muse_widget_str(source, &["button_url", "cta_url", "url", "href", "link"]),
+    ) {
+      button = Some((label.to_string(), url.to_string()));
+      break;
+    }
+  }
+  if let Some((label, url)) = button {
+    if url.starts_with("http://") || url.starts_with("https://") {
+      let md = format!("[{}]({url})", label.replace(['[', ']'], ""));
+      if !lines.iter().any(|l| l.contains(&url)) {
+        lines.push(md);
+      }
+    }
+  }
+  (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// 单条 widget 条目解析。data 可为对象或 JSON 字符串；字段可
+/// 直接挂在条目上（无 data 包裹）。提取不到内容定 Empty，
+/// 替换时删占位符，不留残片。
+fn parse_muse_widget_entry(entry: &Value) -> Option<(String, MuseWidget)> {
+  let id = muse_widget_id_of(entry)?;
+  let parsed_data: Option<Value> = match entry.get("data") {
+    Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).ok(),
+    Some(v @ Value::Object(_)) => Some(v.clone()),
+    _ => None,
+  };
+  // data 是纯文本字符串且不是 JSON：当作文本兜底。
+  let data_text: Option<String> = match entry.get("data") {
+    Some(Value::String(s)) if parsed_data.is_none() && !s.trim().is_empty() => {
+      Some(s.trim().to_string())
+    }
+    _ => None,
+  };
+  let empty_obj = Value::Object(Default::default());
+  let data = parsed_data.as_ref().unwrap_or(&empty_obj);
+  // data 里的 id 兜底（条目本体没 id 时 parse 已返回 None，
+  // 这里只在条目有 id 时走到；kind 以显式 kind 字段优先于 type）。
+  let kind = muse_widget_str(entry, &["kind", "presentation_kind", "widget_kind"])
+    .or_else(|| muse_widget_str(data, &["kind", "presentation_kind", "widget_kind"]))
+    .or_else(|| muse_widget_str(entry, &["type"]))
+    .or_else(|| muse_widget_str(data, &["type"]))
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+  let widget = match kind.as_str() {
+    "option" | "options" | "choice" | "choices" | "quick_reply" | "quick_replies" => {
+      let options = muse_widget_options_from(
+        data,
+        entry,
+        &["options", "choices", "buttons", "items"],
+        &[],
+      );
+      if !options.is_empty() {
+        MuseWidget::Options(options)
+      } else if let Some(t) = muse_widget_fallback_text(data, entry).or(data_text) {
+        MuseWidget::Text(t)
+      } else {
+        MuseWidget::Empty
+      }
+    }
+    "image_options" | "image_option" => {
+      let options = muse_widget_options_from(
+        data,
+        entry,
+        &["images", "options", "items"],
+        &["name", "alt", "caption"],
+      );
+      if !options.is_empty() {
+        MuseWidget::Options(options)
+      } else if let Some(t) = muse_widget_fallback_text(data, entry).or(data_text) {
+        MuseWidget::Text(t)
+      } else {
+        MuseWidget::Empty
+      }
+    }
+    "idea" | "idea_group" | "generic_list" => {
+      if let Some(t) = muse_widget_list_text(data, entry) {
+        MuseWidget::Text(t)
+      } else if let Some(t) = muse_widget_fallback_text(data, entry).or(data_text) {
+        MuseWidget::Text(t)
+      } else {
+        MuseWidget::Empty
+      }
+    }
+    "text_with_button" | "complimentary_subscription" => {
+      if let Some(t) = muse_widget_text_with_button(data, entry) {
+        MuseWidget::Text(t)
+      } else if let Some(t) = muse_widget_fallback_text(data, entry).or(data_text) {
+        MuseWidget::Text(t)
+      } else {
+        MuseWidget::Empty
+      }
+    }
+    _ => {
+      if let Some(t) = muse_widget_fallback_text(data, entry).or(data_text) {
+        MuseWidget::Text(t)
+      } else {
+        MuseWidget::Empty
+      }
+    }
+  };
+  Some((id, widget))
+}
+
+fn merge_muse_widget(widgets: &mut MuseWidgets, id: String, widget: MuseWidget) {
+  // 同 id 合并：Options > Text > Empty；同级取信息量大的
+  // （presentation 更新时后到版本通常更全）。
+  let replace = match widgets.get(&id) {
+    None => true,
+    Some(old) if widget.rank() != old.rank() => widget.rank() > old.rank(),
+    Some(MuseWidget::Options(old)) => match &widget {
+      MuseWidget::Options(new) => new.len() > old.len(),
+      _ => false,
+    },
+    Some(MuseWidget::Text(old)) => match &widget {
+      MuseWidget::Text(new) => new.chars().count() > old.chars().count(),
+      _ => false,
+    },
+    Some(MuseWidget::Empty) => false,
+  };
+  if replace {
+    widgets.insert(id, widget);
+  }
+}
+
+fn muse_value_looks_like_widget_entry(val: &Value) -> bool {
+  // 条目/payload 本体只有带 kind 类字段、或事件名含
+  // presentation 时才当 widget 解析，避免把普通消息条目
+  // （id + content）误收成 Text 顶掉真 widget。
+  if muse_widget_str(val, &["kind", "presentation_kind", "widget_kind"]).is_some() {
+    return true;
+  }
+  let ev = muse_event_name(val).to_ascii_lowercase();
+  if ev.contains("presentation") || ev.contains("widget") {
+    return true;
+  }
+  matches!(
+    muse_widget_str(val, &["type"]).map(|t| t.to_ascii_lowercase()).as_deref(),
+    Some("widget" | "presentation" | "option" | "choice" | "quick_reply" | "image_options")
+  )
+}
+
+/// 从条目/payload 收集 widget：本体（像 widget 时）+
+/// widgets/presentations/presentation/widget 容器。不深递归，
+/// 防把正文里嵌套的无关对象误收。
+fn collect_muse_widgets_from_value(val: &Value, widgets: &mut MuseWidgets) {
+  let payload = val.get("payload").unwrap_or(&Value::Null);
+  for container in [val, payload] {
+    if !container.is_object() {
+      continue;
+    }
+    if muse_value_looks_like_widget_entry(container) {
+      if let Some((id, widget)) = parse_muse_widget_entry(container) {
+        merge_muse_widget(widgets, id, widget);
+      }
+    }
+    // data 本体就是 widget 条目、或 content/transcript 分片里
+    // 挂着 widget 分片时浅扫一层（只认像 widget 的分片）。
+    if let Some(data) = container.get("data").filter(|d| d.is_object()) {
+      if muse_value_looks_like_widget_entry(data) {
+        if let Some((id, widget)) = parse_muse_widget_entry(data) {
+          merge_muse_widget(widgets, id, widget);
+        }
+      }
+    }
+    let mut parts: Vec<&Value> = Vec::new();
+    if let Some(arr) = container.get("content").and_then(|c| c.as_array()) {
+      parts.extend(arr.iter());
+    }
+    if let Some(msgs) = container
+      .get("transcript")
+      .and_then(|t| t.get("messages"))
+      .and_then(|m| m.as_array())
+    {
+      for m in msgs {
+        if let Some(arr) = m.get("content").and_then(|c| c.as_array()) {
+          parts.extend(arr.iter());
+        }
+      }
+    }
+    for part in parts {
+      if muse_value_looks_like_widget_entry(part)
+        || part.get("widget_id").is_some()
+        || part.get("presentation_id").is_some()
+      {
+        if let Some((id, widget)) = parse_muse_widget_entry(part) {
+          merge_muse_widget(widgets, id, widget);
+        }
+      }
+    }
+    for key in ["widgets", "presentations", "presentation", "widget"] {
+      match container.get(key) {
+        Some(Value::Array(arr)) => {
+          for item in arr {
+            if let Some((id, widget)) = parse_muse_widget_entry(item) {
+              merge_muse_widget(widgets, id, widget);
+            }
+          }
+        }
+        Some(obj @ Value::Object(_)) => {
+          if let Some((id, widget)) = parse_muse_widget_entry(obj) {
+            merge_muse_widget(widgets, id, widget);
+          } else {
+            // id -> 条目 的映射形态：键作 id 兜底。
+            if let Some(map) = obj.as_object() {
+              for (map_id, item) in map {
+                if item.is_object() {
+                  let mut with_id = item.clone();
+                  if muse_widget_id_of(&with_id).is_none() {
+                    if let Some(o) = with_id.as_object_mut() {
+                      o.insert(
+                        "widget_id".to_string(),
+                        Value::String(map_id.clone()),
+                      );
+                    }
+                  }
+                  if let Some((id, widget)) = parse_muse_widget_entry(&with_id) {
+                    merge_muse_widget(widgets, id, widget);
+                  }
+                }
+              }
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+}
+
+fn collect_muse_widgets_from_entries<'a>(
+  entries: impl IntoIterator<Item = &'a Value>,
+  widgets: &mut MuseWidgets,
+) {
+  for entry in entries {
+    let payload = entry.get("payload").unwrap_or(entry);
+    if is_muse_subagent_event(entry, payload) {
+      continue;
+    }
+    collect_muse_widgets_from_value(entry, widgets);
+  }
+}
+
+/// 占位符替换：Options 展开成 [[muse_options]] 块（前端渲染
+/// 按钮），Text 内联，Empty 删除。strip_unresolved=true 为定版
+/// 口径：未知 id 与无闭合残片一律剥离；false 为流式进度口径，
+/// 未知占位符原样保留（前端渲染时剥离），等 presentation 到达
+/// 后 refresh 再替换。无占位符时原样返回，不动正文格式。
+fn apply_muse_widget_replacements(
+  text: &str,
+  widgets: &MuseWidgets,
+  strip_unresolved: bool,
+) -> String {
+  const MARKER: &str = "[[hatch_widget:";
+  if !text.contains(MARKER) {
+    return text.to_string();
+  }
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(pos) = rest.find(MARKER) {
+    out.push_str(&rest[..pos]);
+    let after = &rest[pos + MARKER.len()..];
+    match after.find("]]") {
+      Some(end) => {
+        let id = after[..end].trim().trim_matches(['"', '\'']);
+        match widgets.get(id) {
+          Some(MuseWidget::Options(options)) => {
+            out.push_str("\n[[muse_options]]\n");
+            for opt in options {
+              out.push_str("- ");
+              out.push_str(opt);
+              out.push('\n');
+            }
+            out.push_str("[[/muse_options]]\n");
+          }
+          Some(MuseWidget::Text(t)) => out.push_str(t),
+          Some(MuseWidget::Empty) => {}
+          None => {
+            if !strip_unresolved {
+              out.push_str(MARKER);
+              out.push_str(&after[..end + 2]);
+            }
+          }
+        }
+        rest = &after[end + 2..];
+      }
+      None => {
+        // 无闭合残片：定版剥离到下一个空白为止（保住其后正文），
+        // 进度口径原样保留等后续文本拼齐。
+        if strip_unresolved {
+          let cut = after
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(after.len());
+          rest = &after[cut..];
+        } else {
+          out.push_str(MARKER);
+          out.push_str(after);
+          rest = "";
+        }
+      }
+    }
+  }
+  out.push_str(rest);
+  // 折叠替换引入的多余空行并 trim；代码块内的空行同样被折，
+  // 与上游定版口径一致（占位符回复里代码块罕见且无害）。
+  let mut collapsed = String::with_capacity(out.len());
+  let mut blank_run = 0usize;
+  for line in out.lines() {
+    if line.trim().is_empty() {
+      blank_run += 1;
+      if blank_run > 1 {
+        continue;
+      }
+      collapsed.push('\n');
+    } else {
+      blank_run = 0;
+      collapsed.push_str(line);
+      collapsed.push('\n');
+    }
+  }
+  collapsed.trim().to_string()
+}
+
+fn strip_unresolved_muse_widgets(text: &str) -> String {
+  apply_muse_widget_replacements(text, &MuseWidgets::new(), true)
+}
+
+/// 异步媒体启发式（上游 v0.9.6 watcher 词表适配）：正文承诺
+/// 异步生成/稍后完成时 watcher 挂长时（720s），否则短时（180s）。
+pub(crate) fn muse_text_promises_async_media(text: &str) -> bool {
+  let low = text.to_ascii_lowercase();
+  const ZH: &[&str] = &[
+    "正在生成",
+    "生成中",
+    "正在制作",
+    "制作中",
+    "正在绘制",
+    "绘制中",
+    "正在渲染",
+    "渲染中",
+    "正在处理",
+    "处理中",
+    "正在为你",
+    "正在帮你",
+    "已开始生成",
+    "开始生成",
+    "后台生成",
+    "后台处理",
+    "排队中",
+    "正在排队",
+    "稍等",
+    "稍后",
+    "等一下",
+    "马上就好",
+    "很快就好",
+    "完成后",
+    "好了会",
+    "生成好了",
+    "异步",
+  ];
+  const EN: &[&str] = &[
+    "generating",
+    "rendering",
+    "working on it",
+    "in progress",
+    "please wait",
+    "hang tight",
+    "will be ready",
+    "once it's ready",
+    "once it is ready",
+    "when it's done",
+    "when it is done",
+    "processing your",
+    "shortly",
+    "in the background",
+  ];
+  ZH.iter().any(|k| text.contains(k)) || EN.iter().any(|k| low.contains(k))
+}
+
+pub(crate) fn muse_text_mentions_media_kind(text: &str) -> bool {
+  let low = text.to_ascii_lowercase();
+  const ZH: &[&str] = &[
+    "图片",
+    "图像",
+    "照片",
+    "插画",
+    "海报",
+    "视频",
+    "影片",
+    "动画",
+    "音频",
+    "语音",
+    "音乐",
+    "歌曲",
+    "文件",
+    "文档",
+    "表格",
+    "演示文稿",
+    "幻灯片",
+  ];
+  const EN: &[&str] = &[
+    "image",
+    "picture",
+    "photo",
+    "illustration",
+    "poster",
+    "video",
+    "animation",
+    "audio",
+    "voice",
+    "music",
+    "song",
+    "file",
+    "document",
+    "pdf",
+    "spreadsheet",
+    "presentation",
+    "slides",
+  ];
+  ZH.iter().any(|k| text.contains(k)) || EN.iter().any(|k| low.contains(k))
+}
+
+/// 正文在等用户选择（choice card 的文字形态）：这类回合挂
+/// watcher 只会把用户还没选的旧轮当异步完成写回，不挂。
+pub(crate) fn muse_text_asks_user_choice(text: &str) -> bool {
+  if text.contains("[[muse_options]]") {
+    return true;
+  }
+  let low = text.to_ascii_lowercase();
+  const ZH: &[&str] = &[
+    "请选择",
+    "请选",
+    "选一个",
+    "选哪",
+    "哪一个",
+    "哪一种",
+    "哪种",
+    "你希望",
+    "你想要",
+    "你想选",
+    "回复数字",
+    "输入数字选择",
+    "告诉我选",
+  ];
+  if ZH.iter().any(|k| text.contains(k)) {
+    return true;
+  }
+  if text.contains("还是") && (text.contains('？') || text.contains('?')) {
+    return true;
+  }
+  const EN: &[&str] = &[
+    "which would you",
+    "which one",
+    "please choose",
+    "choose one",
+    "pick one",
+    "do you prefer",
+    "would you prefer",
+    "let me know which",
+  ];
+  EN.iter().any(|k| low.contains(k))
+}
+
 fn extract_current_turn_history_reply_text(hist_val: &Value, sent_node_id: &str) -> String {
+  // widget 扫原始窗口（防 origin/execution 过滤把 presentation
+  // 条目滤掉），正文仍走过滤窗口防串轮。
+  let mut widgets = MuseWidgets::new();
+  collect_muse_widgets_from_entries(
+    muse_history_turn_raw(hist_val, sent_node_id),
+    &mut widgets,
+  );
   let mut chunks: Vec<String> = Vec::new();
   for entry in muse_history_turn(hist_val, sent_node_id) {
     let payload = entry.get("payload").unwrap_or(entry);
@@ -2733,7 +3423,7 @@ fn extract_current_turn_history_reply_text(hist_val: &Value, sent_node_id: &str)
       }
     }
   }
-  chunks.join("\n\n")
+  apply_muse_widget_replacements(&chunks.join("\n\n"), &widgets, true)
 }
 
 /// 历史正文与实时已收正文的合并（上游 v0.9.2）：历史为空不覆盖；
@@ -2843,7 +3533,7 @@ fn extract_current_turn_history_media(
 /// message_done 后几秒才到，2 秒就定版会截断；长回复保持 hybrid
 /// 原有 2 秒，不拖慢正常收尾。
 fn muse_settle_ms(state: &MuseStreamState) -> u64 {
-  if state.media.is_empty() && state.reply_text.trim().chars().count() <= 100 {
+  if state.media.is_empty() && muse_final_reply_text(state).trim().chars().count() <= 100 {
     5000
   } else {
     2000
@@ -2855,7 +3545,7 @@ fn muse_settle_ms(state: &MuseStreamState) -> u64 {
 /// 恢复）不定位本轮，永不恢复。
 fn should_final_history_recover(state: &MuseStreamState, fatal_reconnects: u32) -> bool {
   !state.sent_node_id.trim().is_empty()
-    && ((state.reply_text.trim().is_empty() && state.media.is_empty())
+    && ((muse_final_reply_text(state).trim().is_empty() && state.media.is_empty())
       || fatal_reconnects > 0
       || !state.saw_message_done)
 }
@@ -2942,6 +3632,12 @@ async fn try_recover_muse_reply_from_history(
   }
   if let Ok((st, hist_val)) = hist_res {
     if (200..300).contains(&st) {
+      // 历史里的 presentation 数据并入 state：恢复文本已替换，
+      // 但合并保留实时原始正文时占位符靠这份 widget 解析。
+      collect_muse_widgets_from_entries(
+        muse_history_turn_raw(&hist_val, &state.sent_node_id),
+        &mut state.widgets,
+      );
       let recovered = extract_current_turn_history_reply_text(&hist_val, &state.sent_node_id);
       state.reply_text =
         merge_recovered_text(&state.reply_text, &recovered, state.saw_message_done);
@@ -2975,7 +3671,10 @@ async fn try_recover_muse_reply_from_history(
 }
 
 struct MuseStreamState {
+  /// 原始正文（含 [[hatch_widget:]] 占位符）；进度/定版出口
+  /// 经 apply_muse_widget_replacements 派生，不直接外发。
   reply_text: String,
+  widgets: MuseWidgets,
   media: Vec<GroupMediaAttachment>,
   /// 实时已推送媒体的源 URL（data URL 转换前），历史恢复据此去重。
   seen_media_source_urls: HashSet<String>,
@@ -2990,6 +3689,33 @@ struct MuseStreamState {
   sent_node_id: String,
   execution_id: Option<String>,
   session_id: Option<String>,
+}
+
+/// 流式进度正文：已解析 widget 替换，未解析占位符保留
+/// （前端渲染剥离），presentation 到达后 refresh 自然补上。
+fn muse_progress_reply_text(state: &MuseStreamState) -> String {
+  apply_muse_widget_replacements(&state.reply_text, &state.widgets, false)
+}
+
+/// 定版正文：替换 + 剥离未解析残留，占位符绝不外发。
+fn muse_final_reply_text(state: &MuseStreamState) -> String {
+  apply_muse_widget_replacements(&state.reply_text, &state.widgets, true)
+}
+
+fn take_final_reply_text(state: &mut MuseStreamState) -> String {
+  let raw = std::mem::take(&mut state.reply_text);
+  apply_muse_widget_replacements(&raw, &state.widgets, true)
+}
+
+fn emit_muse_progress(
+  state: &mut MuseStreamState,
+  progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) {
+  if let Some(tx) = progress_tx {
+    let _ = tx.send(muse_progress_reply_text(state));
+    state.last_emit_at = Instant::now();
+    state.last_emit_len = state.reply_text.len();
+  }
 }
 
 async fn process_muse_event_line(
@@ -3031,6 +3757,9 @@ async fn process_muse_event_line(
       None
     }
     "delta.text_append" => {
+      if !is_muse_subagent_event(&ev, payload) {
+        collect_muse_widgets_from_value(&ev, &mut state.widgets);
+      }
       if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
         if state.need_paragraph_sep && !state.reply_text.trim().is_empty() && !t.is_empty() {
           state.reply_text.push_str("\n\n");
@@ -3047,10 +3776,22 @@ async fn process_muse_event_line(
             && (state.reply_text.len().saturating_sub(state.last_emit_len) >= 8
               || state.last_emit_at.elapsed() >= Duration::from_millis(40))
           {
-            let _ = tx.send(state.reply_text.clone());
+            let _ = tx.send(muse_progress_reply_text(state));
             state.last_emit_at = Instant::now();
             state.last_emit_len = state.reply_text.len();
           }
+        }
+      }
+      None
+    }
+    "delta.presentation" | "presentation" => {
+      // widget 数据到达：收集后 refresh 进度（strip=false，
+      // 未解析占位符前端渲染剥离）。subagent 的 presentation
+      // 不进主回复。settle 不清：它通常紧跟正文收尾。
+      if !is_muse_subagent_event(&ev, payload) {
+        collect_muse_widgets_from_value(&ev, &mut state.widgets);
+        if !state.reply_text.trim().is_empty() {
+          emit_muse_progress(state, progress_tx);
         }
       }
       None
@@ -3066,7 +3807,7 @@ async fn process_muse_event_line(
       if is_muse_approval_activity(&code) {
         if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids, state.session_id.as_deref()).await {
           return Some(ProtocolOutcome::NeedsApproval {
-            partial_text: state.reply_text.clone(),
+            partial_text: take_final_reply_text(state),
             thread_url: None,
             approval,
           });
@@ -3074,17 +3815,17 @@ async fn process_muse_event_line(
       }
       if is_muse_idle_activity(&code)
         && state.saw_message_done
-        && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
+        && (!muse_final_reply_text(state).trim().is_empty() || !state.media.is_empty())
       {
         if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids, state.session_id.as_deref()).await {
           return Some(ProtocolOutcome::NeedsApproval {
-            partial_text: state.reply_text.clone(),
+            partial_text: take_final_reply_text(state),
             thread_url: None,
             approval,
           });
         }
         return Some(ProtocolOutcome::Ok(ProtocolReply {
-          text: state.reply_text.clone(),
+          text: take_final_reply_text(state),
           media: std::mem::take(&mut state.media),
           thread_url: None,
         }));
@@ -3095,6 +3836,9 @@ async fn process_muse_event_line(
       None
     }
     "delta.message_done" => {
+      if !is_muse_subagent_event(&ev, payload) {
+        collect_muse_widgets_from_value(&ev, &mut state.widgets);
+      }
       let mut msg_text = String::new();
       let mut extra_links: Vec<String> = Vec::new();
       if let Some(msgs) = payload
@@ -3181,11 +3925,11 @@ async fn process_muse_event_line(
       }
       if appended {
         state.last_text_at = Instant::now();
-        if let Some(ref tx) = progress_tx {
-          let _ = tx.send(state.reply_text.clone());
-          state.last_emit_at = Instant::now();
-          state.last_emit_len = state.reply_text.len();
-        }
+        emit_muse_progress(state, progress_tx);
+      } else if state.reply_text.contains("[[hatch_widget:") {
+        // 正文没新增但 widget 数据可能刚到：refresh 让占位符
+        // 在进度里就地展开成选项/文本。
+        emit_muse_progress(state, progress_tx);
       }
       state.saw_message_done = true;
       state.cur_msg_has_text = false;
@@ -3193,13 +3937,13 @@ async fn process_muse_event_line(
 
       if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids, state.session_id.as_deref()).await {
         return Some(ProtocolOutcome::NeedsApproval {
-          partial_text: state.reply_text.clone(),
+          partial_text: take_final_reply_text(state),
           thread_url: None,
           approval,
         });
       }
 
-      if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
+      if !muse_final_reply_text(state).trim().is_empty() || !state.media.is_empty() {
         let still_working = muse_message_done_has_pending_work(payload)
           || (!state.last_activity_code.is_empty()
             && !is_muse_idle_activity(&state.last_activity_code)
@@ -3269,14 +4013,14 @@ async fn process_muse_event_line(
         // embedded 优先（事件自带审批），sentinel 兜底。
         if let Some(approval) = extract_embedded_muse_approval(payload, ignored_approval_ids) {
           return Some(ProtocolOutcome::NeedsApproval {
-            partial_text: state.reply_text.clone(),
+            partial_text: take_final_reply_text(state),
             thread_url: None,
             approval,
           });
         }
         if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids, state.session_id.as_deref()).await {
           return Some(ProtocolOutcome::NeedsApproval {
-            partial_text: state.reply_text.clone(),
+            partial_text: take_final_reply_text(state),
             thread_url: None,
             approval,
           });
@@ -3327,7 +4071,7 @@ fn take_muse_chat_stream_outcome(
     .and_then(|w| w.take_terminal(flush_pending))?;
   muse_chat_stream_terminal_outcome(
     terminal,
-    state.reply_text.clone(),
+    muse_final_reply_text(state),
     !state.media.is_empty(),
     state.saw_message_done,
   )
@@ -3357,6 +4101,7 @@ async fn stream_muse_reply(
   let mut fatal_reconnects: u32 = 0;
   let mut state = MuseStreamState {
     reply_text: String::new(),
+    widgets: MuseWidgets::new(),
     media: Vec::new(),
     seen_media_source_urls: HashSet::new(),
     last_emit_at: Instant::now(),
@@ -3417,14 +4162,14 @@ async fn stream_muse_reply(
       if now >= sd {
         if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids, state.session_id.as_deref()).await {
           return ProtocolOutcome::NeedsApproval {
-            partial_text: state.reply_text,
+            partial_text: take_final_reply_text(&mut state),
             thread_url: None,
             approval,
           };
         }
-        if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
+        if !muse_final_reply_text(&state).trim().is_empty() || !state.media.is_empty() {
           return ProtocolOutcome::Ok(ProtocolReply {
-            text: state.reply_text,
+            text: take_final_reply_text(&mut state),
             media: state.media,
             thread_url: None,
           });
@@ -3439,7 +4184,7 @@ async fn stream_muse_reply(
       last_probe_at = Instant::now();
       if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids, state.session_id.as_deref()).await {
         return ProtocolOutcome::NeedsApproval {
-          partial_text: state.reply_text,
+          partial_text: take_final_reply_text(&mut state),
           thread_url: None,
           approval,
         };
@@ -3460,14 +4205,14 @@ async fn stream_muse_reply(
           if tokio::time::Instant::now() >= sd {
             if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids, state.session_id.as_deref()).await {
               return ProtocolOutcome::NeedsApproval {
-                partial_text: state.reply_text,
+                partial_text: take_final_reply_text(&mut state),
                 thread_url: None,
                 approval,
               };
             }
-            if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
+            if !muse_final_reply_text(&state).trim().is_empty() || !state.media.is_empty() {
               return ProtocolOutcome::Ok(ProtocolReply {
-                text: state.reply_text,
+                text: take_final_reply_text(&mut state),
                 media: state.media,
                 thread_url: None,
               });
@@ -3481,7 +4226,7 @@ async fn stream_muse_reply(
           last_probe_at = Instant::now();
           if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids, state.session_id.as_deref()).await {
             return ProtocolOutcome::NeedsApproval {
-              partial_text: state.reply_text,
+              partial_text: take_final_reply_text(&mut state),
               thread_url: None,
               approval,
             };
@@ -3535,14 +4280,14 @@ async fn stream_muse_reply(
             }
             try_recover_muse_reply_from_history(conn, client, proxy_url, cookie_header, &mut state)
               .await;
-            if !state.reply_text.trim().is_empty() {
+            if !muse_final_reply_text(&state).trim().is_empty() {
               if let Some(ref tx) = progress_tx {
-                let _ = tx.send(state.reply_text.clone());
+                let _ = tx.send(muse_progress_reply_text(&state));
                 state.last_emit_at = Instant::now();
                 state.last_emit_len = state.reply_text.len();
               }
             }
-            if (!state.reply_text.trim().is_empty() || !state.media.is_empty())
+            if (!muse_final_reply_text(&state).trim().is_empty() || !state.media.is_empty())
               && state.saw_message_done
             {
               // 已有完整输出又断过连：只再等 800ms 收尾巴，不陪满空闲期。
@@ -3604,7 +4349,7 @@ async fn stream_muse_reply(
 
   if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids, state.session_id.as_deref()).await {
     return ProtocolOutcome::NeedsApproval {
-      partial_text: state.reply_text,
+      partial_text: take_final_reply_text(&mut state),
       thread_url: None,
       approval,
     };
@@ -3631,7 +4376,7 @@ async fn stream_muse_reply(
   // （不计入 Fatal 重连次数）——第一次恢复时历史可能还没落盘。
   if should_final_history_recover(&state, fatal_reconnects) {
     try_recover_muse_reply_from_history(conn, client, proxy_url, cookie_header, &mut state).await;
-    if state.reply_text.trim().is_empty() && state.media.is_empty() && fatal_reconnects > 0 {
+    if muse_final_reply_text(&state).trim().is_empty() && state.media.is_empty() && fatal_reconnects > 0 {
       if reconnect_and_resubscribe_muse(
         conn,
         client,
@@ -3659,15 +4404,15 @@ async fn stream_muse_reply(
     }
   }
 
-  if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
+  if !muse_final_reply_text(&state).trim().is_empty() || !state.media.is_empty() {
     ProtocolOutcome::Ok(ProtocolReply {
-      text: state.reply_text,
+      text: take_final_reply_text(&mut state),
       media: state.media,
       thread_url: None,
     })
   } else {
     ProtocolOutcome::SentUnconfirmed {
-      partial_text: state.reply_text,
+      partial_text: take_final_reply_text(&mut state),
       thread_url: None,
       reason: "Muse Noise 暂未收到完整回复（等待回复超时或连接中断）".to_string(),
     }
@@ -3724,6 +4469,9 @@ fn attach_muse_thread_url(
   let url = format_muse_session_thread_url(clean);
   match outcome {
     ProtocolOutcome::Ok(mut reply) => {
+      // 定版兜底：已知 widget 已在 stream 出口替换，这里只剥
+      // 任何漏网的未解析占位符残留。
+      reply.text = strip_unresolved_muse_widgets(&reply.text);
       if reply.thread_url.is_none() {
         reply.thread_url = Some(url);
       }
@@ -3734,7 +4482,7 @@ fn attach_muse_thread_url(
       thread_url,
       approval,
     } => ProtocolOutcome::NeedsApproval {
-      partial_text,
+      partial_text: strip_unresolved_muse_widgets(&partial_text),
       thread_url: thread_url.or(Some(url)),
       approval,
     },
@@ -3743,7 +4491,7 @@ fn attach_muse_thread_url(
       thread_url,
       reason,
     } => ProtocolOutcome::SentUnconfirmed {
-      partial_text,
+      partial_text: strip_unresolved_muse_widgets(&partial_text),
       thread_url: thread_url.or(Some(url)),
       reason,
     },
@@ -4207,6 +4955,290 @@ pub async fn resolve_approval_and_resume_in_session(
 }
 
 
+/// 群 Muse 异步媒体 followup watcher（上游 v0.9.6 适配）：
+/// 回合 Done 后服务端可能还在后台生成媒体/续写正文，协议流
+/// 已收尾拿不到。watcher 只读轮询群专属会话 history，
+/// 发现正文变化/媒体增加/待审批就发事件给会话层写回原气泡。
+/// 不持账号协议锁（会话层保证）、不订阅事件流、不发送任何
+/// 提问；Noise 连接复用，断了下轮重连。
+#[derive(Debug)]
+pub(crate) enum MuseFollowupEvent {
+  Completed {
+    text: String,
+    media: Vec<GroupMediaAttachment>,
+  },
+  NeedsApproval {
+    approval: DirectApprovalRequest,
+    partial_text: String,
+  },
+}
+
+/// 最新一轮 assistant 媒体窄提取：只扫最后一条 user 之后
+/// assistant 非 subagent 条目的 content/transcript，复用
+/// muse_media_candidate 口径，用户上传不回显。按源 URL 去重。
+fn extract_latest_history_media(hist_val: &Value) -> Vec<(String, String)> {
+  let entries = muse_history_entries(hist_val);
+  let start = entries
+    .iter()
+    .rposition(|e| history_entry_role(e) == "user")
+    .map(|i| i + 1)
+    .unwrap_or(0);
+  let mut out: Vec<(String, String)> = Vec::new();
+  let mut seen: HashSet<String> = HashSet::new();
+  for entry in &entries[start..] {
+    let payload = entry.get("payload").unwrap_or(entry);
+    if history_entry_role(entry) != "assistant" || is_muse_subagent_event(entry, payload) {
+      continue;
+    }
+    let mut parts: Vec<&Value> = Vec::new();
+    for container in [entry, payload] {
+      match container.get("content") {
+        Some(Value::Array(arr)) => parts.extend(arr.iter()),
+        Some(obj @ Value::Object(_)) => parts.push(obj),
+        _ => {}
+      }
+      if let Some(msgs) = container
+        .get("transcript")
+        .and_then(|t| t.get("messages"))
+        .and_then(|m| m.as_array())
+      {
+        for m in msgs {
+          if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+          }
+          match m.get("content") {
+            Some(Value::Array(arr)) => parts.extend(arr.iter()),
+            Some(obj @ Value::Object(_)) => parts.push(obj),
+            _ => {}
+          }
+        }
+      }
+    }
+    for part in parts {
+      if let Some((kind, url)) = muse_media_candidate(part) {
+        if seen.insert(url.to_string()) {
+          out.push((kind.to_string(), url.to_string()));
+        }
+      }
+    }
+  }
+  out
+}
+
+/// 最新 user 条目标记（user 条数 + 标识）：watcher 基线防串轮，
+/// 之后出现新 user（用户在别处又发了一轮）就退出，绝不把
+/// 新一轮的正文/媒体写回旧气泡。
+fn muse_history_latest_user_marker(hist_val: &Value) -> (usize, String) {
+  let entries = muse_history_entries(hist_val);
+  let users: Vec<&&Value> = entries
+    .iter()
+    .filter(|e| history_entry_role(e) == "user")
+    .collect();
+  let key = users
+    .last()
+    .map(|entry| {
+      for field in ["user_seq", "seq", "sequence", "message_id", "id", "node_id"] {
+        if let Some(v) = muse_field(entry, field) {
+          return v.to_string();
+        }
+        let payload = entry.get("payload").unwrap_or(entry);
+        if let Some(n) = payload
+          .get(field)
+          .or_else(|| entry.get(field))
+          .and_then(|v| v.as_u64())
+        {
+          return n.to_string();
+        }
+      }
+      // 无标识时用正文指纹兜底。
+      let payload = entry.get("payload").unwrap_or(entry);
+      let text = entry
+        .get("content")
+        .and_then(extract_muse_value_text)
+        .or_else(|| payload.get("content").and_then(extract_muse_value_text))
+        .unwrap_or_default();
+      format!("text:{}:{}", text.chars().count(), text.chars().take(64).collect::<String>())
+    })
+    .unwrap_or_default();
+  (users.len(), key)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_muse_session_followup_watcher(
+  proxy_url: Option<url::Url>,
+  cookie_header: String,
+  session_id: String,
+  initial_text: String,
+  initial_media_count: usize,
+  wants_async: bool,
+  mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+  event_tx: tokio::sync::mpsc::UnboundedSender<MuseFollowupEvent>,
+) {
+  let clean_sid = session_id.trim().to_string();
+  if clean_sid.is_empty() || cookie_header.trim().is_empty() {
+    return;
+  }
+  let client = match build_protocol_http_client(proxy_url.as_ref(), 25) {
+    Ok(c) => c,
+    Err(_) => return,
+  };
+  let budget = if wants_async {
+    Duration::from_secs(720)
+  } else {
+    Duration::from_secs(180)
+  };
+  let deadline = tokio::time::Instant::now() + budget;
+  let hist_path = muse_history_path_with_limit(Some(&clean_sid), 40);
+  let mut conn: Option<MuseNoiseConn> = None;
+  let mut baseline: Option<(usize, String)> = None;
+  let mut last_text = initial_text;
+  let mut last_media_count = initial_media_count;
+  let mut last_approval_id = String::new();
+  let mut media_cache: HashMap<String, GroupMediaAttachment> = HashMap::new();
+
+  loop {
+    if *cancel_rx.borrow() || tokio::time::Instant::now() >= deadline {
+      return;
+    }
+    // 一轮轮询；任何一步失败都落到轮末 sleep，不忙转。
+    'poll: {
+      if conn.is_none() {
+        match connect_muse_noise(&client, proxy_url.as_ref(), &cookie_header).await {
+          ProtocolOutcome::Ok(c) => conn = Some(c),
+          // 登录失效再轮询也无用，直接退出；其余下轮重试。
+          ProtocolOutcome::NeedsAuth(_) => return,
+          _ => break 'poll,
+        }
+      }
+      let Some(active) = conn.as_mut() else {
+        break 'poll;
+      };
+      let (status, hist_val) = match active
+        .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(10))
+        .await
+      {
+        Ok(r) => r,
+        Err(_) => {
+          conn = None;
+          break 'poll;
+        }
+      };
+      if status == 401 || status == 403 {
+        return;
+      }
+      if !(200..300).contains(&status) || unwrap_muse_api_result(&hist_val).is_err() {
+        break 'poll;
+      }
+      let marker = muse_history_latest_user_marker(&hist_val);
+      match &baseline {
+        None => baseline = Some(marker),
+        Some(base) => {
+          // 新 user 出现 = 新一轮已开始，旧气泡不再跟随。
+          // user 数变少是 limit 窗口滑动（旧条目被挤出），
+          // 不是新一轮，更新基线继续。
+          if marker.0 > base.0
+            || (marker.0 == base.0 && !marker.1.is_empty() && marker.1 != base.1)
+          {
+            return;
+          }
+          if marker.0 < base.0 {
+            baseline = Some(marker);
+          }
+        }
+      }
+      let text = extract_latest_history_reply_text(&hist_val);
+      // 正文防缩水：历史最新轮可能比定版合并文本短（审批多轮
+      // 合并等），短了就保留已定版，只让媒体增加触发写回。
+      let effective_text = if text.trim().is_empty() {
+        last_text.clone()
+      } else if last_text.trim().is_empty()
+        || text.chars().count() >= last_text.chars().count()
+        || text.contains(last_text.trim())
+      {
+        text
+      } else {
+        last_text.clone()
+      };
+      // 待审批优先：有审批时只发 NeedsApproval，不发 Completed
+      // 把审批清掉；审批消失后的下一轮再按变化发 Completed。
+      if let Some(approval) = active
+        .fetch_pending_approval(&HashSet::new(), Some(&clean_sid))
+        .await
+      {
+        if approval.approval_id != last_approval_id {
+          last_approval_id = approval.approval_id.clone();
+          if event_tx
+            .send(MuseFollowupEvent::NeedsApproval {
+              approval,
+              partial_text: effective_text,
+            })
+            .is_err()
+          {
+            return;
+          }
+        }
+        break 'poll;
+      }
+      last_approval_id.clear();
+      let candidates = extract_latest_history_media(&hist_val);
+      let media_increased = candidates.len() > last_media_count;
+      let text_changed =
+        !effective_text.trim().is_empty() && effective_text.trim() != last_text.trim();
+      if media_increased || text_changed {
+        let mut media: Vec<GroupMediaAttachment> = Vec::new();
+        for (kind, url) in &candidates {
+          if let Some(cached) = media_cache.get(url) {
+            media.push(cached.clone());
+            continue;
+          }
+          let final_url = if kind == "image" {
+            fetch_media_as_data_url(&client, &cookie_header, url, "image/png", 4 * 1024 * 1024)
+              .await
+              .unwrap_or_else(|| url.clone())
+          } else {
+            url.clone()
+          };
+          let att = GroupMediaAttachment {
+            kind: kind.clone(),
+            url: final_url,
+            mime_type: None,
+            name: None,
+          };
+          media_cache.insert(url.clone(), att.clone());
+          media.push(att);
+        }
+        last_text = effective_text.clone();
+        if media_increased {
+          last_media_count = candidates.len();
+        }
+        if event_tx
+          .send(MuseFollowupEvent::Completed {
+            text: effective_text,
+            media,
+          })
+          .is_err()
+        {
+          return;
+        }
+      }
+    }
+    // 每 8s 一轮；取消/到期立即醒。
+    let sleep_for = Duration::from_secs(8)
+      .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+    if sleep_for.is_zero() {
+      return;
+    }
+    tokio::select! {
+      _ = tokio::time::sleep(sleep_for) => {}
+      changed = cancel_rx.changed() => {
+        if changed.is_err() || *cancel_rx.borrow() {
+          return;
+        }
+      }
+    }
+  }
+}
+
 /// 同步回复（上游 v0.9.5 适配）：只读协议同步——先查待审批，
 /// 有则 NeedsApproval；否则拉 history 取最新一轮 assistant 文本。
 /// 不发送任何提问，失败回退网页同步路径。
@@ -4271,21 +5303,16 @@ pub async fn sync_session_reply_or_approval(
 /// 最新一轮（最后一条 user 之后）的 assistant 文本，同步回复专用；
 /// 与按 sent_node_id 的恢复不同，这里没有本轮锚点，取最新轮。
 fn extract_latest_history_reply_text(hist_val: &Value) -> String {
-  let root = hist_val.get("data").unwrap_or(hist_val);
-  let Some(entries) = root
-    .get("chat_events")
-    .or_else(|| root.get("messages"))
-    .or_else(|| root.get("items"))
-    .unwrap_or(root)
-    .as_array()
-  else {
-    return String::new();
-  };
+  let entries = muse_history_entries(hist_val);
   let start = entries
     .iter()
     .rposition(|e| history_entry_role(e) == "user")
     .map(|i| i + 1)
     .unwrap_or(0);
+  // widget 扫最新轮原始条目（presentation 条目 role 可能不是
+  // assistant），正文只取 assistant 非 subagent。
+  let mut widgets = MuseWidgets::new();
+  collect_muse_widgets_from_entries(entries[start..].iter().copied(), &mut widgets);
   let mut chunks: Vec<String> = Vec::new();
   for entry in &entries[start..] {
     let payload = entry.get("payload").unwrap_or(entry);
@@ -4306,7 +5333,7 @@ fn extract_latest_history_reply_text(hist_val: &Value) -> String {
       }
     }
   }
-  chunks.join("\n\n")
+  apply_muse_widget_replacements(&chunks.join("\n\n"), &widgets, true)
 }
 
 #[cfg(test)]
@@ -4588,6 +5615,7 @@ mod tests {
   ) -> MuseStreamState {
     MuseStreamState {
       reply_text: text.to_string(),
+      widgets: MuseWidgets::new(),
       media: (0..media_count)
         .map(|i| GroupMediaAttachment {
           kind: "image".to_string(),
@@ -4742,4 +5770,226 @@ mod tests {
     assert!(extract_current_turn_history_media(&hist, "missing", &HashSet::new()).is_empty());
     assert!(extract_current_turn_history_media(&hist, "", &HashSet::new()).is_empty());
   }
+
+  #[test]
+  fn muse_widget_option_parse_and_replace() {
+    let ev = serde_json::json!({
+      "event": "delta.presentation",
+      "payload": {
+        "presentation_id": "w1",
+        "kind": "Option",
+        "data": "{\"options\": [{\"label\": \"方案 A\"}, {\"text\": \"方案  B\"}, {\"label\": \"方案 A\"}, \"方案 C\", {\"value\": \"\"}]}"
+      }
+    });
+    let mut widgets = MuseWidgets::new();
+    collect_muse_widgets_from_value(&ev, &mut widgets);
+    assert_eq!(
+      widgets.get("w1"),
+      Some(&MuseWidget::Options(vec![
+        "方案 A".to_string(),
+        "方案 B".to_string(),
+        "方案 C".to_string(),
+      ]))
+    );
+    assert_eq!(
+      apply_muse_widget_replacements("选一个：\n[[hatch_widget:w1]]\n好", &widgets, true),
+      "选一个：\n\n[[muse_options]]\n- 方案 A\n- 方案 B\n- 方案 C\n[[/muse_options]]\n\n好"
+    );
+    // image_options 取 images 的 label；id 优先级 widget_id 在前。
+    let (id, w) = parse_muse_widget_entry(&serde_json::json!({
+      "widget_id": "img1",
+      "presentation_id": "other",
+      "kind": "image_options",
+      "data": {"images": [{"label": "猫", "url": "https://x/cat.png"}, {"alt": "狗"}]}
+    }))
+    .unwrap();
+    assert_eq!(id, "img1");
+    assert_eq!(
+      w,
+      MuseWidget::Options(vec!["猫".to_string(), "狗".to_string()])
+    );
+  }
+
+  #[test]
+  fn muse_widget_text_kinds_and_empty() {
+    let (_, idea) = parse_muse_widget_entry(&serde_json::json!({
+      "id": "i1",
+      "kind": "idea_group",
+      "data": {"items": [
+        {"title": "标题一", "description": "说明", "url": "https://example.com/1"},
+        {"title": "标题二"},
+        "纯文本条目"
+      ]}
+    }))
+    .unwrap();
+    assert_eq!(
+      idea,
+      MuseWidget::Text(
+        "- [标题一](https://example.com/1)：说明\n- 标题二\n- 纯文本条目".to_string()
+      )
+    );
+    let (_, btn) = parse_muse_widget_entry(&serde_json::json!({
+      "message_id": "b1",
+      "kind": "text_with_button",
+      "data": {
+        "text": "订阅已续期",
+        "button": {"label": "查看详情", "url": "https://example.com/sub"}
+      }
+    }))
+    .unwrap();
+    assert_eq!(
+      btn,
+      MuseWidget::Text("订阅已续期\n[查看详情](https://example.com/sub)".to_string())
+    );
+    // 未知 kind 走 markdown/fallback/title 兜底；提取不到 Empty。
+    let (_, unk) = parse_muse_widget_entry(&serde_json::json!({
+      "id": "u1", "kind": "mystery", "data": {"fallback_text": "兜底文本"}
+    }))
+    .unwrap();
+    assert_eq!(unk, MuseWidget::Text("兜底文本".to_string()));
+    let (_, empty) = parse_muse_widget_entry(&serde_json::json!({
+      "id": "e1", "kind": "mystery", "data": {}
+    }))
+    .unwrap();
+    assert_eq!(empty, MuseWidget::Empty);
+    let mut widgets = MuseWidgets::new();
+    widgets.insert("e1".to_string(), MuseWidget::Empty);
+    assert_eq!(
+      apply_muse_widget_replacements("前[[hatch_widget:e1]]后", &widgets, true),
+      "前后"
+    );
+  }
+
+  #[test]
+  fn muse_widget_merge_priority_and_containers() {
+    // 同 id：Empty 不顶 Text，Text 不顶 Options；容器不深递归。
+    let hist_entry = serde_json::json!({
+      "event": "message.assistant",
+      "payload": {
+        "content": "正文[[hatch_widget:w9]]",
+        "widgets": [{"id": "w9", "kind": "mystery", "data": {}}],
+        "presentations": [{
+          "presentation_id": "w9",
+          "kind": "quick_reply",
+          "data": {"choices": [{"label": "是"}, {"label": "否"}]}
+        }],
+        "nested": {"widgets": [{"id": "deep", "kind": "option", "data": {"options": ["x"]}}]}
+      }
+    });
+    let mut widgets = MuseWidgets::new();
+    collect_muse_widgets_from_value(&hist_entry, &mut widgets);
+    assert_eq!(
+      widgets.get("w9"),
+      Some(&MuseWidget::Options(vec!["是".to_string(), "否".to_string()]))
+    );
+    assert!(!widgets.contains_key("deep"));
+    // 普通消息条目不被误收成 widget。
+    let plain = serde_json::json!({
+      "event": "message.assistant",
+      "payload": {"message_id": "m1", "content": "普通回复"}
+    });
+    let mut w2 = MuseWidgets::new();
+    collect_muse_widgets_from_value(&plain, &mut w2);
+    assert!(w2.is_empty());
+  }
+
+  #[test]
+  fn muse_widget_strip_unresolved_and_fragment() {
+    let widgets = MuseWidgets::new();
+    // 定版剥离未知占位符与无闭合残片，折叠空行 trim。
+    assert_eq!(
+      apply_muse_widget_replacements("你好\n\n\n[[hatch_widget:nope]]\n\n世界", &widgets, true),
+      "你好\n\n世界"
+    );
+    assert_eq!(
+      strip_unresolved_muse_widgets("正文 [[hatch_widget:abc"),
+      "正文"
+    );
+    assert_eq!(
+      strip_unresolved_muse_widgets("[[hatch_widget:abc 后续正文"),
+      "后续正文"
+    );
+    // 进度口径保留未解析占位符等 presentation 到达。
+    assert_eq!(
+      apply_muse_widget_replacements("选：[[hatch_widget:w1]]", &widgets, false),
+      "选：[[hatch_widget:w1]]"
+    );
+    // 无占位符原样返回，不动格式。
+    assert_eq!(
+      apply_muse_widget_replacements("a\n\n\nb", &widgets, true),
+      "a\n\n\nb"
+    );
+  }
+
+  #[test]
+  fn muse_history_widget_replacement_scans_raw_entries() {
+    // presentation 条目 role 非 assistant、origin 不匹配，
+    // 仍应被原始窗口收集；正文走过滤窗口。
+    let hist = serde_json::json!({
+      "data": {"chat_events": [
+        {"event": "message.user", "payload": {"node_id": "node-1", "content": "选风格"}},
+        {"event": "delta.presentation", "payload": {
+          "chat_context": {"device_id": "someone-else"},
+          "presentation_id": "w1",
+          "kind": "choice",
+          "data": {"options": [{"label": "写实"}, {"label": "动漫"}]}
+        }},
+        {"event": "message.assistant", "payload": {"content": "选一个风格：[[hatch_widget:w1]]"}}
+      ]}
+    });
+    assert_eq!(
+      extract_current_turn_history_reply_text(&hist, "node-1"),
+      "选一个风格：\n[[muse_options]]\n- 写实\n- 动漫\n[[/muse_options]]"
+    );
+    assert_eq!(
+      extract_latest_history_reply_text(&hist),
+      "选一个风格：\n[[muse_options]]\n- 写实\n- 动漫\n[[/muse_options]]"
+    );
+  }
+
+  #[test]
+  fn muse_followup_heuristics() {
+    assert!(muse_text_promises_async_media("正在为你生成图片，稍等一下"));
+    assert!(muse_text_promises_async_media(
+      "Generating your video, please wait"
+    ));
+    assert!(!muse_text_promises_async_media("这是最终答案，没有后续了"));
+    assert!(muse_text_mentions_media_kind("给你做了一张海报"));
+    assert!(muse_text_mentions_media_kind("Here is the image"));
+    assert!(!muse_text_mentions_media_kind("纯文字说明如下"));
+    assert!(muse_text_asks_user_choice("请选择一个方案"));
+    assert!(muse_text_asks_user_choice("要写实风还是动漫风？"));
+    assert!(muse_text_asks_user_choice(
+      "选：\n[[muse_options]]\n- A\n[[/muse_options]]"
+    ));
+    assert!(muse_text_asks_user_choice("Which one do you prefer?"));
+    assert!(!muse_text_asks_user_choice("已经按写实风生成好了"));
+  }
+
+  #[test]
+  fn muse_latest_history_media_and_user_marker() {
+    let hist = serde_json::json!({
+      "data": {"chat_events": [
+        {"event": "message.user", "payload": {"user_seq": 3, "content": [
+          {"type": "image", "url": "https://example.com/upload.png"}
+        ]}},
+        {"event": "message.assistant", "payload": {"content": [
+          {"type": "text", "text": "好了"},
+          {"type": "image", "url": "https://example.com/gen.png"},
+          {"type": "image", "url": "https://example.com/gen.png"},
+          {"type": "link", "url": "https://example.com/article"}
+        ]}}
+      ]}
+    });
+    assert_eq!(
+      extract_latest_history_media(&hist),
+      vec![("image".to_string(), "https://example.com/gen.png".to_string())]
+    );
+    assert_eq!(muse_history_latest_user_marker(&hist), (1, "3".to_string()));
+    assert_eq!(
+      muse_history_path_with_limit(Some("sess 1"), 40),
+      "/chat/history?limit=40&session_id=sess+1"
+    );
+  }
+
 }

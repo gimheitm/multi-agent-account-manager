@@ -6609,6 +6609,12 @@ pub struct SessionManager {
   /// 自行结束。在途协议/网页请求不中断（服务端可能仍完成），状态
   /// 由终态守卫定版，不重发。
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
+  /// 群 Muse 异步媒体 followup watcher 注册表（上游 v0.9.6）：
+  /// (账号 uuid, 群 id) -> (代次, watch 取消 sender)。同 key
+  /// 新 watcher 顶掉旧的；下次 Muse 群发送/停止/删群/清空/
+  /// 新话题时取消。watcher 不持账号协议锁，只读轮询 history。
+  group_muse_watchers:
+    std::sync::Mutex<HashMap<(String, String), (String, tokio::sync::watch::Sender<bool>)>>,
   /// WebDAV 同步全局互斥：手动/自动推拉全程持有，防本机并发互相覆盖。
   webdav_sync_lock: Mutex<()>,
   /// 已推送（或已拉取合并）对应的落盘代次，watcher 只推更新的代次，防拉取回环。
@@ -6698,6 +6704,7 @@ impl SessionManager {
       ),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
+      group_muse_watchers: std::sync::Mutex::new(HashMap::new()),
       webdav_sync_lock: Mutex::new(()),
       webdav_synced_generation: AtomicU64::new(
         crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst),
@@ -7011,11 +7018,14 @@ impl SessionManager {
       "probe000",
       Some("probe"),
     );
-    let first = platform::test_account_proxy(&entry_url, &resolved).await;
+    let first =
+      platform::test_account_proxy(&entry_url, &resolved, platform::ProbeProfile::Health).await;
     let result = match first {
       Ok(r) if !r.ok => {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        match platform::test_account_proxy(&entry_url, &resolved).await {
+        match platform::test_account_proxy(&entry_url, &resolved, platform::ProbeProfile::Health)
+          .await
+        {
           Ok(mut second) => {
             second.message = if second.ok {
               format!("复探成功 · {}", second.message)
@@ -8575,19 +8585,25 @@ impl SessionManager {
     } else {
       platform::resolve_proxy_url_template(raw_proxy_url, provider_id.as_str(), "probe000", Some("probe"))
     };
-    let (result, exit) = tokio::join!(
-      platform::test_account_proxy(&entry_url, &resolved),
-      platform::probe_proxy_exit_ip(&resolved)
-    );
-    let mut result = result?;
-    if let Some((ip, loc)) = exit {
-      result.message = format!(
-        "{} · 出口 {ip}{}",
-        result.message,
-        loc.as_ref().map(|l| format!(" ({l})")).unwrap_or_default()
-      );
-      result.exit_ip = Some(ip);
-      result.exit_location = loc;
+    // 手动测试用 Manual 档（慢节点给足时间）；先测连通、ok 才查
+    // 出口 IP——失败时查出口只会再等一轮超时且结果无意义。
+    let mut result =
+      platform::test_account_proxy(&entry_url, &resolved, platform::ProbeProfile::Manual).await?;
+    if result.ok {
+      match platform::probe_proxy_exit_ip(&resolved).await {
+        Some((ip, loc)) => {
+          result.message = format!(
+            "{} · 出口 {ip}{}",
+            result.message,
+            loc.as_ref().map(|l| format!(" ({l})")).unwrap_or_default()
+          );
+          result.exit_ip = Some(ip);
+          result.exit_location = loc;
+        }
+        None => {
+          result.message = format!("{} · 出口 IP 获取超时", result.message);
+        }
+      }
     }
     Ok(result)
   }
@@ -9370,7 +9386,7 @@ impl SessionManager {
         match Self::resolve_account_effective_proxy(&store, acc) {
           Ok(Some(url)) => {
             let raw = platform::format_account_proxy(&url);
-            match platform::test_account_proxy(&entry_url, &raw).await {
+            match platform::test_account_proxy(&entry_url, &raw, platform::ProbeProfile::Health).await {
               Ok(r) => {
                 result.ok = r.ok;
                 result.latency_ms = Some(r.latency_ms);
@@ -16872,8 +16888,93 @@ impl SessionManager {
     }
   }
 
+  /// 文件名 percent 解码（%XX -> UTF-8）。只解 %，不把 + 当空格：
+  /// path segment 里的 + 是字面加号。query 参数经 query_pairs 已
+  /// 解码过，绝不能再走这里二次解码（%2520 会被吃成空格）。
+  #[cfg(desktop)]
+  fn percent_decode_filename(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+      if bytes[i] == b'%'
+        && i + 2 < bytes.len()
+        && bytes[i + 1].is_ascii_hexdigit()
+        && bytes[i + 2].is_ascii_hexdigit()
+      {
+        let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("0");
+        if let Ok(val) = u8::from_str_radix(hex, 16) {
+          out.push(val);
+          i += 3;
+          continue;
+        }
+      }
+      out.push(bytes[i]);
+      i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+  }
+
+  /// 从 query 里提取文件名：filename / download_name 参数，或
+  /// response-content-disposition / content-disposition 里的
+  /// filename* / filename（剥 RFC 5987 的 charset'' 前缀）。
+  /// name= 太通用（大量普通链接带 name）不用。query_pairs 已做
+  /// percent/+ 解码，这里拿到的是解码后文本，不再二次解码。
+  #[cfg(desktop)]
+  fn extract_filename_from_query(url: &Url) -> Option<String> {
+    let pairs: Vec<(String, String)> = url
+      .query_pairs()
+      .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+      .collect();
+    let usable = |v: &str| {
+      let v = v.trim().trim_matches('"').trim();
+      (!v.is_empty() && v != "." && v != "..").then(|| v.to_string())
+    };
+    for key in ["filename", "download_name"] {
+      if let Some(name) = pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| usable(v))
+      {
+        return Some(name);
+      }
+    }
+    for key in ["response-content-disposition", "content-disposition"] {
+      let Some((_, disposition)) = pairs.iter().find(|(k, _)| k == key) else {
+        continue;
+      };
+      let mut plain: Option<String> = None;
+      for part in disposition.split(';') {
+        let Some((k, v)) = part.split_once('=') else { continue };
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim().trim_matches('"').trim();
+        if k == "filename*" {
+          // UTF-8''%E6%8A%A5... 经 query_pairs 解码后是 UTF-8''报告...，
+          // 只剥 charset'' 前缀，不再解码。
+          let stripped = match v.split_once('\'') {
+            Some((_, rest)) => rest.split_once('\'').map(|(_, name)| name).unwrap_or(v),
+            None => v,
+          };
+          if let Some(name) = usable(stripped) {
+            return Some(name);
+          }
+        } else if k == "filename" && plain.is_none() {
+          plain = usable(v);
+        }
+      }
+      if plain.is_some() {
+        return plain;
+      }
+    }
+    None
+  }
+
+  /// 下载文件名优先级：webview 建议路径 -> query 文件名 ->
+  /// URL path 最后一段 -> "download"。
   #[cfg(desktop)]
   fn extract_download_filename(path: Option<&std::path::Path>, url: &Url) -> String {
+    // 建议路径是 webview 给的真实文件名，不解码（字面 %20 不能
+    // 被吃成空格）；只有 URL path segment 需要 percent 解码。
     if let Some(name) = path
       .and_then(|p| p.file_name())
       .and_then(|s| s.to_str())
@@ -16882,12 +16983,15 @@ impl SessionManager {
     {
       return name.to_string();
     }
+    if let Some(name) = Self::extract_filename_from_query(url) {
+      return name;
+    }
     url
       .path_segments()
       .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
-      .filter(|s| !s.is_empty())
-      .unwrap_or("下载文件")
-      .to_string()
+      .map(|s| Self::percent_decode_filename(s))
+      .filter(|s| !s.trim().is_empty())
+      .unwrap_or_else(|| "download".to_string())
   }
 
   #[cfg(desktop)]
@@ -16900,6 +17004,60 @@ impl SessionManager {
       } else {
         break;
       }
+    }
+  }
+
+  /// 保扩展名截断：字符上限 max_chars 与 200 字节上限双限
+  /// （中文名 120 字符有 360 字节，超 Windows/文件系统单段上限）。
+  /// 扩展名过长（>20 字符或带空格）不算扩展名，整体截断。
+  #[cfg(desktop)]
+  fn truncate_filename_preserving_ext(name: &str, max_chars: usize) -> String {
+    const MAX_BYTES: usize = 200;
+    if name.chars().count() <= max_chars && name.len() <= MAX_BYTES {
+      return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+      Some((stem, ext))
+        if !stem.trim().is_empty()
+          && !ext.is_empty()
+          && ext.chars().count() <= 20
+          && !ext.contains(char::is_whitespace) =>
+      {
+        (stem, Some(ext))
+      }
+      _ => (name, None),
+    };
+    let ext_part = ext.map(|e| format!(".{e}")).unwrap_or_default();
+    let stem_char_budget = max_chars.saturating_sub(ext_part.chars().count());
+    let stem_byte_budget = MAX_BYTES.saturating_sub(ext_part.len());
+    let mut out_stem = String::new();
+    for ch in stem.chars() {
+      if out_stem.chars().count() >= stem_char_budget
+        || out_stem.len() + ch.len_utf8() > stem_byte_budget
+      {
+        break;
+      }
+      out_stem.push(ch);
+    }
+    let out_stem = out_stem.trim_end_matches([' ', '.']);
+    let out_stem = if out_stem.is_empty() { "download" } else { out_stem };
+    format!("{out_stem}{ext_part}")
+  }
+
+  /// Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，带任何
+  /// 扩展名都保留）前缀下划线，否则 WebView2 落盘直接失败。
+  #[cfg(desktop)]
+  fn guard_windows_reserved_filename(name: &str) -> String {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+      || (upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && matches!(upper.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+      format!("_{name}")
+    } else {
+      name.to_string()
     }
   }
 
@@ -16918,10 +17076,9 @@ impl SessionManager {
       .collect();
     let trimmed = cleaned.trim_matches([' ', '.']);
     if trimmed.is_empty() {
-      "download".to_string()
-    } else {
-      trimmed.to_string()
+      return "download".to_string();
     }
+    Self::guard_windows_reserved_filename(&Self::truncate_filename_preserving_ext(trimmed, 120))
   }
 
   #[cfg(desktop)]
@@ -16950,8 +17107,18 @@ impl SessionManager {
       }
     };
 
+    // 动态上限：整条路径留出余量（230 总预算 - 目录 - 分隔与
+    // 重名后缀预留 12），夹在 32..=120 字符；二次截断后重查
+    // 保留名（截断可能把 stem 截成 CON 之类）。
+    let dir_len = target_dir.to_string_lossy().chars().count();
+    let max_chars = (230usize.saturating_sub(dir_len + 12)).clamp(32, 120);
     let raw_name = Self::extract_download_filename(Some(current_dest), url);
-    let safe_name = Self::sanitize_download_filename(&raw_name);
+    let safe_name = Self::guard_windows_reserved_filename(
+      &Self::truncate_filename_preserving_ext(
+        &Self::sanitize_download_filename(&raw_name),
+        max_chars,
+      ),
+    );
     let mut candidate = target_dir.join(&safe_name);
     if !candidate.exists() {
       return candidate;
@@ -16969,37 +17136,92 @@ impl SessionManager {
       .filter(|s| !s.is_empty());
 
     for idx in 1..=999u32 {
+      let suffix = format!(" ({idx})");
+      // 重名后缀也算进动态上限，先截 stem 再拼。
+      let stem_budget = max_chars
+        .saturating_sub(suffix.chars().count() + ext.map(|e| e.chars().count() + 1).unwrap_or(0))
+        .max(1);
+      let short_stem: String = stem.chars().take(stem_budget).collect();
+      let short_stem = short_stem.trim_end_matches([' ', '.']);
       let next_name = match ext {
-        Some(e) => format!("{stem} ({idx}).{e}"),
-        None => format!("{stem} ({idx})"),
+        Some(e) => format!("{short_stem}{suffix}.{e}"),
+        None => format!("{short_stem}{suffix}"),
       };
-      candidate = target_dir.join(next_name);
+      candidate = target_dir.join(Self::guard_windows_reserved_filename(&next_name));
       if !candidate.exists() {
         return candidate;
       }
     }
-    target_dir.join(format!("{stem}-{}", now_ms()))
+    target_dir.join(Self::guard_windows_reserved_filename(
+      &Self::truncate_filename_preserving_ext(&format!("{stem}-{}", now_ms()), max_chars),
+    ))
   }
 
-  // 明确下载信号（上游 v0.6.2）：签名/附件类 query。带这类信号的链接
-  // 不当外链用系统浏览器打开，而是放行给 webview 下载处理。
+  // 明确下载信号（上游 v0.6.2 起，v0.9.6 收紧）：签名/附件类
+  // query。带这类信号的链接不当外链用系统浏览器打开，而是放行
+  // 给 webview 下载处理。收紧点：只认 https（明文 http 的签名
+  // 可伪造，下载信号不成立）；download/dl 只认 1/true；裸
+  // attachment token 不算（普通页面参数里太常见），只认
+  // disposition 参数值里的 attachment。路由不变：无 hint 的
+  // 不可信链接仍外开，新窗口 hint 仍应用内（不做可信 host 门）。
   #[cfg(desktop)]
   fn has_explicit_download_hint(url: &Url) -> bool {
-    if !matches!(url.scheme(), "https" | "http") {
+    if url.scheme() != "https" {
       return false;
     }
-    if let Some(q) = url.query() {
-      let ql = q.to_ascii_lowercase();
-      if ql.contains("response-content-disposition=")
-        || ql.contains("content-disposition=")
-        || ql.contains("download=")
-        || ql.contains("filename=")
-        || ql.contains("attachment")
-        || ql.contains("dl=1")
-        || ql.contains("x-amz-signature=")
-        || ql.contains("x-goog-signature=")
-        || ql.contains("ossaccesskeyid=")
-      {
+    let pairs: Vec<(String, String)> = url
+      .query_pairs()
+      .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+      .collect();
+    let get = |key: &str| {
+      pairs
+        .iter()
+        .find(|(k, v)| k == key && !v.trim().is_empty())
+        .map(|(_, v)| v.as_str())
+    };
+    // 附件 disposition（值里带 attachment 或 filename）。
+    for key in ["response-content-disposition", "content-disposition"] {
+      if let Some(v) = get(key) {
+        let vl = v.to_ascii_lowercase();
+        if vl.contains("attachment") || vl.contains("filename") {
+          return true;
+        }
+      }
+    }
+    // 显式下载开关只认 1/true。
+    for key in ["download", "dl"] {
+      if let Some(v) = get(key) {
+        if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true") {
+          return true;
+        }
+      }
+    }
+    // 显式文件名参数。
+    if get("filename").is_some() || get("download_name").is_some() {
+      return true;
+    }
+    // 对象存储/CDN 签名：带签名的链接基本都是临时下载地址。
+    // signature 单独太通用，只认 policy+signature 组合
+    // （CloudFront）；key-pair-id/auth_key 本身即签名体系标记。
+    for key in [
+      "x-amz-signature",
+      "x-goog-signature",
+      "x-tos-signature",
+      "q-signature",
+      "key-pair-id",
+      "auth_key",
+      "ossaccesskeyid",
+    ] {
+      if get(key).is_some() {
+        return true;
+      }
+    }
+    if get("policy").is_some() && get("signature").is_some() {
+      return true;
+    }
+    // 签名时强制视频内容类型（Gemini 等生成的视频下载链接）。
+    if let Some(v) = get("response-content-type") {
+      if v.trim().to_ascii_lowercase().starts_with("video") {
         return true;
       }
     }
@@ -17008,18 +17230,22 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn is_probable_download_url(url: &Url) -> bool {
-    if !matches!(url.scheme(), "https" | "http") {
+    if url.scheme() != "https" {
       return false;
     }
     if Self::has_explicit_download_hint(url) {
       return true;
     }
     let path_low = url.path().to_ascii_lowercase();
+    // 扩展名表按上游收紧：删代码/配置类（js/ts/py/xml/yaml/svg，
+    // 浏览器直接渲染、当下载会误拦页面资源）；保留 md/txt/json
+    // ——Boss 的报告文件常用这三类，删了会把报告链接甩去外开，
+    // 这是与上游的明确取舍差异。
     [
-      ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".mp4", ".webm", ".mov", ".mp3", ".wav",
-      ".pdf", ".zip", ".tar", ".gz", ".7z", ".rar", ".csv", ".tsv", ".json", ".md", ".txt", ".docx",
-      ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".py", ".js", ".ts", ".xml", ".yaml",
-      ".yml", ".apk", ".dmg", ".exe", ".msi", ".deb", ".epub",
+      ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".mov", ".mp3", ".wav",
+      ".flac", ".ogg", ".m4a", ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".zst", ".7z",
+      ".rar", ".csv", ".tsv", ".json", ".md", ".txt", ".docx", ".doc", ".xlsx", ".xls",
+      ".pptx", ".ppt", ".apk", ".dmg", ".exe", ".msi", ".deb", ".iso", ".epub",
     ]
     .iter()
     .any(|ext| path_low.ends_with(ext))
@@ -22289,6 +22515,7 @@ impl SessionManager {
       (Self::snapshot_from_locked(&locked), next_name, was_active)
     };
 
+    self.cancel_group_muse_watchers_for_group(&group_id);
     if is_group_view {
       Self::set_group_window_title(app, next_title.as_deref());
     }
@@ -22546,6 +22773,7 @@ impl SessionManager {
     locked
       .group_context_synced
       .retain(|(gid, _), _| gid != &group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     Ok(Self::snapshot_from_locked(&locked))
   }
 
@@ -22599,6 +22827,7 @@ impl SessionManager {
     locked
       .group_channel_last_account
       .retain(|(gid, _), _| gid != &group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     Ok(Self::snapshot_from_locked(&locked))
   }
 
@@ -22976,6 +23205,264 @@ impl SessionManager {
     self.group_stop_version(group_id) != captured
   }
 
+  fn cancel_group_muse_watcher(&self, uuid: &str, group_id: &str) {
+    if let Ok(mut map) = self.group_muse_watchers.lock() {
+      if let Some((_, tx)) = map.remove(&(uuid.to_string(), group_id.to_string())) {
+        let _ = tx.send(true);
+      }
+    }
+  }
+
+  fn cancel_group_muse_watchers_for_group(&self, group_id: &str) {
+    if let Ok(mut map) = self.group_muse_watchers.lock() {
+      let keys: Vec<(String, String)> = map
+        .keys()
+        .filter(|(_, gid)| gid == group_id)
+        .cloned()
+        .collect();
+      for key in keys {
+        if let Some((_, tx)) = map.remove(&key) {
+          let _ = tx.send(true);
+        }
+      }
+    }
+  }
+
+  /// watcher 写回 Completed：update_group_message_state 语义
+  /// （手动停止守卫、变更才打戳、落盘+快照）+ 清
+  /// pending_approval + 媒体整表替换不缩水。返回 false =
+  /// 气泡已不在/已被手动停止/状态已不归 watcher 管，调用方
+  /// 应取消 watcher。
+  #[allow(clippy::too_many_arguments)]
+  async fn apply_group_muse_followup_completed(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    member_key: &AccountKey,
+    text: String,
+    media: Vec<GroupMediaAttachment>,
+  ) -> bool {
+    let media = crate::storage::sanitize_group_media(media);
+    let snap_opt = {
+      let mut locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
+        return false;
+      };
+      let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
+        return false;
+      };
+      if m.role != "assistant" || m.sender.as_ref() != Some(member_key) {
+        return false;
+      }
+      if m.status == GroupReplyStatus::Error && m.error.as_deref() == Some("已手动停止接力") {
+        return false;
+      }
+      // 只写 Done/WaitingApproval 气泡：重试/新回合已接管
+      // （Queued/Sending/Streaming）或已定版 Error 时不插手。
+      if !matches!(
+        m.status,
+        GroupReplyStatus::Done | GroupReplyStatus::WaitingApproval
+      ) {
+        return false;
+      }
+      let mut changed = m.status != GroupReplyStatus::Done
+        || m.error.is_some()
+        || m.pending_approval.is_some()
+        || m.stage_label.is_some();
+      m.status = GroupReplyStatus::Done;
+      m.error = None;
+      m.pending_approval = None;
+      m.stage_label = None;
+      if !text.trim().is_empty() && m.content != text {
+        m.content = text;
+        changed = true;
+      }
+      // 媒体整表替换加不缩水守卫：历史候选比气泡现有少时
+      // 保留现有（定版媒体可能含历史里没有的链接）。
+      if !media.is_empty() && media.len() >= m.media.len() && m.media != media {
+        m.media = media;
+        changed = true;
+      }
+      if !changed {
+        return true;
+      }
+      m.updated_at_ms = now_ms();
+      crate::storage::enforce_group_media_budget(&mut locked.store.group_chats);
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      Some(Self::snapshot_from_locked(&locked))
+    };
+    if let Some(snap) = snap_opt {
+      self.emit_snapshot(app, &snap);
+    }
+    true
+  }
+
+  /// watcher 写回 NeedsApproval：置 WaitingApproval + 待审批，
+  /// 正文有更新顺带写（不缩水由协议层保证）。
+  async fn apply_group_muse_followup_approval(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    member_key: &AccountKey,
+    approval: DirectApprovalRequest,
+    partial_text: String,
+  ) -> bool {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
+        return false;
+      };
+      let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
+        return false;
+      };
+      if m.role != "assistant" || m.sender.as_ref() != Some(member_key) {
+        return false;
+      }
+      if m.status == GroupReplyStatus::Error && m.error.as_deref() == Some("已手动停止接力") {
+        return false;
+      }
+      if !matches!(
+        m.status,
+        GroupReplyStatus::Done | GroupReplyStatus::WaitingApproval
+      ) {
+        return false;
+      }
+      if !partial_text.trim().is_empty() && m.content != partial_text {
+        m.content = partial_text;
+      }
+      m.pending_approval = Some(approval);
+      m.status = GroupReplyStatus::WaitingApproval;
+      m.error = None;
+      m.updated_at_ms = now_ms();
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    true
+  }
+
+  /// 群 Muse 回合 Done 后挂 followup watcher。choice card
+  /// （选项块/等用户选择）不挂——用户还没选，旧轮不该被当
+  /// 异步完成写回。承诺异步或提及媒体且当前无媒体挂 720s，
+  /// 否则 180s。同 (uuid, 群) 旧 watcher 被顶掉。
+  #[allow(clippy::too_many_arguments)]
+  fn spawn_group_muse_followup_watcher(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    member_key: &AccountKey,
+    session_id: String,
+    proxy_url: Option<Url>,
+    cookie_header: String,
+    initial_text: String,
+    initial_media_count: usize,
+  ) {
+    if crate::protocol_muse::muse_text_asks_user_choice(&initial_text) {
+      return;
+    }
+    let wants_async = crate::protocol_muse::muse_text_promises_async_media(&initial_text)
+      || (initial_media_count == 0
+        && crate::protocol_muse::muse_text_mentions_media_kind(&initial_text));
+    let generation = Uuid::new_v4().hyphenated().to_string();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    {
+      let Ok(mut map) = self.group_muse_watchers.lock() else {
+        return;
+      };
+      if let Some((_, old_tx)) = map.insert(
+        (member_key.uuid.clone(), group_id.to_string()),
+        (generation.clone(), cancel_tx),
+      ) {
+        let _ = old_tx.send(true);
+      }
+    }
+    let (event_tx, mut event_rx) =
+      tokio::sync::mpsc::unbounded_channel::<crate::protocol_muse::MuseFollowupEvent>();
+    // 事件消费：写回原气泡；气泡已不归 watcher 管时取消它。
+    {
+      let mgr = Arc::clone(self);
+      let app_handle = app.clone();
+      let gid = group_id.to_string();
+      let mid = msg_id.to_string();
+      let member = member_key.clone();
+      let gen = generation.clone();
+      tauri::async_runtime::spawn(async move {
+        while let Some(event) = event_rx.recv().await {
+          let alive = match event {
+            crate::protocol_muse::MuseFollowupEvent::Completed { text, media } => {
+              mgr
+                .apply_group_muse_followup_completed(
+                  &app_handle,
+                  &gid,
+                  &mid,
+                  &member,
+                  text,
+                  media,
+                )
+                .await
+            }
+            crate::protocol_muse::MuseFollowupEvent::NeedsApproval {
+              approval,
+              partial_text,
+            } => {
+              mgr
+                .apply_group_muse_followup_approval(
+                  &app_handle,
+                  &gid,
+                  &mid,
+                  &member,
+                  approval,
+                  partial_text,
+                )
+                .await
+            }
+          };
+          if !alive {
+            // 只取消自己这一代，别误杀顶掉它的新 watcher。
+            if let Ok(mut map) = mgr.group_muse_watchers.lock() {
+              let key = (member.uuid.clone(), gid.clone());
+              if map.get(&key).is_some_and(|(g, _)| g == &gen) {
+                if let Some((_, tx)) = map.remove(&key) {
+                  let _ = tx.send(true);
+                }
+              }
+            }
+            break;
+          }
+        }
+      });
+    }
+    // watcher 本体：不持账号协议锁，只读轮询。
+    {
+      let mgr = Arc::clone(self);
+      let gid = group_id.to_string();
+      let uuid = member_key.uuid.clone();
+      tauri::async_runtime::spawn(async move {
+        crate::protocol_muse::run_muse_session_followup_watcher(
+          proxy_url,
+          cookie_header,
+          session_id,
+          initial_text,
+          initial_media_count,
+          wants_async,
+          cancel_rx,
+          event_tx,
+        )
+        .await;
+        // 自然结束清注册表（仍是自己这一代才清）。
+        if let Ok(mut map) = mgr.group_muse_watchers.lock() {
+          let key = (uuid, gid);
+          if map.get(&key).is_some_and(|(g, _)| g == &generation) {
+            map.remove(&key);
+          }
+        }
+      });
+    }
+  }
+
   /// 手动停止群聊接力：版本 +1 使旧链在下一检查点结束；活跃状态的
   /// assistant 消息定版为 Error「已手动停止接力」并清 pending_approval。
   /// 不中断在途请求、不重发；停止后新发的消息捕获新版本不受影响。
@@ -22992,6 +23479,7 @@ impl SessionManager {
       let v = versions.entry(group_id.clone()).or_insert(0);
       *v = v.wrapping_add(1);
     }
+    self.cancel_group_muse_watchers_for_group(&group_id);
     let snap = {
       let mut locked = self.inner.lock().await;
       let g_idx = locked
@@ -25376,6 +25864,11 @@ impl SessionManager {
       }
     });
 
+    // 下次 Muse 群发送前取消上一轮 followup watcher：
+    // 新回合接管该账号在该群的会话，旧 watcher 再写回会串轮。
+    if member_key.provider_id.is_muse() {
+      self.cancel_group_muse_watcher(&member_key.uuid, group_id);
+    }
     let initial_outcome = if member_key.provider_id.is_gemini() {
       let profile_dir = app_data_dir.join("profiles").join(&member_key.uuid);
       crate::protocol_gemini::send_and_stream_reply(
@@ -25461,6 +25954,20 @@ impl SessionManager {
             (0, fingerprint),
           );
         }
+        let muse_followup_session_id = if member_key.provider_id.is_muse() {
+          reply
+            .thread_url
+            .as_deref()
+            .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+            .or_else(|| {
+              bound_thread_url
+                .as_deref()
+                .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+            })
+        } else {
+          None
+        };
+        let muse_followup_media_count = reply.media.len();
         if let Some(new_thread_url) = reply.thread_url {
           self
             .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
@@ -25488,6 +25995,22 @@ impl SessionManager {
             true,
           )
           .await;
+        // Done 后挂异步媒体 followup watcher（choice card
+        // 在 spawn 内跳过）；无专属会话号不挂，绝不拿主聊
+        // history 写回群气泡。
+        if let Some(session_id) = muse_followup_session_id {
+          self.spawn_group_muse_followup_watcher(
+            app,
+            group_id,
+            msg_id,
+            member_key,
+            session_id,
+            proxy_url.clone(),
+            cookie_header.clone(),
+            reply.text.clone(),
+            muse_followup_media_count,
+          );
+        }
         Some(GroupMemberTurnOutcome::Reply(reply.text))
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
@@ -27331,6 +27854,152 @@ mod tests {
     acc.auth_state = AuthState::Authenticated;
     acc.gemini_web_experiment = Some(false);
     assert!(SessionManager::uses_native_direct_stage(&acc));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn download_filename_truncate_and_reserved_guard() {
+    // 120 字符上限保扩展名。
+    let long = format!("{}.pdf", "a".repeat(200));
+    let out = SessionManager::truncate_filename_preserving_ext(&long, 120);
+    assert_eq!(out.chars().count(), 120);
+    assert!(out.ends_with(".pdf"));
+    // 200 字节上限：中文名字符数没超也要截。
+    let cn = format!("{}.md", "报".repeat(100));
+    let out = SessionManager::truncate_filename_preserving_ext(&cn, 120);
+    assert!(out.len() <= 200, "{} bytes", out.len());
+    assert!(out.ends_with(".md"));
+    // 动态小上限同样保扩展名。
+    let out = SessionManager::truncate_filename_preserving_ext(&long, 32);
+    assert_eq!(out.chars().count(), 32);
+    assert!(out.ends_with(".pdf"));
+    // 短名不动；无扩展名整体截。
+    assert_eq!(
+      SessionManager::truncate_filename_preserving_ext("报告.pdf", 120),
+      "报告.pdf"
+    );
+    assert_eq!(
+      SessionManager::truncate_filename_preserving_ext(&"b".repeat(50), 10),
+      "b".repeat(10)
+    );
+
+    // Windows 保留名带扩展名也拦，大小写不敏感；近似名不拦。
+    for name in ["CON", "con.txt", "PRN.pdf", "AUX", "nul.md", "COM1.txt", "lpt9"] {
+      assert_eq!(
+        SessionManager::guard_windows_reserved_filename(name),
+        format!("_{name}"),
+        "{name}"
+      );
+    }
+    for name in ["CONSOLE.txt", "COM0.txt", "COM10.txt", "report.pdf"] {
+      assert_eq!(SessionManager::guard_windows_reserved_filename(name), name);
+    }
+    // sanitize 一并处理非法字符、保留名与超长。
+    assert_eq!(SessionManager::sanitize_download_filename("CON.txt"), "_CON.txt");
+    assert_eq!(
+      SessionManager::sanitize_download_filename("a/b:c*.pdf"),
+      "a_b_c_.pdf"
+    );
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn download_filename_query_extraction_and_priority() {
+    let url = |s: &str| Url::parse(s).unwrap();
+    // filename / download_name 参数；name= 不用。
+    assert_eq!(
+      SessionManager::extract_filename_from_query(&url(
+        "https://cdn.example.com/dl?id=1&filename=report%20final.pdf"
+      ))
+      .as_deref(),
+      Some("report final.pdf")
+    );
+    assert_eq!(
+      SessionManager::extract_filename_from_query(&url(
+        "https://cdn.example.com/dl?download_name=video.mp4"
+      ))
+      .as_deref(),
+      Some("video.mp4")
+    );
+    assert!(SessionManager::extract_filename_from_query(&url(
+      "https://cdn.example.com/dl?name=report.pdf"
+    ))
+    .is_none());
+    // disposition 里的 filename*（剥 UTF-8''）优先于 filename。
+    assert_eq!(
+      SessionManager::extract_filename_from_query(&url(
+        "https://cdn.example.com/dl?response-content-disposition=attachment%3B%20filename%3D%22fallback.pdf%22%3B%20filename*%3DUTF-8%27%27%E6%8A%A5%E5%91%8A.pdf"
+      ))
+      .as_deref(),
+      Some("报告.pdf")
+    );
+    assert_eq!(
+      SessionManager::extract_filename_from_query(&url(
+        "https://cdn.example.com/dl?content-disposition=attachment%3B%20filename%3D%22a%20b.zip%22"
+      ))
+      .as_deref(),
+      Some("a b.zip")
+    );
+    // query_pairs 已解码，不二次解码：%2520 是字面 %20。
+    assert_eq!(
+      SessionManager::extract_filename_from_query(&url(
+        "https://cdn.example.com/dl?filename=a%2520b.pdf"
+      ))
+      .as_deref(),
+      Some("a%20b.pdf")
+    );
+
+    // 优先级：建议路径 > query > path segment > download。
+    let u = url("https://cdn.example.com/files/seg%20name.pdf?filename=query.pdf");
+    assert_eq!(
+      SessionManager::extract_download_filename(
+        Some(std::path::Path::new("Downloads").join("suggested.pdf").as_path()),
+        &u
+      ),
+      "suggested.pdf"
+    );
+    assert_eq!(SessionManager::extract_download_filename(None, &u), "query.pdf");
+    let u2 = url("https://cdn.example.com/files/seg%20name.pdf");
+    assert_eq!(SessionManager::extract_download_filename(None, &u2), "seg name.pdf");
+    let u3 = url("https://cdn.example.com/");
+    assert_eq!(SessionManager::extract_download_filename(None, &u3), "download");
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn download_hint_tightening() {
+    let hint = |s: &str| SessionManager::has_explicit_download_hint(&Url::parse(s).unwrap());
+    let probable =
+      |s: &str| SessionManager::is_probable_download_url(&Url::parse(s).unwrap());
+    // https-only：http 签名/扩展名都不算。
+    assert!(!hint("http://cdn.example.com/f?x-amz-signature=abc"));
+    assert!(!probable("http://cdn.example.com/report.pdf"));
+    // download 只认 1/true，裸 attachment 不算。
+    assert!(hint("https://cdn.example.com/f?download=1"));
+    assert!(hint("https://cdn.example.com/f?download=true"));
+    assert!(!hint("https://cdn.example.com/f?download=0"));
+    assert!(!hint("https://cdn.example.com/f?attachment=1"));
+    assert!(!hint("https://example.com/page?ref=attachment"));
+    assert!(hint(
+      "https://cdn.example.com/f?response-content-disposition=attachment"
+    ));
+    // 签名类。
+    assert!(hint("https://cdn.example.com/f?x-tos-signature=abc"));
+    assert!(hint("https://cdn.example.com/f?q-signature=abc"));
+    assert!(hint("https://cdn.example.com/f?Key-Pair-Id=abc"));
+    assert!(hint("https://cdn.example.com/f?auth_key=123-0-0-abc"));
+    assert!(hint("https://cdn.example.com/f?Policy=abc&Signature=def"));
+    assert!(!hint("https://cdn.example.com/f?Signature=def"));
+    assert!(hint(
+      "https://cdn.example.com/f?response-content-type=video%2Fmp4"
+    ));
+    // 扩展名：md/txt/json 保留，代码类删除。
+    assert!(probable("https://cdn.example.com/report.md"));
+    assert!(probable("https://cdn.example.com/report.txt"));
+    assert!(probable("https://cdn.example.com/data.json"));
+    assert!(!probable("https://cdn.example.com/app.js"));
+    assert!(!probable("https://cdn.example.com/icon.svg"));
+    assert!(!probable("https://example.com/page"));
   }
 
   #[test]

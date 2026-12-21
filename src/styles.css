@@ -3715,6 +3715,42 @@ body,
   margin: 3px 0;
 }
 
+/* Muse widget 选项块：可点选项按钮，填入输入框待确认发送。 */
+.muse-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+
+.muse-choice-btn {
+  appearance: none;
+  border: 1px solid var(--primary);
+  background: transparent;
+  color: var(--primary);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 13px;
+  line-height: 1.35;
+  cursor: pointer;
+  max-width: 100%;
+  word-break: break-word;
+  text-align: left;
+}
+
+.muse-choice-btn:hover {
+  background: rgba(0, 100, 224, 0.08);
+}
+
+.muse-choice-btn:active {
+  background: rgba(0, 100, 224, 0.16);
+}
+
+.group-bubble.user .muse-choice-btn {
+  border-color: rgba(255, 255, 255, 0.85);
+  color: #ffffff;
+}
+
 .md-quote {
   margin: 6px 0 8px;
   padding: 4px 10px;

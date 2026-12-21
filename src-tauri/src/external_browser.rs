@@ -26,6 +26,7 @@
 use crate::platform::ImportedCookieSpec;
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 // 注意：故意不 derive Debug——里面有 Cookie 值，不给任何 {:?} 误打日志的机会。
@@ -56,13 +57,24 @@ fn already_running_outcome(browser_name: &str) -> LaunchOutcome {
 
 /// 账号代理白名单：命中（apex 或任意子域）走账号代理，其余交系统代理/直连。
 ///
-/// 前一段与 providers.rs 的 Muse allowed_hosts 同源，另加 facebook.net
-/// （Meta 静态/图床旧域）和 metaaivm.com——后者不在 providers 表里，但
-/// protocol_muse.rs 证实 Muse 的 VM 网关就在 *.metaaivm.com（hatch.、
-/// 区域子域），网页端连 VM 也走它；漏了它 Muse 页面的 VM 连接会直连，
-/// fail-closed 就破了。官方扩展的后端大概率也在 muse.ai / Meta 域内，
-/// 但这一点没有真机抓包验证过——如果扩展连不上，先查它到底请求了哪个域，
-/// 再往这里加，不要凭猜扩大名单。whatsapp.net 之类用不上，不加。
+/// 前一段与 providers.rs 的 Muse allowed_hosts 同源（含备用域 museai.com，
+/// 它曾只进 allowed_hosts、漏进这里——导航/Cookie 放行了却走系统代理，
+/// 出口与 muse.ai 不一致），另加 facebook.net（Meta 静态/图床旧域）和
+/// metaaivm.com——后者不在 providers 表里，但 protocol_muse.rs 证实 Muse
+/// 的 VM 网关就在 *.metaaivm.com（hatch.、区域子域），网页端连 VM 也走它；
+/// 漏了它 Muse 页面的 VM 连接会直连，fail-closed 就破了。官方扩展的后端
+/// 大概率也在 muse.ai / Meta 域内，但这一点没有真机抓包验证过——如果扩展
+/// 连不上，先查它到底请求了哪个域，再往这里加，不要凭猜扩大名单。
+///
+/// Meta 关联产品域（whatsapp / messenger / threads / oculus 等）是
+/// accountscenter 修复（2026-12-21）补的：accountscenter.meta.com 本身早被
+/// meta.com 覆盖，但账户中心页要连 WhatsApp / Messenger / Threads /
+/// Horizon(Quest) 等关联账号的域，漏了它们就落到 CVR 系统代理、与
+/// meta.com 不是同一个出口 IP，Meta 侧身份校验对不上，页面一直转圈加载
+/// 不出（叠号内页全走账号代理所以正常）。收录只限 Meta 自有产品域，
+/// 目的是让整条 Meta 身份链同出口；google / taobao / 国内站绝不收录，
+/// 照旧交 CVR 规则。注意 PAC 是启动时写死的：已在运行的外部浏览器不会
+/// 拾取新名单，必须完全关闭后重开才生效。
 ///
 /// 后一段是 Chrome 商店必需域，留在账号白名单保底：有 CVR 时商店走账号
 /// 节点也无妨，无系统代理降级直连时仍能装官方扩展。Google 搜索等其余站
@@ -79,6 +91,7 @@ fn already_running_outcome(browser_name: &str) -> LaunchOutcome {
 ///   或扩展走 Google 登录要用
 const PROXY_DOMAINS: &[&str] = &[
   "muse.ai",
+  "museai.com",
   "metaaivm.com",
   "meta.com",
   "meta.ai",
@@ -92,6 +105,16 @@ const PROXY_DOMAINS: &[&str] = &[
   "instagram.com",
   "cdninstagram.com",
   "fb.com",
+  // Meta 关联产品域：accountscenter 关联账号（WhatsApp / Messenger /
+  // Threads / Horizon-Quest）依赖，须与 meta.com 同出口，见上方说明。
+  "whatsapp.com",
+  "whatsapp.net",
+  "messenger.com",
+  "threads.net",
+  "threads.com",
+  "oculus.com",
+  "oculuscdn.com",
+  "metaquest.com",
   "appleid.apple.com",
   "idmsa.apple.com",
   "chromewebstore.google.com",
@@ -404,9 +427,46 @@ fn dedupe_cookies(cookies: Vec<ImportedCookieSpec>) -> Vec<ImportedCookieSpec> {
   out
 }
 
-fn is_muse_cookie_domain(domain: &str) -> bool {
+/// 注入后必须读回确认的登录态域：Muse 本体（含备用域 museai.com）+
+/// Meta / Facebook 登录态。accountscenter 靠 meta.com / facebook.com 的
+/// 登录 Cookie 认人，这两域的 Cookie 若被 Chrome 静默拒收，页面只会
+/// 转圈/跳登录且无从排查（2026-12-21），所以有就必须验、失败就报错。
+/// 「有则必验、无则不拦」：判定只针对注入集合里实际存在的 Cookie，
+/// 纯 Muse 账号没有 facebook/meta 登录态时集合里就没有这两域的条目，
+/// 不会因此打不开外部浏览器。其余域（instagram 等）被拒不拦。
+const VERIFIED_COOKIE_DOMAINS: &[&str] =
+  &["muse.ai", "museai.com", "meta.com", "facebook.com"];
+
+fn cookie_domain_matches(domain: &str, apex: &str) -> bool {
   let host = normalize_host(domain.trim_start_matches('.'));
-  host == "muse.ai" || host.ends_with(".muse.ai")
+  host == apex
+    || host
+      .strip_suffix(apex)
+      .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn is_verified_cookie_domain(domain: &str) -> bool {
+  VERIFIED_COOKIE_DOMAINS
+    .iter()
+    .any(|apex| cookie_domain_matches(domain, apex))
+}
+
+/// 读回自检：只统计 VERIFIED_COOKIE_DOMAINS 内未确认的条目，按域计数
+/// （错误信息只报域和数量，绝不带 Cookie 名/值）。返回空 = 自检通过，
+/// 包括「集合里压根没有 meta/facebook Cookie」的纯 Muse 账号。
+fn cookie_verification_failures(
+  cookies: &[ImportedCookieSpec],
+  readback: &[Value],
+) -> BTreeMap<String, usize> {
+  let mut failures: BTreeMap<String, usize> = BTreeMap::new();
+  for spec in cookies {
+    if is_verified_cookie_domain(&spec.domain) && !cookie_readback_confirmed(spec, readback) {
+      *failures
+        .entry(spec.domain.to_ascii_lowercase())
+        .or_insert(0) += 1;
+    }
+  }
+  failures
 }
 
 /// 在 Storage.getCookies 读回结果里找 name+domain+path 相同的一条并逐字段
@@ -469,7 +529,7 @@ pub async fn launch(_request: LaunchRequest) -> Result<LaunchOutcome, String> {
 mod imp {
   use super::*;
   use futures_util::{SinkExt, StreamExt};
-  use std::collections::{BTreeMap, HashMap, HashSet};
+  use std::collections::{HashMap, HashSet};
   use std::os::windows::process::CommandExt;
   use std::process::{Child, Command, Stdio};
   use std::sync::{Mutex, OnceLock};
@@ -872,24 +932,20 @@ mod imp {
       .cloned()
       .unwrap_or_default();
 
-    let mut muse_failures: BTreeMap<String, usize> = BTreeMap::new();
-    for spec in &cookies {
-      // 非 Muse 域被拒不影响 Muse 登录，静默跳过；Muse 域必须全确认。
-      if !cookie_readback_confirmed(spec, &readback) && is_muse_cookie_domain(&spec.domain) {
-        *muse_failures
-          .entry(spec.domain.to_ascii_lowercase())
-          .or_insert(0) += 1;
-      }
-    }
-    if !muse_failures.is_empty() {
-      // Muse 的 Cookie 没注全就开浏览器只会看到登录页，还可能让用户在错误
-      // 状态下操作；宁可整次失败（调用方杀进程）。只报域和数量。
-      let detail = muse_failures
+    // 登录态域（muse/museai/meta/facebook）有则必验：没注全就开浏览器
+    // 只会看到登录页或 accountscenter 转圈，还可能让用户在错误状态下
+    // 操作；宁可整次失败（调用方杀进程）。纯 Muse 账号没有 meta/
+    // facebook 条目，不受影响。只报域和数量。
+    let failures = cookie_verification_failures(&cookies, &readback);
+    if !failures.is_empty() {
+      let detail = failures
         .iter()
         .map(|(domain, n)| format!("{domain}×{n}"))
         .collect::<Vec<_>>()
         .join("、");
-      return Err(format!("Muse Cookie 注入自检失败（{detail}），已关闭外部浏览器"));
+      return Err(format!(
+        "登录 Cookie 注入自检失败（{detail}），已关闭外部浏览器"
+      ));
     }
 
     // 注入确认后才导航。先记下旧 about:blank 页，开 Muse 后尽量关掉。
@@ -1036,10 +1092,25 @@ mod tests {
   #[test]
   fn proxy_whitelist_routing() {
     assert!(host_goes_proxy("muse.ai"));
+    assert!(host_goes_proxy("museai.com"));
+    assert!(host_goes_proxy("www.museai.com"));
     assert!(host_goes_proxy("hatch.metaaivm.com"));
     assert!(host_goes_proxy("www.muse.ai"));
     assert!(host_goes_proxy("MUSE.AI."));
     assert!(host_goes_proxy("static.xx.fbcdn.net"));
+    // accountscenter 本体与 Meta 关联产品依赖域必须与 meta.com 同出口。
+    assert!(host_goes_proxy("accountscenter.meta.com"));
+    assert!(host_goes_proxy("accountscenter.facebook.com"));
+    assert!(host_goes_proxy("accountscenter.instagram.com"));
+    assert!(host_goes_proxy("www.whatsapp.com"));
+    assert!(host_goes_proxy("web.whatsapp.com"));
+    assert!(host_goes_proxy("static.whatsapp.net"));
+    assert!(host_goes_proxy("www.messenger.com"));
+    assert!(host_goes_proxy("www.threads.net"));
+    assert!(host_goes_proxy("www.threads.com"));
+    assert!(host_goes_proxy("secure.oculus.com"));
+    assert!(host_goes_proxy("scontent.oculuscdn.com"));
+    assert!(host_goes_proxy("www.metaquest.com"));
     assert!(host_goes_proxy("chromewebstore.google.com"));
     assert!(host_goes_proxy("clients2.google.com"));
     assert!(host_goes_proxy("update.googleapis.com"));
@@ -1058,6 +1129,10 @@ mod tests {
     // 后缀伪装不算命中。
     assert!(!host_goes_proxy("fakemuse.ai"));
     assert!(!host_goes_proxy("muse.ai.evil.com"));
+    assert!(!host_goes_proxy("fakewhatsapp.com"));
+    assert!(!host_goes_proxy("whatsapp.com.evil.com"));
+    assert!(!host_goes_proxy("threads.net.evil.com"));
+    assert!(!host_goes_proxy("fakemeta.com"));
     assert!(!host_goes_proxy("localhost"));
     assert!(!host_goes_proxy("127.0.0.1"));
   }
@@ -1071,6 +1146,11 @@ mod tests {
     assert!(!script.contains("; DIRECT"));
     assert!(script.contains("return \"DIRECT\";"));
     assert!(script.contains("\"muse.ai\""));
+    assert!(script.contains("\"museai.com\""));
+    assert!(script.contains("\"whatsapp.net\""));
+    assert!(script.contains("\"messenger.com\""));
+    assert!(script.contains("\"threads.net\""));
+    assert!(script.contains("\"oculuscdn.com\""));
     assert!(!script.contains("taobao"));
     assert!(!script.contains("dnsResolve"));
 
@@ -1183,10 +1263,63 @@ mod tests {
     assert!(!cookie_readback_confirmed(&s, &[wrong_same_site]));
 
     assert!(!cookie_readback_confirmed(&s, &[]));
-    assert!(is_muse_cookie_domain(".muse.ai"));
-    assert!(is_muse_cookie_domain("www.muse.ai"));
-    assert!(!is_muse_cookie_domain(".facebook.com"));
-    assert!(!is_muse_cookie_domain("fakemuse.ai"));
+    assert!(is_verified_cookie_domain(".muse.ai"));
+    assert!(is_verified_cookie_domain("www.muse.ai"));
+    assert!(is_verified_cookie_domain(".museai.com"));
+    assert!(is_verified_cookie_domain(".meta.com"));
+    assert!(is_verified_cookie_domain("accountscenter.meta.com"));
+    assert!(is_verified_cookie_domain(".facebook.com"));
+    assert!(is_verified_cookie_domain("www.facebook.com"));
+    assert!(!is_verified_cookie_domain(".instagram.com"));
+    assert!(!is_verified_cookie_domain("fakemuse.ai"));
+    assert!(!is_verified_cookie_domain("meta.com.evil.com"));
+    assert!(!is_verified_cookie_domain("fakefacebook.com"));
+  }
+
+  fn readback_for(spec: &ImportedCookieSpec) -> Value {
+    json!({
+      "name": spec.name, "value": spec.value, "domain": spec.domain,
+      "path": effective_cookie_path(spec), "secure": spec.secure,
+      "httpOnly": spec.http_only, "session": spec.max_age_secs.is_none()
+    })
+  }
+
+  #[test]
+  fn cookie_verification_scope() {
+    let muse = spec(".muse.ai");
+    // 纯 Muse 账号：没有 meta/facebook 条目，自检只验 Muse，不拦。
+    assert!(cookie_verification_failures(&[muse.clone()], &[readback_for(&muse)]).is_empty());
+
+    // 有 facebook/meta 登录态且读回确认：通过。
+    let fb = spec(".facebook.com");
+    let meta = spec(".meta.com");
+    let cookies = vec![muse.clone(), fb.clone(), meta.clone()];
+    let readback = vec![
+      readback_for(&muse),
+      readback_for(&fb),
+      readback_for(&meta),
+    ];
+    assert!(cookie_verification_failures(&cookies, &readback).is_empty());
+
+    // 有 facebook 登录态但注入被拒（读回缺失）：报错而非静默，按域计数。
+    let failures = cookie_verification_failures(&cookies, &[readback_for(&muse)]);
+    assert_eq!(failures.get(".facebook.com"), Some(&1));
+    assert_eq!(failures.get(".meta.com"), Some(&1));
+    assert_eq!(failures.len(), 2);
+
+    // meta Cookie 读回值对不上同样算失败；museai.com 备用域也必验。
+    let mut wrong_meta = readback_for(&meta);
+    wrong_meta["value"] = json!("other");
+    let failures = cookie_verification_failures(&[meta.clone()], &[wrong_meta]);
+    assert_eq!(failures.get(".meta.com"), Some(&1));
+    let museai = spec(".museai.com");
+    let failures = cookie_verification_failures(&[museai], &[]);
+    assert_eq!(failures.get(".museai.com"), Some(&1));
+
+    // 非登录态域被拒不拦（instagram / 任意站）。
+    let ig = spec(".instagram.com");
+    let other = spec("example.com");
+    assert!(cookie_verification_failures(&[ig, other], &[]).is_empty());
   }
 
   #[test]

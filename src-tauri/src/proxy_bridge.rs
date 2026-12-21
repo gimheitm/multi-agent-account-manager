@@ -47,6 +47,128 @@ const MAX_CONSECUTIVE_ACCEPT_ERRS: u32 = 32;
 
 static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, BridgeEntry>>> = OnceLock::new();
 
+/// 本地桥最近一次上游失败原文（按本地监听端口记）：reqwest 经桥只
+/// 看到通用 502 / unsuccessful tunnel，真因（上游拒 CONNECT 的状态行、
+/// SOCKS 认证、连接被拒等）只在桥这一侧。探测失败时 platform 按
+/// 端口 take 出来分类。原文只留在内存、只喂分类器脱敏后出文案，
+/// 不落盘不进日志。
+struct BridgeLastError {
+  message: String,
+  /// 失败那条连接的目标主机；读请求头阶段就失败的没有目标，为 None。
+  target_host: Option<String>,
+  at: std::time::Instant,
+}
+
+static BRIDGE_LAST_ERRORS: OnceLock<Mutex<HashMap<u16, BridgeLastError>>> = OnceLock::new();
+
+const BRIDGE_ERROR_TTL: Duration = Duration::from_secs(15);
+const MAX_BRIDGE_ERROR_ENTRIES: usize = 128;
+
+/// 不是上游真因的噪声：客户端自己断开/不发请求头、池路径的通用
+/// 拒绝文案（详细原文已在 handle_pool_client 分支单独记，通用文案
+/// 再记会把详细原文冲掉）。
+fn is_bridge_error_noise(message: &str) -> bool {
+  message.contains("客户端提前断开")
+    || message.contains("客户端断开")
+    || message.contains("读取代理请求超时")
+    || message.contains("分配的代理节点连接失败")
+    || message.contains("响应本地 CONNECT 失败")
+}
+
+pub fn record_bridge_error(port: u16, target_host: Option<&str>, message: &str) {
+  if is_bridge_error_noise(message) {
+    return;
+  }
+  let map = BRIDGE_LAST_ERRORS.get_or_init(|| Mutex::new(HashMap::new()));
+  let Ok(mut guard) = map.lock() else { return };
+  // 同端口同原文的重复记录（handle 内记过、accept 循环又记一遍）
+  // 不刷新时间也不丢目标主机。
+  if let Some(existing) = guard.get(&port) {
+    if existing.message == message && existing.at.elapsed() <= BRIDGE_ERROR_TTL {
+      return;
+    }
+  }
+  guard.retain(|_, e| e.at.elapsed() <= BRIDGE_ERROR_TTL);
+  while guard.len() >= MAX_BRIDGE_ERROR_ENTRIES {
+    let Some(oldest) = guard
+      .iter()
+      .min_by_key(|(_, e)| e.at)
+      .map(|(p, _)| *p)
+    else {
+      break;
+    };
+    guard.remove(&oldest);
+  }
+  guard.insert(
+    port,
+    BridgeLastError {
+      message: message.to_string(),
+      target_host: target_host.map(|h| h.trim().trim_matches(['[', ']']).to_ascii_lowercase()),
+      at: std::time::Instant::now(),
+    },
+  );
+}
+
+/// 消费式取桥错误。串扰防护：同一桥端口还跑着页面流量，别人的
+/// 失败不能算到这次探测头上——记录必须在探测开始之后、15 秒内，
+/// 且目标主机一致；只有探测侧错误本身是通用 502 / tunnel（
+/// allow_generic，说明 reqwest 只拿到桥的通用拒绝）时，才采用
+/// 无目标主机或通用 502/tunnel 类的记录。不采用的记录不消费，
+/// 留给真正的那次探测，过期自清。
+pub fn take_bridge_error(
+  port: u16,
+  target_host: &str,
+  since: std::time::Instant,
+  allow_generic: bool,
+) -> Option<String> {
+  let map = BRIDGE_LAST_ERRORS.get()?;
+  let mut guard = map.lock().ok()?;
+  let entry = guard.get(&port)?;
+  if entry.at.elapsed() > BRIDGE_ERROR_TTL {
+    guard.remove(&port);
+    return None;
+  }
+  if entry.at < since {
+    return None;
+  }
+  let host_matches = entry
+    .target_host
+    .as_deref()
+    .is_some_and(|h| h.eq_ignore_ascii_case(target_host.trim().trim_matches(['[', ']'])));
+  let generic_record = entry.target_host.is_none()
+    && (entry.message.contains("502")
+      || entry.message.to_ascii_lowercase().contains("tunnel")
+      || entry.message.contains("拒绝 CONNECT")
+      || entry.message.contains("CONNECT 失败"));
+  if host_matches || (allow_generic && generic_record) {
+    guard.remove(&port).map(|e| e.message)
+  } else {
+    None
+  }
+}
+
+/// 该端口是不是本地桥（普通桥或池路由）的监听端口。探测侧用它
+/// 判断 effective 是否真经桥：池账号手动测试时原始 proxy 本身
+/// 就是池桥本地地址，effective 与原始相同也不能漏掉桥记录。
+pub fn is_bridge_port(port: u16) -> bool {
+  let in_bridge_map = BRIDGE_MAP.get().is_some_and(|map| {
+    map
+      .lock()
+      .map(|guard| guard.values().any(|e| e.local_url.port() == Some(port)))
+      .unwrap_or(false)
+  });
+  in_bridge_map || is_pool_bridge_port(port)
+}
+
+pub fn is_pool_bridge_port(port: u16) -> bool {
+  POOL_ACCOUNT_MAP.get().is_some_and(|map| {
+    map
+      .lock()
+      .map(|guard| guard.values().any(|e| e.local_url.port() == Some(port)))
+      .unwrap_or(false)
+  })
+}
+
 trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> ProxyStream for S {}
 
@@ -184,6 +306,7 @@ pub fn resolve_pool_http_proxy(
     upstream,
   }));
   let state_for_task = Arc::clone(&state_arc);
+  let local_port = local_addr.port();
   let route_key_for_task: Arc<str> = Arc::from(account_key);
   let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
   let alive = Arc::new(AtomicBool::new(true));
@@ -204,7 +327,12 @@ pub fn resolve_pool_http_proxy(
               let st = Arc::clone(&state_for_task);
               let route_key = Arc::clone(&route_key_for_task);
               tauri::async_runtime::spawn(async move {
-                let _ = handle_pool_client(stream, st, route_key).await;
+                // 详细原文已在 handle_pool_client 的 Err 分支带目标
+                // 主机记过；这里只兜读请求头等早期错误（通用拒绝
+                // 文案与客户端断开会被噪声过滤挡下，不冲详细原文）。
+                if let Err(err) = handle_pool_client(stream, st, route_key, local_port).await {
+                  record_bridge_error(local_port, None, &err);
+                }
               });
             }
             Err(err)
@@ -355,6 +483,7 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
     .map_err(|e| format!("生成本地代理地址失败: {e}"))?;
 
   let upstream_owned = upstream.clone();
+  let local_port = local_addr.port();
   let last_used_ms = Arc::new(AtomicU64::new(crate::storage::now_ms()));
   let last_used_task = Arc::clone(&last_used_ms);
   let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -376,7 +505,9 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
               last_used_task.store(crate::storage::now_ms(), Ordering::Relaxed);
               let upstream_clone = upstream_owned.clone();
               tauri::async_runtime::spawn(async move {
-                let _ = handle_client(stream, upstream_clone).await;
+                if let Err(err) = handle_client(stream, upstream_clone, local_port).await {
+                  record_bridge_error(local_port, None, &err);
+                }
               });
             }
             Err(err)
@@ -833,7 +964,23 @@ async fn finish_tunnel(
   Ok(())
 }
 
-async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), String> {
+/// 请求目标主机（桥错误记录的串扰防护键）：CONNECT 取权威主机，
+/// 明文取绝对 URL 的主机。
+fn request_target_host(method: &str, target: &str) -> Option<String> {
+  if method.eq_ignore_ascii_case("CONNECT") {
+    split_host_port(target, 443).ok().map(|(h, _)| h)
+  } else {
+    url::Url::parse(target)
+      .ok()
+      .and_then(|u| u.host_str().map(str::to_string))
+  }
+}
+
+async fn handle_client(
+  mut client: TcpStream,
+  upstream: url::Url,
+  local_port: u16,
+) -> Result<(), String> {
   let _ = client.set_nodelay(true);
   // 读请求头 10s 超时：客户端连上不发头不能永久挂一个 task。
   // 只包请求头，不动 read_http_head 本体（它还读上游 CONNECT 响应头）。
@@ -853,6 +1000,11 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
       finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes, None).await
     }
     Err(err) => {
+      record_bridge_error(
+        local_port,
+        request_target_host(method, target).as_deref(),
+        &err,
+      );
       if method.eq_ignore_ascii_case("CONNECT") {
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
       }
@@ -865,6 +1017,7 @@ async fn handle_pool_client(
   mut client: TcpStream,
   state: Arc<RwLock<PoolRouteState>>,
   account_key: Arc<str>,
+  local_port: u16,
 ) -> Result<(), String> {
   let _ = client.set_nodelay(true);
   // 读请求头 10s 超时：客户端连上不发头不能永久挂一个 task。
@@ -905,6 +1058,13 @@ async fn handle_pool_client(
       finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes, obs).await
     }
     Err(err) => {
+      // 返回给客户端/调用方的仍是通用拒绝文案，详细原文只进桥
+      // 错误记录供探测分类（带目标主机防串扰），不进观测日志。
+      record_bridge_error(
+        local_port,
+        request_target_host(method, target).as_deref(),
+        &err,
+      );
       if let Some(obs) = &obs {
         crate::page_obs::record_bridge_connect_fail(
           &obs.acct,
@@ -1085,5 +1245,44 @@ mod tests {
       assert!(!is_transient_accept_error(&Error::from_raw_os_error(code)));
     }
     assert_eq!(MAX_CONSECUTIVE_ACCEPT_ERRS, 32);
+  }
+
+  #[test]
+  fn bridge_error_take_requires_fresh_matching_host_and_consumes() {
+    let since = std::time::Instant::now();
+    // 主机一致 + 探测开始后：取到且消费，第二次没有。
+    record_bridge_error(61_001, Some("Muse.AI"), "上游 HTTP 代理拒绝 CONNECT: HTTP/1.1 407");
+    assert!(take_bridge_error(61_001, "muse.ai", since, false)
+      .unwrap()
+      .contains("407"));
+    assert!(take_bridge_error(61_001, "muse.ai", since, false).is_none());
+
+    // 主机不一致（页面流量串扰）：不取也不消费，真正的主机还能取。
+    record_bridge_error(61_002, Some("other.example"), "连接代理服务器失败: refused");
+    assert!(take_bridge_error(61_002, "muse.ai", since, true).is_none());
+    assert!(take_bridge_error(61_002, "other.example", since, false).is_some());
+
+    // 探测开始前的记录不算这次的。
+    record_bridge_error(61_003, Some("muse.ai"), "连接代理服务器失败: refused");
+    let later = std::time::Instant::now() + Duration::from_secs(1);
+    assert!(take_bridge_error(61_003, "muse.ai", later, true).is_none());
+
+    // 无目标主机的通用 502/tunnel 记录：仅 allow_generic 时采用。
+    record_bridge_error(61_004, None, "代理拒绝 CONNECT: HTTP/1.1 502 Bad Gateway");
+    assert!(take_bridge_error(61_004, "muse.ai", since, false).is_none());
+    assert!(take_bridge_error(61_004, "muse.ai", since, true).is_some());
+
+    // 噪声不记录：客户端断开、池通用拒绝文案。
+    record_bridge_error(61_005, None, "客户端提前断开连接");
+    record_bridge_error(61_005, None, "分配的代理节点连接失败，已阻止直连（周期探测会找空闲节点）");
+    assert!(take_bridge_error(61_005, "muse.ai", since, true).is_none());
+
+    // accept 循环的无主机重复记录不冲掉带主机的详细原文。
+    record_bridge_error(61_006, Some("muse.ai"), "SOCKS5 用户名或密码错误");
+    record_bridge_error(61_006, None, "SOCKS5 用户名或密码错误");
+    assert_eq!(
+      take_bridge_error(61_006, "muse.ai", since, false).as_deref(),
+      Some("SOCKS5 用户名或密码错误")
+    );
   }
 }

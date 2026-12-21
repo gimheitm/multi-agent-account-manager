@@ -3656,40 +3656,359 @@ fn classify_proxy_probe_status(code: u16) -> Result<(), String> {
   }
 }
 
-fn is_http2_protocol_error(err: &reqwest::Error) -> bool {
+/// reqwest 错误整条 source 链拼成一段文本（分类与脱敏都吃它）。
+fn collect_error_chain_text(err: &reqwest::Error) -> String {
   use std::error::Error as _;
-  let mut chain = err.to_string().to_ascii_lowercase();
+  let mut parts = vec![err.to_string()];
   let mut cur = err.source();
   while let Some(src) = cur {
-    chain.push_str(&src.to_string().to_ascii_lowercase());
+    parts.push(src.to_string());
     cur = src.source();
   }
+  parts.join(" | ")
+}
+
+fn is_http2_protocol_error(err: &reqwest::Error) -> bool {
+  let chain = collect_error_chain_text(err).to_ascii_lowercase();
   chain.contains("http2") || chain.contains("stream error") || chain.contains("protocol error")
 }
 
+/// 原始 proxy 是不是本机回环（本地代理软件）。必须判原始 proxy 而
+/// 不是 effective：经桥后 effective 恒为 127.0.0.1，拿它判会把
+/// 远程节点被拒误报成本地软件没开。
+fn is_local_loopback_proxy(proxy_opt: &Option<url::Url>) -> bool {
+  let Some(proxy) = proxy_opt else { return false };
+  let Some(host) = proxy.host_str() else { return false };
+  let host = host.trim_matches(['[', ']']);
+  if host.eq_ignore_ascii_case("localhost") {
+    return true;
+  }
+  host
+    .parse::<std::net::IpAddr>()
+    .map(|ip| ip.is_loopback())
+    .unwrap_or(false)
+}
+
+/// 文本里有没有独立的 HTTP 状态码 token（"HTTP/1.1 407"、
+/// "status: 502"、"(503)"），不误认端口/IP 段/更长的数字串。
+fn has_http_status_token(text: &str, code: u16) -> bool {
+  let needle = code.to_string();
+  let bytes = text.as_bytes();
+  let mut start = 0;
+  while let Some(pos) = text[start..].find(&needle) {
+    let idx = start + pos;
+    let end = idx + needle.len();
+    let before_ok = idx == 0
+      || matches!(bytes[idx - 1], b' ' | b'(' | b'[' | b'=' | b'"' | b'\'' | b'\t');
+    let after_ok = end == bytes.len()
+      || matches!(
+        bytes[end],
+        b' ' | b')' | b']' | b',' | b'.' | b':' | b';' | b'"' | b'\'' | b'\t' | b'\r' | b'\n'
+      );
+    if before_ok && after_ok {
+      return true;
+    }
+    start = idx + 1;
+  }
+  false
+}
+
+/// 兜底文案脱敏：去掉 URL、目标主机、IPv4 地址与 userinfo，
+/// 只留类别可读的残片。桥原文/错误链可能带上游状态行与地址，
+/// 一律不原样进 UI。
+fn sanitize_probe_error_text(text: &str, target_host: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  for token in text.split_whitespace() {
+    let lower = token.to_ascii_lowercase();
+    if lower.contains("://") || lower.starts_with("url(") || lower.starts_with("(https") {
+      continue;
+    }
+    if !target_host.is_empty() && lower.contains(&target_host.to_ascii_lowercase()) {
+      continue;
+    }
+    // IPv4 / IPv4:port 整段丢弃。
+    let host_part = token.trim_matches(['(', ')', '[', ']', ',', ';']);
+    let ip_candidate = host_part.rsplit_once(':').map(|(h, _)| h).unwrap_or(host_part);
+    if ip_candidate.parse::<std::net::Ipv4Addr>().is_ok() {
+      continue;
+    }
+    if token.contains('@') {
+      continue;
+    }
+    if !out.is_empty() {
+      out.push(' ');
+    }
+    out.push_str(token);
+  }
+  out.chars().take(120).collect::<String>().trim().to_string()
+}
+
+struct ProbeErrorContext<'a> {
+  is_timeout: bool,
+  is_connect: bool,
+  used_proxy: bool,
+  is_local_proxy: bool,
+  elapsed_ms: u64,
+  connect_timeout_ms: u64,
+  total_timeout_ms: u64,
+  target_host: &'a str,
+}
+
+/// 对一段错误文本做具体分类；分不出具体类别返回 None 交给下一段
+/// 文本（桥原文优先，其次 reqwest 链）或兜底。
+fn classify_probe_error_text(
+  text: &str,
+  ctx: &ProbeErrorContext,
+  allow_flag_timeout: bool,
+) -> Option<String> {
+  let lower = text.to_ascii_lowercase();
+  let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n) || text.contains(n));
+
+  // SOCKS 认证/握手（桥原文才有，reqwest 只看到 502）。
+  if has(&["socks5 用户名或密码错误", "socks5 代理需要认证", "拒绝了所有认证方式"]) {
+    return Some("SOCKS5 代理鉴权失败（检查用户名和密码）".to_string());
+  }
+  if has_http_status_token(text, 407)
+    || has(&["proxy authentication", "proxy-authenticate"])
+  {
+    return Some("代理鉴权失败 (HTTP 407，检查代理用户名和密码)".to_string());
+  }
+  if has_http_status_token(text, 502) {
+    return Some("代理返回 HTTP 502（上游节点连接目标失败或节点异常）".to_string());
+  }
+  if has_http_status_token(text, 503) {
+    return Some("代理或上游暂时不可用 (HTTP 503)".to_string());
+  }
+  if has_http_status_token(text, 403) {
+    // 保留 hybrid 文案：无 Cookie 探测被拦截未必是代理断。
+    return Some("目标站返回 HTTP 403（可能拦截无 Cookie 探测，未必是代理断）".to_string());
+  }
+
+  // 桥原文只认文本里的超时标记：reqwest 侧 is_timeout 是整条链的
+  // 标志，不能把桥记录的 refused/407 误判成超时。
+  if (allow_flag_timeout && ctx.is_timeout) || has(&["timed out", "timeout", "超时"]) {
+    if has(&["connect 响应超时", "connect response timeout"]) {
+      return Some("代理 CONNECT 响应超时（上游节点无响应）".to_string());
+    }
+    if has(&["握手超时", "handshake timeout", "handshake timed out"]) {
+      return Some("代理握手超时（上游节点无响应）".to_string());
+    }
+    // 连接阶段超时在 connect_timeout 处触发、等响应超时在总超时
+    // 处触发，按耗时落点分档；文本明说 connect 的直接归连接。
+    let connect_phase = has(&[
+      "connection timed out",
+      "connect timeout",
+      "连接代理服务器超时",
+      "连接目标主机超时",
+      "直连目标主机超时",
+    ]) || (ctx.is_timeout
+      && ctx.elapsed_ms * 2 < ctx.connect_timeout_ms + ctx.total_timeout_ms);
+    return Some(if connect_phase {
+      if ctx.used_proxy {
+        "连接代理超时（代理无响应或节点不可达）".to_string()
+      } else {
+        "连接目标服务器超时".to_string()
+      }
+    } else if ctx.used_proxy {
+      "等待响应超时（代理已连通但目标迟迟不返回）".to_string()
+    } else {
+      "等待目标服务器响应超时".to_string()
+    });
+  }
+
+  if has(&[
+    "connection refused",
+    "econnrefused",
+    "os error 10061",
+    "actively refused",
+    "连接被拒绝",
+  ]) {
+    return Some(if !ctx.used_proxy {
+      "目标服务器拒绝连接".to_string()
+    } else if ctx.is_local_proxy {
+      "本地代理拒绝连接（本地代理软件未运行或端口不对）".to_string()
+    } else {
+      "远程代理拒绝连接（节点未运行或端口不对）".to_string()
+    });
+  }
+
+  if has(&[
+    "failed to lookup",
+    "dns",
+    "no such host",
+    "name or service not known",
+    "nodename nor servname",
+    "os error 11001",
+    "域名解析",
+  ]) {
+    return Some("DNS 解析失败（代理或目标域名无法解析）".to_string());
+  }
+
+  if has(&[
+    "certificate",
+    "unknown issuer",
+    "self-signed",
+    "self signed",
+    "证书",
+  ]) {
+    return Some("TLS 证书校验失败（证书过期、自签或被中间人替换）".to_string());
+  }
+  if !lower.contains("socks")
+    && has(&["tls", "ssl", "handshake failure", "handshake failed", "握手失败"])
+  {
+    return Some("TLS 握手失败（与目标的加密协商被中断）".to_string());
+  }
+
+  if has(&["unsuccessful tunnel", "tunnel error", "拒绝 connect", "connect 失败"]) {
+    if lower.contains("socks5") {
+      return Some("SOCKS5 代理连接目标失败（节点无法到达目标）".to_string());
+    }
+    return Some("代理隧道建立失败（CONNECT 被拒绝或上游无响应）".to_string());
+  }
+  if lower.contains("socks5") && has(&["协议版本不匹配", "认证方式", "未知地址类型"]) {
+    return Some("SOCKS5 握手失败（节点协议异常）".to_string());
+  }
+
+  if has(&[
+    "connection reset",
+    "reset by peer",
+    "os error 10054",
+    "broken pipe",
+    "connection closed",
+    "connection aborted",
+    "unexpected eof",
+    "连接被重置",
+  ]) {
+    if ctx.elapsed_ms <= 30 {
+      return Some(if ctx.used_proxy {
+        format!(
+          "节点立即断开连接（{} ms，节点可能已失效或拒绝该出口）",
+          ctx.elapsed_ms
+        )
+      } else {
+        format!("目标服务器立即断开连接（{} ms）", ctx.elapsed_ms)
+      });
+    }
+    return Some(if ctx.used_proxy {
+      "连接被重置或中断（节点或目标中途断开）".to_string()
+    } else {
+      "连接被目标服务器重置或中断".to_string()
+    });
+  }
+
+  if has(&[
+    "network is unreachable",
+    "host is unreachable",
+    "no route to host",
+    "os error 10051",
+    "os error 10065",
+    "网络不可达",
+  ]) {
+    return Some("网络不可达（路由不通或节点不可达）".to_string());
+  }
+
+  None
+}
+
+/// 探测失败原因文案：桥 recent-error 原文优先分类（真因在桥侧），
+/// 其次 reqwest 错误链；都分不出时兜底只给类别 + 状态码 + 脱敏
+/// 链前 120 字符，不带目标 URL/地址。
+fn describe_proxy_probe_error(
+  chain_text: &str,
+  bridge_error: Option<&str>,
+  ctx: &ProbeErrorContext,
+) -> String {
+  if let Some(bridge) = bridge_error {
+    if let Some(reason) = classify_probe_error_text(bridge, ctx, false) {
+      return reason;
+    }
+  }
+  if let Some(reason) = classify_probe_error_text(chain_text, ctx, true) {
+    return reason;
+  }
+  let category = if ctx.is_connect {
+    if ctx.used_proxy {
+      "代理连接失败"
+    } else {
+      "连接失败"
+    }
+  } else {
+    "请求失败"
+  };
+  let status = [407u16, 403, 502, 503, 504, 429, 451]
+    .into_iter()
+    .find(|code| {
+      has_http_status_token(chain_text, *code)
+        || bridge_error.is_some_and(|b| has_http_status_token(b, *code))
+    });
+  let snippet = sanitize_probe_error_text(chain_text, ctx.target_host);
+  match (status, snippet.is_empty()) {
+    (Some(code), false) => format!("{category} (HTTP {code})：{snippet}"),
+    (Some(code), true) => format!("{category} (HTTP {code})"),
+    (None, false) => format!("{category}：{snippet}"),
+    (None, true) => category.to_string(),
+  }
+}
+
+/// 探测超时档位：手动测试给足慢节点时间；池健康/测速与账号健康
+/// 检查是批量后台探测，保持短档不拖轮次。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeProfile {
+  Manual,
+  Health,
+}
+
+impl ProbeProfile {
+  fn connect_timeout(self) -> std::time::Duration {
+    match self {
+      ProbeProfile::Manual => std::time::Duration::from_secs(12),
+      ProbeProfile::Health => std::time::Duration::from_secs(4),
+    }
+  }
+  fn total_timeout(self) -> std::time::Duration {
+    match self {
+      ProbeProfile::Manual => std::time::Duration::from_secs(15),
+      ProbeProfile::Health => std::time::Duration::from_secs(6),
+    }
+  }
+}
+
+/// 返回 (client, effective proxy)：effective 是经本地桥后的实际
+/// 地址（无代理为 None），错误分类时靠它定位桥端口取 recent-error，
+/// is_local 判断则用原始 proxy，两者不能混。
 fn build_probe_client(
   proxy_opt: &Option<url::Url>,
   http1_only: bool,
-) -> Result<reqwest::Client, String> {
+  profile: ProbeProfile,
+) -> Result<(reqwest::Client, Option<url::Url>), String> {
   let mut builder = new_reqwest_client_builder()
     .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
-    .connect_timeout(std::time::Duration::from_secs(4))
-    .timeout(std::time::Duration::from_secs(6))
+    .connect_timeout(profile.connect_timeout())
+    .timeout(profile.total_timeout())
     .pool_max_idle_per_host(1)
     .redirect(reqwest::redirect::Policy::none());
   if http1_only {
     builder = builder.http1_only();
   }
+  let mut effective_opt = None;
   if let Some(proxy_url) = proxy_opt {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     builder = builder.proxy(proxy);
+    effective_opt = Some(effective);
   }
-  builder.build().map_err(|e| format!("初始化测速客户端失败: {e}"))
+  let client = builder
+    .build()
+    .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
+  Ok((client, effective_opt))
 }
 
-pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<ProxyTestResult, String> {
+pub async fn test_account_proxy(
+  target_url: &str,
+  raw_proxy: &str,
+  profile: ProbeProfile,
+) -> Result<ProxyTestResult, String> {
   let proxy_opt = parse_account_proxy(raw_proxy)?;
   let parsed_target = url::Url::parse(target_url.trim())
     .map_err(|_| "目标服务入口地址无效".to_string())?;
@@ -3701,7 +4020,7 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
   let used_proxy = proxy_opt.is_some();
 
 
-  let client = build_probe_client(&proxy_opt, false)?;
+  let (client, effective_opt) = build_probe_client(&proxy_opt, false, profile)?;
   let send_probe = |use_get: bool| {
     if use_get {
       client
@@ -3712,6 +4031,14 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
       client.head(parsed_target.clone()).send()
     }
   };
+  // 原始 proxy 与 effective 分开传：is_local 判原始（防池桥把远程
+  // 节点误报本地），桥错误按 effective 端口取。
+  let probe_ctx = |started: std::time::Instant, effective: Option<url::Url>| ProbeAttemptContext {
+    original_proxy: proxy_opt.clone(),
+    effective_proxy: effective,
+    started,
+    profile,
+  };
 
   let mut use_get = false;
   let start = std::time::Instant::now();
@@ -3720,7 +4047,7 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
   // 自动用 HTTP/1.1 GET 复测，不直接判代理不可用。真断网/鉴权/超时不走此路。
   if let Err(ref err) = res {
     if is_http2_protocol_error(err) {
-      let http1_client = build_probe_client(&proxy_opt, true)?;
+      let (http1_client, http1_effective) = build_probe_client(&proxy_opt, true, profile)?;
       let target = parsed_target.clone();
       let send_http1 = move |_use_get: bool| {
         http1_client
@@ -3739,6 +4066,7 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
         target_host,
         used_proxy,
         Some("HTTP/2 探测被目标站重置，已用 HTTP/1.1 复测"),
+        probe_ctx(retry_start, http1_effective),
       )
       .await;
     }
@@ -3754,12 +4082,38 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
       let retry_res = send_probe(true).await;
       let cold_ms = retry_start.elapsed().as_millis() as u64;
       res = retry_res;
-      return finish_two_phase_probe(res, cold_ms, use_get, &send_probe, target_host, used_proxy, None)
-        .await;
+      return finish_two_phase_probe(
+        res,
+        cold_ms,
+        use_get,
+        &send_probe,
+        target_host,
+        used_proxy,
+        None,
+        probe_ctx(retry_start, effective_opt),
+      )
+      .await;
     }
   }
   let cold_ms = start.elapsed().as_millis() as u64;
-  finish_two_phase_probe(res, cold_ms, use_get, &send_probe, target_host, used_proxy, None).await
+  finish_two_phase_probe(
+    res,
+    cold_ms,
+    use_get,
+    &send_probe,
+    target_host,
+    used_proxy,
+    None,
+    probe_ctx(start, effective_opt),
+  )
+  .await
+}
+
+struct ProbeAttemptContext {
+  original_proxy: Option<url::Url>,
+  effective_proxy: Option<url::Url>,
+  started: std::time::Instant,
+  profile: ProbeProfile,
 }
 
 /// 冷/热两阶段（上游 v0.4.1）：冷请求分类不过判不可用；冷过了再发热请求（复用连接），
@@ -3772,6 +4126,7 @@ async fn finish_two_phase_probe<F, Fut>(
   target_host: String,
   used_proxy: bool,
   fallback_note: Option<&str>,
+  attempt: ProbeAttemptContext,
 ) -> Result<ProxyTestResult, String>
 where
   F: Fn(bool) -> Fut,
@@ -3783,22 +4138,54 @@ where
   let resp = match cold_res {
     Ok(r) => r,
     Err(err) => {
-      let reason = if err.is_timeout() {
-        "连接超时".to_string()
-      } else if is_http2_protocol_error(&err) {
+      // 错误分支顺序：桥 recent-error（真因）→ HTTP/2 专项 →
+      // describe 分类。桥记录只在真经桥时取：effective 与原始
+      // 不同，或 effective 端口本身是桥/池桥监听（池账号手动
+      // 测试时原始就是池桥本地地址）。
+      let chain_text = collect_error_chain_text(&err);
+      let allow_generic = chain_text.to_ascii_lowercase().contains("unsuccessful tunnel")
+        || has_http_status_token(&chain_text, 502);
+      let bridge_error = attempt.effective_proxy.as_ref().and_then(|effective| {
+        let port = effective.port()?;
+        let via_bridge = attempt.original_proxy.as_ref() != Some(effective)
+          || crate::proxy_bridge::is_bridge_port(port);
+        if !via_bridge {
+          return None;
+        }
+        crate::proxy_bridge::take_bridge_error(port, &target_host, attempt.started, allow_generic)
+      });
+      // 池桥本地地址不是「本地代理软件」：原始是回环但端口是池桥
+      // 时，refused 说的是池后节点，不报本地软件未运行。
+      let is_local_proxy = is_local_loopback_proxy(&attempt.original_proxy)
+        && !attempt
+          .effective_proxy
+          .as_ref()
+          .and_then(|e| e.port())
+          .is_some_and(|port| {
+            attempt.original_proxy.as_ref() == attempt.effective_proxy.as_ref()
+              && crate::proxy_bridge::is_pool_bridge_port(port)
+          });
+      let reason = if bridge_error.is_none() && is_http2_protocol_error(&err) {
         if fallback_note.is_some() {
           "目标站重置了探测请求（HTTP/2 协议错误，HTTP/1.1 复测仍失败）".to_string()
         } else {
           "目标站重置了探测请求（HTTP/2 协议错误）".to_string()
         }
-      } else if err.is_connect() {
-        if used_proxy {
-          "无法连接到代理或代理握手失败".to_string()
-        } else {
-          "无法连接到目标服务器".to_string()
-        }
       } else {
-        "目标站未返回完整响应（连接被重置或中断）".to_string()
+        describe_proxy_probe_error(
+          &chain_text,
+          bridge_error.as_deref(),
+          &ProbeErrorContext {
+            is_timeout: err.is_timeout(),
+            is_connect: err.is_connect(),
+            used_proxy,
+            is_local_proxy,
+            elapsed_ms: cold_ms,
+            connect_timeout_ms: attempt.profile.connect_timeout().as_millis() as u64,
+            total_timeout_ms: attempt.profile.total_timeout().as_millis() as u64,
+            target_host: &target_host,
+          },
+        )
       };
       return Ok(ProxyTestResult {
         ok: false,
@@ -3895,6 +4282,52 @@ where
 // 400/404 等也算连通）都可能让真坏的节点显示正常，已整段移除。
 // 现在统一走 test_account_proxy 的平台 HTTPS 入口探测。
 
+fn validated_exit_ip(raw: &str) -> Option<String> {
+  let ip: std::net::IpAddr = raw.trim().parse().ok()?;
+  if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+    return None;
+  }
+  Some(ip.to_string())
+}
+
+fn parse_ipinfo_exit(val: &serde_json::Value) -> Option<(String, Option<String>)> {
+  let ip = validated_exit_ip(val.get("ip")?.as_str()?)?;
+  let country = val.get("country").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+  let city = val.get("city").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+  let loc = match (country.is_empty(), city.is_empty()) {
+    (false, false) => Some(format!("{country} · {city}")),
+    (false, true) => Some(country.to_string()),
+    (true, false) => Some(city.to_string()),
+    (true, true) => None,
+  };
+  Some((ip, loc))
+}
+
+fn parse_ipify_exit(val: &serde_json::Value) -> Option<(String, Option<String>)> {
+  validated_exit_ip(val.get("ip")?.as_str()?).map(|ip| (ip, None))
+}
+
+/// Cloudflare trace：ip= / loc=（国家码，XX 为未知）行。
+fn parse_trace_exit(body: &str) -> Option<(String, Option<String>)> {
+  let mut ip = None;
+  let mut loc = None;
+  for line in body.lines() {
+    if let Some(v) = line.strip_prefix("ip=") {
+      ip = validated_exit_ip(v);
+    } else if let Some(v) = line.strip_prefix("loc=") {
+      let v = v.trim();
+      if !v.is_empty() && v != "XX" {
+        loc = Some(v.to_string());
+      }
+    }
+  }
+  ip.map(|ip| (ip, loc))
+}
+
+/// 出口 IP 三源并发（ipinfo 带位置 / 1.1.1.1 trace 带国家 /
+/// ipify 只有 IP）：带位置的先到先胜出；只有无位置结果时等
+/// 800ms grace 看带位置的能不能赶上；总 deadline 4 秒封顶。
+/// 不做明文 HTTP fallback（旧 ip-api 明文可被中间人伪造出口）。
 pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>)> {
   let proxy_opt = parse_account_proxy(raw_proxy).ok()?;
   let mut builder = new_reqwest_client_builder()
@@ -3909,45 +4342,72 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
   }
   let client = builder.build().ok()?;
 
-  if let Ok(resp) = client.get("https://ipinfo.io/json").send().await {
-    if resp.status().is_success() {
-      if let Ok(val) = resp.json::<serde_json::Value>().await {
-        if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-          let country = val.get("country").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-          let city = val.get("city").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-          let loc = match (country.is_empty(), city.is_empty()) {
-            (false, false) => Some(format!("{country} · {city}")),
-            (false, true) => Some(country.to_string()),
-            (true, false) => Some(city.to_string()),
-            (true, true) => None,
-          };
-          return Some((ip.to_string(), loc));
-        }
-      }
-    }
+  let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<(String, Option<String>)>>();
+  let mut handles = Vec::new();
+  for source in 0..3 {
+    let client = client.clone();
+    let tx = tx.clone();
+    handles.push(tokio::spawn(async move {
+      let result = match source {
+        0 => match client.get("https://ipinfo.io/json").send().await {
+          Ok(resp) if resp.status().is_success() => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| parse_ipinfo_exit(&v)),
+          _ => None,
+        },
+        1 => match client.get("https://1.1.1.1/cdn-cgi/trace").send().await {
+          Ok(resp) if resp.status().is_success() => resp
+            .text()
+            .await
+            .ok()
+            .and_then(|body| parse_trace_exit(&body)),
+          _ => None,
+        },
+        _ => match client.get("https://api.ipify.org?format=json").send().await {
+          Ok(resp) if resp.status().is_success() => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| parse_ipify_exit(&v)),
+          _ => None,
+        },
+      };
+      let _ = tx.send(result);
+    }));
   }
+  drop(tx);
 
-  let mut fallback_builder = new_reqwest_client_builder()
-    .user_agent("curl/8.7.1")
-    .connect_timeout(std::time::Duration::from_secs(3))
-    .timeout(std::time::Duration::from_secs(3))
-    .redirect(reqwest::redirect::Policy::none());
-  if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
-    let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
-    fallback_builder = fallback_builder.proxy(proxy);
-  }
-  let fallback_client = fallback_builder.build().ok()?;
-  if let Ok(resp) = fallback_client.get("https://api.ipify.org?format=json").send().await {
-    if resp.status().is_success() {
-      if let Ok(val) = resp.json::<serde_json::Value>().await {
-        if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-          return Some((ip.to_string(), None));
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+  let mut pending = 3usize;
+  let mut best_no_loc: Option<(String, Option<String>)> = None;
+  let mut grace_until: Option<tokio::time::Instant> = None;
+  let outcome = loop {
+    if pending == 0 {
+      break best_no_loc.take();
+    }
+    let wake = grace_until.map_or(deadline, |g| g.min(deadline));
+    match tokio::time::timeout_at(wake, rx.recv()).await {
+      Ok(Some(Some((ip, Some(loc))))) => break Some((ip, Some(loc))),
+      Ok(Some(Some(no_loc))) => {
+        pending -= 1;
+        if best_no_loc.is_none() {
+          best_no_loc = Some(no_loc);
+          grace_until =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(800));
         }
       }
+      Ok(Some(None)) => pending -= 1,
+      Ok(None) => break best_no_loc.take(),
+      // grace 或总 deadline 到：用手头无位置结果（可能没有）。
+      Err(_) => break best_no_loc.take(),
     }
+  };
+  for handle in handles {
+    handle.abort();
   }
-  None
+  outcome
 }
 
 #[cfg(mobile)]
@@ -3966,6 +4426,202 @@ mod tests {
       let err = classify_proxy_probe_status(code).expect_err("应判不可用");
       assert!(err.contains(&code.to_string()), "文案须保留状态码: {err}");
     }
+  }
+
+  fn probe_ctx<'a>(
+    is_timeout: bool,
+    used_proxy: bool,
+    is_local_proxy: bool,
+    elapsed_ms: u64,
+  ) -> ProbeErrorContext<'a> {
+    ProbeErrorContext {
+      is_timeout,
+      is_connect: true,
+      used_proxy,
+      is_local_proxy,
+      elapsed_ms,
+      connect_timeout_ms: 4_000,
+      total_timeout_ms: 6_000,
+      target_host: "muse.ai",
+    }
+  }
+
+  #[test]
+  fn describe_proxy_probe_error_classifies_bridge_and_chain() {
+    // 桥原文优先：reqwest 只看到 tunnel 502，真因是上游 407。
+    let reason = describe_proxy_probe_error(
+      "error sending request | unsuccessful tunnel",
+      Some("上游 HTTP 代理拒绝 CONNECT: HTTP/1.1 407 Proxy Authentication Required"),
+      &probe_ctx(false, true, false, 300),
+    );
+    assert!(reason.contains("407") && reason.contains("鉴权"), "{reason}");
+
+    // SOCKS 认证、502、503、403（保留无 Cookie 文案）。
+    assert!(describe_proxy_probe_error(
+      "unsuccessful tunnel",
+      Some("SOCKS5 用户名或密码错误"),
+      &probe_ctx(false, true, false, 100),
+    )
+    .contains("SOCKS5"));
+    assert!(describe_proxy_probe_error(
+      "unsuccessful tunnel",
+      Some("上游 HTTP 代理拒绝 CONNECT: HTTP/1.1 502 Bad Gateway"),
+      &probe_ctx(false, true, false, 100),
+    )
+    .contains("502"));
+    assert!(describe_proxy_probe_error(
+      "status: 503",
+      None,
+      &probe_ctx(false, true, false, 100),
+    )
+    .contains("503"));
+    let r403 = describe_proxy_probe_error(
+      "HTTP/1.1 403 Forbidden",
+      None,
+      &probe_ctx(false, true, false, 100),
+    );
+    assert!(r403.contains("403") && r403.contains("无 Cookie"), "{r403}");
+
+    // 超时分连接/响应：耗时落在 connect 档 vs 总档。
+    assert!(describe_proxy_probe_error(
+      "operation timed out",
+      None,
+      &probe_ctx(true, true, false, 4_000),
+    )
+    .contains("连接代理超时"));
+    assert!(describe_proxy_probe_error(
+      "operation timed out",
+      None,
+      &probe_ctx(true, true, false, 6_000),
+    )
+    .contains("等待响应超时"));
+    assert!(describe_proxy_probe_error(
+      "unsuccessful tunnel",
+      Some("上游代理 CONNECT 响应超时"),
+      &probe_ctx(true, true, false, 6_000),
+    )
+    .contains("CONNECT 响应超时"));
+
+    // refused 分本地/远程/无代理（is_local 判原始 proxy）。
+    let refused = "连接代理服务器失败: Connection refused (os error 10061)";
+    assert!(describe_proxy_probe_error(
+      "unsuccessful tunnel",
+      Some(refused),
+      &probe_ctx(false, true, true, 50),
+    )
+    .contains("本地代理"));
+    assert!(describe_proxy_probe_error(
+      "unsuccessful tunnel",
+      Some(refused),
+      &probe_ctx(false, true, false, 50),
+    )
+    .contains("远程代理"));
+    assert!(describe_proxy_probe_error(
+      "Connection refused (os error 10061)",
+      None,
+      &probe_ctx(false, false, false, 50),
+    )
+    .contains("目标服务器拒绝"));
+
+    // DNS、证书 vs TLS、tunnel、reset 立即断开、unreachable。
+    assert!(describe_proxy_probe_error(
+      "failed to lookup address information",
+      None,
+      &probe_ctx(false, true, false, 100),
+    )
+    .contains("DNS"));
+    assert!(describe_proxy_probe_error(
+      "invalid peer certificate: UnknownIssuer",
+      None,
+      &probe_ctx(false, true, false, 100),
+    )
+    .contains("证书"));
+    assert!(describe_proxy_probe_error(
+      "tls handshake failure",
+      None,
+      &probe_ctx(false, true, false, 100),
+    )
+    .contains("TLS 握手"));
+    assert!(describe_proxy_probe_error(
+      "unsuccessful tunnel",
+      None,
+      &probe_ctx(false, true, false, 100),
+    )
+    .contains("隧道"));
+    assert!(describe_proxy_probe_error(
+      "connection reset by peer (os error 10054)",
+      None,
+      &probe_ctx(false, true, false, 12),
+    )
+    .contains("立即断开"));
+    assert!(describe_proxy_probe_error(
+      "connection reset by peer (os error 10054)",
+      None,
+      &probe_ctx(false, true, false, 900),
+    )
+    .contains("被重置"));
+    assert!(describe_proxy_probe_error(
+      "Network is unreachable (os error 10051)",
+      None,
+      &probe_ctx(false, true, false, 100),
+    )
+    .contains("不可达"));
+
+    // 兜底脱敏：不带目标 URL/主机/IP，只类别 + 残片。
+    let fallback = describe_proxy_probe_error(
+      "error sending request for url (https://muse.ai/) via 203.0.113.7:7890 user:pass@host weird failure",
+      None,
+      &probe_ctx(false, true, false, 100),
+    );
+    assert!(!fallback.contains("muse.ai"), "{fallback}");
+    assert!(!fallback.contains("203.0.113.7"), "{fallback}");
+    assert!(!fallback.contains("pass"), "{fallback}");
+    assert!(fallback.contains("代理连接失败"), "{fallback}");
+  }
+
+  #[test]
+  fn http_status_token_and_local_loopback_detection() {
+    assert!(has_http_status_token("HTTP/1.1 407 Proxy Authentication", 407));
+    assert!(has_http_status_token("status: 502", 502));
+    assert!(has_http_status_token("(503)", 503));
+    assert!(!has_http_status_token("127.0.0.1:4070", 407));
+    assert!(!has_http_status_token("10.0.0.407", 407));
+    assert!(!has_http_status_token("port 1407", 407));
+
+    let local = url::Url::parse("socks5://127.0.0.1:1080").unwrap();
+    assert!(is_local_loopback_proxy(&Some(local)));
+    let local6 = url::Url::parse("http://[::1]:7890").unwrap();
+    assert!(is_local_loopback_proxy(&Some(local6)));
+    let named = url::Url::parse("http://localhost:7890").unwrap();
+    assert!(is_local_loopback_proxy(&Some(named)));
+    let remote = url::Url::parse("socks5://203.0.113.7:1080").unwrap();
+    assert!(!is_local_loopback_proxy(&Some(remote)));
+    assert!(!is_local_loopback_proxy(&None));
+  }
+
+  #[test]
+  fn exit_ip_source_parsing_validates_ip() {
+    let ipinfo = serde_json::json!({"ip": "203.0.113.7", "country": "US", "city": "Ashburn"});
+    assert_eq!(
+      parse_ipinfo_exit(&ipinfo),
+      Some(("203.0.113.7".to_string(), Some("US · Ashburn".to_string())))
+    );
+    assert_eq!(
+      parse_ipify_exit(&serde_json::json!({"ip": "2001:db8::1"})),
+      Some(("2001:db8::1".to_string(), None))
+    );
+    assert_eq!(
+      parse_trace_exit("fl=1\nip=203.0.113.9\nloc=JP\n"),
+      Some(("203.0.113.9".to_string(), Some("JP".to_string())))
+    );
+    assert_eq!(
+      parse_trace_exit("ip=203.0.113.9\nloc=XX\n"),
+      Some(("203.0.113.9".to_string(), None))
+    );
+    // 伪造/无效值不采用。
+    assert!(parse_ipify_exit(&serde_json::json!({"ip": "not-an-ip"})).is_none());
+    assert!(parse_ipify_exit(&serde_json::json!({"ip": "127.0.0.1"})).is_none());
+    assert!(parse_trace_exit("loc=US\n").is_none());
   }
 
   #[test]

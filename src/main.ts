@@ -5423,7 +5423,7 @@ function formatConversationMarkdown(title: string, messages: GroupChatMessage[])
       lines.push(`> 引用 ${quotedWho}：${groupQuoteSummaryText(m.replyQuote.text)}`, "");
     }
     if (m.content.trim()) {
-      lines.push(m.content.trim(), "");
+      lines.push(cleanMuseWidgetMarkersForCopy(m.content), "");
     }
     if ((m.attachments ?? []).length > 0) {
       const localIds = new Set(snapshot?.groupAttachmentLocalIds ?? []);
@@ -6620,7 +6620,60 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
   return out.join("");
 }
 
+/** Muse widget 残留占位符剥离（流式进度里未解析的
+ * [[hatch_widget:id]] 与无闭合残片都不该露给用户）。 */
+function stripMuseWidgetPlaceholders(text: string): string {
+  return text
+    .replace(/\[\[hatch_widget:[^\]]*\]\]/g, "")
+    .replace(/\[\[hatch_widget:[^\s\]]*/g, "");
+}
+
+/** 复制/导出文本去标记：选项块保留 "- 选项" 行，只去
+ * [[muse_options]] 包裹与 widget 占位符。 */
+function cleanMuseWidgetMarkersForCopy(text: string): string {
+  return stripMuseWidgetPlaceholders(text)
+    .replace(/\[\[\/?muse_options\]\]\n?/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function renderMuseOptionsBlock(block: string): string {
+  const options = block
+    .split("\n")
+    .map((line) => line.trim().replace(/^-\s+/, "").trim())
+    .filter(Boolean);
+  if (options.length === 0) return "";
+  return `<div class="muse-options">${options
+    .map(
+      (opt) =>
+        `<button class="muse-choice-btn" data-muse-choice-text="${escapeHtml(opt)}" type="button">${escapeHtml(opt)}</button>`
+    )
+    .join("")}</div>`;
+}
+
 function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
+  const normalized = stripMuseWidgetPlaceholders(content.replace(/\r\n/g, "\n"));
+  const optionsRegex = /\[\[muse_options\]\]\n([\s\S]*?)\n\[\[\/muse_options\]\]/g;
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = optionsRegex.exec(normalized)) !== null) {
+    if (match.index > cursor) {
+      out += renderMessageMarkdownWithMentions(normalized.slice(cursor, match.index), memberAliases);
+    }
+    out += renderMuseOptionsBlock(match[1]);
+    cursor = match.index + match[0].length;
+  }
+  if (cursor === 0) {
+    return renderMessageMarkdownWithMentions(normalized, memberAliases);
+  }
+  if (cursor < normalized.length) {
+    out += renderMessageMarkdownWithMentions(normalized.slice(cursor), memberAliases);
+  }
+  return out;
+}
+
+function renderMessageMarkdownWithMentions(content: string, memberAliases: string[]): string {
   const normalized = content.replace(/\r\n/g, "\n");
   const fenceRegex = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g;
   let out = "";
@@ -7168,8 +7221,10 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   ? `<span class="group-status-pill sending">思考中…</span>`
                   : msg.status === "streaming"
                     ? `<span class="group-status-pill streaming">输入中…</span>`
-                    : msg.status === "needs_auth"
-                      ? `<span class="group-status-pill warn">需重新登录</span>`
+                    : msg.status === "waiting_approval"
+                      ? `<span class="group-status-pill warn">待授权确认</span>`
+                      : msg.status === "needs_auth"
+                        ? `<span class="group-status-pill warn">需重新登录</span>`
                       : msg.status === "error"
                         ? `<span class="group-status-pill err">发送受阻</span>`
                         : "";
@@ -7236,7 +7291,18 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 : "";
 
             const authCard =
-              msg.status === "needs_auth"
+              msg.status === "waiting_approval" && msg.pendingApproval
+                ? `
+                  <div class="direct-approval-card">
+                    <div class="direct-approval-title">需要授权确认</div>
+                    <div class="direct-approval-summary">${escapeHtml(msg.pendingApproval.summary)}</div>
+                    <div class="group-error-ops">
+                      ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>前往该账号处理 →</button>` : ""}
+                      ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? "同步中…" : "同步回复"}</button>` : ""}
+                    </div>
+                  </div>
+                `
+                : msg.status === "needs_auth"
                 ? `
                   <div class="group-auth-card">
                     <span>${escapeHtml(msg.error || "检测到安全授权弹窗，请切到该账号确认后重试")}</span>
@@ -8253,8 +8319,30 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         : undefined;
       const msg = activeGroup?.messages.find((m) => m.id === mid);
       if (msg?.content) {
-        void copyTextWithFlash(msg.content, null);
+        void copyTextWithFlash(cleanMuseWidgetMarkersForCopy(msg.content), null);
       }
+    });
+  });
+
+  // Muse widget 选项按钮：填入当前群聊/直聊输入框（保留已
+  // 输入的 @点名等前缀），由用户确认后发送，不直接代发——
+  // 群里直接代发会误发全体成员。
+  document.querySelectorAll<HTMLButtonElement>("[data-muse-choice-text]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const choice = btn.dataset.museChoiceText ?? "";
+      if (!choice) return;
+      const scrollKey = btn
+        .closest<HTMLElement>("[data-chat-scroll-key]")
+        ?.dataset.chatScrollKey;
+      const input = scrollKey?.startsWith("direct:")
+        ? document.querySelector<HTMLTextAreaElement>("#direct-input")
+        : document.querySelector<HTMLTextAreaElement>("#group-chat-input") ??
+          document.querySelector<HTMLTextAreaElement>("#direct-input");
+      if (!input) return;
+      const cur = input.value;
+      input.value = cur.trim() ? `${cur.replace(/\s+$/, "")} ${choice}` : choice;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.focus();
     });
   });
 
@@ -10221,7 +10309,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         );
         const msg = chat?.messages.find((m) => m.id === mid);
         if (msg?.content) {
-          void copyTextWithFlash(msg.content, btn);
+          void copyTextWithFlash(cleanMuseWidgetMarkersForCopy(msg.content), btn);
         }
       });
     });
