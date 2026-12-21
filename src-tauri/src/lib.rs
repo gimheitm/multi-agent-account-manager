@@ -9,7 +9,6 @@ mod group_transport;
 mod page_obs;
 mod platform;
 mod protocol_client;
-mod protocol_gemini;
 mod protocol_hark;
 mod protocol_muse;
 mod providers;
@@ -574,44 +573,6 @@ async fn cancel_hark_browser_waiting(
 }
 
 #[tauri::command]
-async fn start_gemini_browser_login(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以拉起 Gemini 登录".to_string());
-  }
-  mgr.start_gemini_browser_login(&app, &uuid).await
-}
-
-#[tauri::command]
-async fn reopen_gemini_browser_login(
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以拉起 Gemini 登录".to_string());
-  }
-  mgr.reopen_gemini_browser_login(&uuid).await
-}
-
-#[tauri::command]
-async fn cancel_gemini_browser_waiting(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以取消浏览器等待".to_string());
-  }
-  mgr.cancel_gemini_browser_waiting(&app, &uuid).await
-}
-
-#[tauri::command]
 async fn set_account_lightweight_chat(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -626,20 +587,6 @@ async fn set_account_lightweight_chat(
   mgr
     .set_account_lightweight_chat(&app, &provider_id, &uuid, enabled)
     .await
-}
-
-#[tauri::command]
-async fn set_gemini_web_experiment(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-  enabled: bool,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以切换 Gemini 网页实验".to_string());
-  }
-  mgr.set_gemini_web_experiment(&app, &uuid, enabled).await
 }
 
 #[tauri::command]
@@ -857,6 +804,18 @@ async fn prewarm_account(
     return Err("仅账号管理页可以预热账号".to_string());
   }
   mgr.prewarm_account(&app, &provider_id, &uuid).await
+}
+
+/// 上游 v0.9.10：管理页点到可编辑元素时前端调用，把 Win32/WebView2
+/// 键盘焦点真正送进 manager（可编辑元素守卫在前端，见 main.ts）。
+#[tauri::command]
+async fn focus_manager_webview(webview: tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以请求焦点".to_string());
+  }
+  #[cfg(desktop)]
+  platform::focus_desktop_webview(&webview);
+  Ok(())
 }
 
 #[tauri::command]
@@ -2093,11 +2052,7 @@ pub fn run() {
       import_account_cookies,
       reopen_hark_browser_login,
       cancel_hark_browser_waiting,
-      start_gemini_browser_login,
-      reopen_gemini_browser_login,
-      cancel_gemini_browser_waiting,
       set_account_lightweight_chat,
-      set_gemini_web_experiment,
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,
@@ -2117,6 +2072,7 @@ pub fn run() {
       switch_account,
       prewarm_account,
       set_modal_active,
+      focus_manager_webview,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,
       window_control,

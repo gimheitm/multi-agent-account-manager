@@ -314,7 +314,7 @@ pub fn load_upload_attachments(
       size: bytes.len(),
       extracted_text: None,
     };
-    // 文档类附件预提取文本：拿不到文件本体的成员（Today/API/CLI/Gemini
+    // 文档类附件预提取文本：拿不到文件本体的成员（Today/API/CLI/休眠
     // 内联）靠它看内容；协议成员照常真送本体。
     direct.extracted_text = crate::doc_extract::extract_attachment_text(&direct);
     out.push(direct);

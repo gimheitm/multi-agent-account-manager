@@ -1,6 +1,5 @@
 //! 页面状态观测日志（本机后台诊断，默认开，可在设置里关）。
-//! Muse 记页面状态时间线；Gemini 网页实验只记 Rust 后端导航事件
-//! （不装页面观测脚本、不收 Gemini JS 回传）。
+//! Muse 记页面状态时间线（不装其它平台的页面观测脚本）。
 //!
 //! 抓的是三条时间线：额度 Turbopack 手术时刻、代理长隧道关闭时刻、
 //! 头像 / 审批卡 / modal 跳变时刻，外加生命周期与 watcher 跳变作上下文。
@@ -230,10 +229,10 @@ pub fn clear() -> PageStateLogCleared {
 
 // ---- 账号标识与分类（只回枚举，原始值不出本模块） ----
 
-/// 账号的日志标识：Muse 与 Gemini（网页实验后端事件）；
+/// 账号的日志标识：仅 Muse；
 /// 其余 provider 一律 None。只记 provider + uuid 前 8 位。
 pub fn acct_for_key(key: &AccountKey) -> Option<String> {
-  if !key.provider_id.is_muse() && !key.provider_id.is_gemini() {
+  if !key.provider_id.is_muse() {
     return None;
   }
   Some(acct_label(key.provider_id.as_str(), &key.uuid))
@@ -248,10 +247,10 @@ fn acct_label(provider: &str, uuid: &str) -> String {
   format!("{provider}:{prefix}")
 }
 
-/// 代理桥的账号路由键是 `<provider>:<uuid>`；只认 Muse / Gemini。
+/// 代理桥的账号路由键是 `<provider>:<uuid>`；只认 Muse。
 pub fn acct_for_route_key(route_key: &str) -> Option<String> {
   let (provider, uuid) = route_key.split_once(':')?;
-  if !matches!(provider, "muse" | "gemini") || uuid.is_empty() {
+  if provider != "muse" || uuid.is_empty() {
     return None;
   }
   Some(acct_label(provider, uuid))
@@ -265,9 +264,7 @@ pub fn host_cat(host: Option<&str>) -> &'static str {
     return "unknown";
   }
   let is = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
-  if host == "gemini.google.com" {
-    "gemini"
-  } else if host == "accounts.google.com" {
+  if host == "accounts.google.com" {
     "google_auth"
   } else if is("docs.google.com") {
     "google_docs"
@@ -464,7 +461,7 @@ const PATH_CATS: &[&str] = &[
   "app_user",
   "agent",
   "agent_user",
-  // Gemini workspace（docs/drive）路径类别。
+  // 已移除平台 workspace（docs/drive）路径类别。
   "document",
   "spreadsheet",
   "presentation",
@@ -521,7 +518,7 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
     ],
     "tag" => &["script", "img", "video", "link", "other"],
     "host" => &[
-      "muse", "hark", "meta", "google", "gemini", "google_auth", "google_docs", "google_drive",
+      "muse", "hark", "meta", "google", "google_auth", "google_docs", "google_drive",
       "other", "unknown", "blank",
     ],
     "method" => &[
@@ -541,12 +538,12 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
     ],
     "result" => &[
       "ok", "failed", "canceled", "unknown", "http_error", "rescued", "discarded",
-      "gemini_minimal", "external", "denied", "requested", "finished",
-      // Gemini 文档/云端硬盘弹窗改同页导航（life/popup_blocked）。
+      "external", "denied", "requested", "finished",
+      // 已移除平台 文档/云端硬盘弹窗改同页导航（life/popup_blocked）。
       "in_page",
-      // Gemini workspace 导航/探针（life/workspace_nav|workspace_probe）。
+      // 已移除平台 workspace 导航/探针（life/workspace_nav|workspace_probe）。
       "authuser_added", "unchanged", "retry_without_authuser", "http_401", "error_page",
-      // Gemini 跟踪防护设置结果（life/tracking_prevention）。
+      // 已移除平台 跟踪防护设置结果（life/tracking_prevention）。
       "readback_none", "readback_other", "set_failed", "no_profile3", "no_core",
       "timeout",
     ],
@@ -590,9 +587,9 @@ fn bool_key(key: &str) -> bool {
       | "rescued"
       | "copy_err"
       | "truncated"
-      // Gemini 卡片探针（life/card_probe）：页面含卡片错误文案。
+      // 已移除平台 卡片探针（life/card_probe）：页面含卡片错误文案。
       | "error"
-      // Gemini workspace 导航：链接是否带 authuser、与账号持久化
+      // 已移除平台 workspace 导航：链接是否带 authuser、与账号持久化
       // 序号是否一致（未知时不记该键）、是否补了序号。序号本身
       // 与文档 ID 永不落盘。
       | "has_authuser"
@@ -607,7 +604,7 @@ fn num_max(key: &str) -> Option<u64> {
     "n" | "streak" => 100_000,
     "ms" | "age_ms" => 30 * 24 * 3600 * 1000,
     "hosts" => 100,
-    // Gemini 卡片探针 iframe 计数（life/card_probe）。
+    // 已移除平台 卡片探针 iframe 计数（life/card_probe）。
     "frames" | "google_frames" => 1000,
     "ready" => 4,
     "w" => 8192,
@@ -727,7 +724,7 @@ pub fn record_acct(acct: &str, vid: Option<u64>, cat: &str, ev: &str, detail: Va
   record_at(now_ms(), acct, vid, cat, ev, detail);
 }
 
-/// Rust 侧事件入口：非 Muse / Gemini 账号直接跳过。
+/// Rust 侧事件入口：非 Muse 账号直接跳过。
 pub fn record_key(key: &AccountKey, vid: Option<u64>, cat: &str, ev: &str, detail: Value) {
   if let Some(acct) = acct_for_key(key) {
     record_at(now_ms(), &acct, vid, cat, ev, detail);
@@ -786,7 +783,7 @@ pub fn record_bridge_connect_fail(acct: &str, host: &str, req: &str, err: &str) 
 /// 页面 drain 回传（不可信）：只收 page/error/quota/net，逐条过
 /// 白名单，ts 落在合理窗口外就用当前时刻，按 ts 排序后入队。
 pub fn ingest_page_drain(key: &AccountKey, vid: u64, drain: &Value) {
-  // 页面 JS 回传只收 Muse：Gemini 只记后端事件，白名单不放宽。
+  // 页面 JS 回传只收 Muse，白名单不放宽。
   if !key.provider_id.is_muse() {
     return;
   }
@@ -1169,7 +1166,7 @@ mod tests {
     assert!(detail.get("ms").is_none());
     assert_eq!(detail["n"], 3);
     assert_eq!(sanitize_detail(&json!("原文")), json!({}));
-    // Gemini 卡片诊断事件：枚举 / 数值 clamp / 布尔过白名单，
+    // 已移除平台 卡片诊断事件：枚举 / 数值 clamp / 布尔过白名单，
     // 未知 result 值丢弃。
     assert!(known_event("life", "tracking_prevention"));
     assert!(known_event("life", "card_probe"));
@@ -1185,7 +1182,7 @@ mod tests {
     assert_eq!(detail["error"], true);
     let detail = sanitize_detail(&json!({ "result": "自由文本" }));
     assert!(detail.get("result").is_none());
-    // Gemini workspace 导航/探针：只记 host/path 类别与 authuser
+    // 已移除平台 workspace 导航/探针：只记 host/path 类别与 authuser
     // 布尔，文档 ID / 完整 URL / 序号本身不进日志。
     assert!(known_event("life", "workspace_nav"));
     assert!(known_event("life", "workspace_probe"));

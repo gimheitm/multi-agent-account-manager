@@ -188,8 +188,6 @@ export interface AccountRecord {
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
-  geminiWebExperiment?: boolean | null;
-  geminiWebExperimentUpdatedAtMs?: number;
 }
 
 export interface ConflictItem {
@@ -408,7 +406,6 @@ export interface ManagerSnapshot {
   proxyPoolNodes?: ProxyPoolNodeView[];
   accountErrors?: AccountPageError[];
   harkBrowserWaitingUuid?: string | null;
-  geminiBrowserWaitingUuid?: string | null;
   officialRelayUrl?: string | null;
   protocolCaptureEnabled?: boolean;
   /** 本体在本机的群附件 id；缩略图按需懒加载，不进快照。 */

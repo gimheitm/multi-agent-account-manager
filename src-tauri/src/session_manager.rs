@@ -40,11 +40,6 @@ const GROUP_SHARED_CONTEXT_PROMPT_CHAR_LIMIT: usize = 3000;
 /// 本轮 A2A 接力已认领的 (跳数, 成员)：同一跳内每位成员最多被触发一次，
 /// 跨跳可以再次被 @（总跳数仍受 max_relay_hops 上限约束）。
 type GroupA2aRelayClaims = Arc<std::sync::Mutex<HashSet<(u8, AccountKey)>>>;
-/// Gemini workspace（docs/drive）同页导航防重入记录：键是
-/// (用途, URL) 的哈希，URL 本身不落盘。补 authuser 改写、401
-/// 去序号重试、探针去抖共用，防 docs 重定向丢参数时循环拦截。
-#[cfg(desktop)]
-type GeminiWorkspaceNavGuard = Arc<std::sync::Mutex<HashMap<u64, std::time::Instant>>>;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -68,7 +63,7 @@ static DESKTOP_LAYOUT_BOUNDS_CACHE: std::sync::Mutex<Option<HashMap<String, (i32
 fn layout_set_bounds(webview: &tauri::Webview, x: i32, y: i32, w: u32, h: u32) {
   let label = webview.label().to_string();
   {
-    let mut guard = DESKTOP_LAYOUT_BOUNDS_CACHE.lock().unwrap();
+    let mut guard = DESKTOP_LAYOUT_BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(HashMap::new);
     if cache.get(&label) == Some(&(x, y, w, h)) {
       return;
@@ -359,8 +354,6 @@ const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
     const rafHost = (location.hostname || '').toLowerCase();
     if (rafHost === 'todayai.cn' || rafHost.endsWith('.todayai.cn')) return;
     if (rafHost === 'muse.ai' || rafHost.endsWith('.muse.ai')) return;
-    // Gemini 网页实验同样先用原生 RAF，避免动画层被劫持干扰实验判断。
-    if (rafHost === 'gemini.google.com') return;
     window.__maamRafInstalled = true;
     const origRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
     const origCancel = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
@@ -5288,27 +5281,6 @@ fn video_avatar_marker(value: &str) -> String {
   format!("{VIDEO_AVATAR_MARKER_PREFIX}{}:{hash:016x}", value.len())
 }
 
-fn gemini_cookie_import_failure_message(
-  specs: &[platform::ImportedCookieSpec],
-  reason: Option<&str>,
-) -> String {
-  if !specs.iter().any(|sp| sp.name == "__Secure-1PSID") {
-    return "Gemini Cookie 已导入，但缺少关键字段 __Secure-1PSID；请从已登录 Gemini 的浏览器完整导出后重新导入".to_string();
-  }
-  let reason = reason.unwrap_or("").trim();
-  if reason.contains("HTTP/2") || reason.contains("重置") {
-    format!("Gemini Cookie 已导入，但校验请求被目标站重置（{reason}）；这不代表 Cookie 失效，请稍后点刷新重试，不要反复导入")
-  } else if reason.contains("代理") || reason.contains("连接") || reason.contains("超时") || reason.contains("网络") {
-    format!("Gemini Cookie 已导入，但校验时网络/代理不通（{reason}）；请检查节点后点刷新，Cookie 本身可能没问题")
-  } else if reason.contains("失效") || reason.contains("过期") || reason.contains("安全验证") || reason.contains("SNlM0e") {
-    format!("Gemini Cookie 已导入，但登录态校验未通过（{reason}）；请在系统浏览器重新登录后导入最新 Cookie")
-  } else if !reason.is_empty() {
-    format!("Gemini Cookie 已导入，但会话校验未通过（{reason}）；请先点刷新重试，仍失败再重新导入")
-  } else {
-    "Gemini Cookie 已导入，但会话校验未通过；请先点刷新重试，仍失败再确认 Cookie 完整并重新导入".to_string()
-  }
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
@@ -5338,8 +5310,6 @@ pub struct ManagerSnapshot {
   pub proxy_pool_nodes: Vec<ProxyPoolNodeView>,
   pub account_errors: Vec<AccountPageError>,
   pub hark_browser_waiting_uuid: Option<String>,
-  #[serde(default)]
-  pub gemini_browser_waiting_uuid: Option<String>,
   pub official_relay_url: Option<String>,
   #[serde(default)]
   pub protocol_capture_enabled: bool,
@@ -6104,7 +6074,6 @@ struct InnerState {
   cookie_identity_hints: HashMap<AccountKey, String>,
   pending_external_auth: Option<PendingExternalAuth>,
   hark_browser_waiting_uuid: Option<String>,
-  gemini_browser_waiting_uuid: Option<String>,
   notice: Option<String>,
   modal_active: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -6598,9 +6567,6 @@ pub struct SessionManager {
   #[cfg(desktop)]
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
   #[cfg(desktop)]
-  gemini_login_cancels:
-    std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
-  #[cfg(desktop)]
   browser_bridge: Arc<crate::browser_bridge::BrowserBridgeRuntime>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
@@ -6621,6 +6587,10 @@ pub struct SessionManager {
   webdav_synced_generation: AtomicU64,
   webdav_last_pull_attempt_ms: AtomicU64,
   webdav_last_pushed_fingerprint: std::sync::Mutex<String>,
+  /// WebDAV 自动推送治理（退避/停推/最小间隔，sync_bundle 状态机）。
+  webdav_auto_push_state: std::sync::Mutex<crate::sync_bundle::CloudAutoPushState>,
+  /// 自动推送 Cookie 缓存（热读/冷读补位复用，登出/删号/导入失效）。
+  sync_cookie_cache: std::sync::Mutex<crate::sync_bundle::SyncCookieCache>,
   inner: Mutex<InnerState>,
 }
 
@@ -6696,7 +6666,6 @@ impl SessionManager {
       #[cfg(desktop)]
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
       #[cfg(desktop)]
-      gemini_login_cancels: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       browser_bridge: crate::browser_bridge::BrowserBridgeRuntime::new(
         app_data_dir.clone(),
@@ -6711,6 +6680,8 @@ impl SessionManager {
       ),
       webdav_last_pull_attempt_ms: AtomicU64::new(0),
       webdav_last_pushed_fingerprint: std::sync::Mutex::new(String::new()),
+      webdav_auto_push_state: std::sync::Mutex::new(Default::default()),
+      sync_cookie_cache: std::sync::Mutex::new(Default::default()),
       inner: Mutex::new(InnerState {
         store_path,
         app_data_dir,
@@ -6738,7 +6709,6 @@ impl SessionManager {
         cookie_identity_hints: HashMap::new(),
         pending_external_auth: None,
         hark_browser_waiting_uuid: None,
-        gemini_browser_waiting_uuid: None,
         notice: loaded.startup_notice,
         modal_active: false,
         desktop_drawer_open: false,
@@ -6895,7 +6865,6 @@ impl SessionManager {
         .collect(),
       account_errors,
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
-      gemini_browser_waiting_uuid: locked.gemini_browser_waiting_uuid.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
       group_attachment_local_ids: {
@@ -7576,19 +7545,6 @@ impl SessionManager {
       });
     }
 
-    #[cfg(desktop)]
-    {
-      let mgr_gemini = Arc::clone(self);
-      let app_gemini = app.clone();
-      tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(tokio::time::Duration::from_secs(20)).await;
-        loop {
-          mgr_gemini.run_gemini_keepalive_tick(&app_gemini).await;
-          tokio::time::sleep(tokio::time::Duration::from_secs(540)).await;
-        }
-      });
-    }
-
     let mgr_periodic = Arc::clone(self);
     let app_periodic = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -7735,6 +7691,12 @@ impl SessionManager {
     }
 
     for key in keys {
+      // 休眠（已移除平台）账号的待清理项不执行：删除决定在功能
+      // 移除前做出，执行会毁掉为回滚保留的 profile。条目保留，
+      // 回滚旧版本后由旧版本决定是否继续清理。
+      if key.provider_id.is_dormant() {
+        continue;
+      }
       let deleted = self.delete_profile_for_key(app, &key.uuid).await;
       if deleted.is_ok() {
         let mut locked = self.inner.lock().await;
@@ -8280,7 +8242,7 @@ impl SessionManager {
           if locked.modal_active {
             if let Some(mgr_wv) = app.get_webview("manager") {
               platform::raise_desktop_webview_to_front(&mgr_wv);
-              let _ = mgr_wv.set_focus();
+              platform::focus_desktop_webview(&mgr_wv);
             }
           }
         } else {
@@ -8292,6 +8254,15 @@ impl SessionManager {
       }
     } else if let Some(mgr_wv) = app.get_webview("manager") {
       platform::raise_desktop_webview_to_front(&mgr_wv);
+      // 上游 v0.9.10：无活动账号页时 manager 顶到最前；仅在 modal
+      // 打开或主窗口已在前台时才抢键盘焦点，避免后台布局重算偷焦点。
+      if locked.modal_active
+        || app
+          .get_window("main")
+          .is_some_and(|win| win.is_focused().unwrap_or(false))
+      {
+        platform::focus_desktop_webview(&mgr_wv);
+      }
       #[cfg(target_os = "macos")]
       {
         if let Some(loading_label) =
@@ -8480,10 +8451,11 @@ impl SessionManager {
         auth_state: initial_auth,
         cookie_expires_at_ms: None,
         cookie_session_only: false,
-        lightweight_chat: provider_id.is_gemini(),
+        lightweight_chat: false,
         gemini_web_experiment: None,
         gemini_web_experiment_updated_at_ms: 0,
         auth_updated_at_ms: 0,
+        preserved_extra: Default::default(),
       });
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.accounts.pop();
@@ -8524,33 +8496,10 @@ impl SessionManager {
       #[cfg(not(desktop))]
       let _ = win_cold_summary;
 
-      let is_gemini = created_key.provider_id.is_gemini();
       let _ = self.switch_account_internal(app, created_key.clone(), false).await?;
-      let mut gemini_validate_reason: Option<String> = None;
-      if is_gemini {
-        if let Ok(refresh_snap) = self
-          .refresh_lightweight_account_status(app, created_key.clone(), true)
-          .await
-        {
-          gemini_validate_reason = refresh_snap.notice;
-        }
-      }
       let snap = {
         let mut locked = self.inner.lock().await;
-        locked.notice = Some(if is_gemini {
-          let authed = locked.store.accounts.iter().any(|a| {
-            a.provider_id == created_key.provider_id
-              && a.uuid == created_key.uuid
-              && a.auth_state == AuthState::Authenticated
-          });
-          if authed {
-            "已通过 Cookie 添加 Gemini 账号并完成会话校验".to_string()
-          } else {
-            gemini_cookie_import_failure_message(specs, gemini_validate_reason.as_deref())
-          }
-        } else {
-          "已通过 Cookie 添加一个账号".to_string()
-        });
+        locked.notice = Some("已通过 Cookie 添加一个账号".to_string());
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);
@@ -9115,7 +9064,7 @@ impl SessionManager {
     for raw in raw_provider_ids {
       let pid = ProviderId::parse(raw).ok_or_else(|| "无效的服务标识".to_string())?;
       if !pid.is_builtin() {
-        return Err("代理池测速只支持 Muse / Hark / Gemini / Today".to_string());
+        return Err("代理池测速只支持 Muse / Hark / Today".to_string());
       }
       if !requested.contains(&pid) {
         requested.push(pid);
@@ -9478,7 +9427,7 @@ impl SessionManager {
       // 关页面之前现读：有现成页就读现成页（会话最新），冷账号走
       // about:blank 临时页原生读，不产生网络。域范围 = Muse 域表。
       let cookies = self
-        .read_windows_cookie_specs_for_hosts(app, &key, spec.allowed_hosts.clone())
+        .read_windows_cookie_specs_for_hosts(app, &key, spec.allowed_hosts.clone(), true)
         .await?;
       let has_muse_cookie = cookies.iter().any(|c| {
         let host = c.domain.trim_start_matches('.');
@@ -9588,7 +9537,7 @@ impl SessionManager {
     {
       drop(locked);
       let specs_res = self
-        .read_windows_cookie_specs_for_hosts(app, &key, spec.allowed_hosts.clone())
+        .read_windows_cookie_specs_for_hosts(app, &key, spec.allowed_hosts.clone(), true)
         .await;
       let summary_res = self.read_windows_cookies_for_url(app, &key, url).await;
       let specs = specs_res?;
@@ -9655,6 +9604,20 @@ impl SessionManager {
     }
   }
 
+  /// 同步 Cookie 缓存失效：登出/删号/清数据/导入新 Cookie 后调用，
+  /// 防自动推送把旧登录态从缓存复活回云端。
+  fn invalidate_sync_cookie_cache(&self, key: &AccountKey) {
+    if let Ok(mut cache) = self.sync_cookie_cache.lock() {
+      cache.invalidate(&format!("{}:{}", key.provider_id.as_str(), key.uuid));
+    }
+  }
+
+  fn reset_webdav_auto_push_backoff(&self) {
+    if let Ok(mut state) = self.webdav_auto_push_state.lock() {
+      state.reset_backoff();
+    }
+  }
+
   #[cfg(windows)]
   async fn read_windows_webview_cookies(
     webview: tauri::Webview,
@@ -9702,6 +9665,7 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
     label_prefix: &str,
+    allow_create: bool,
   ) -> Result<Option<(PathBuf, Uuid, tauri::Webview, Option<tokio::sync::OwnedSemaphorePermit>)>, String> {
     let uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
     let (profile_dir, existing, proxy) = {
@@ -9728,7 +9692,9 @@ impl SessionManager {
     if let Some(webview) = existing {
       return Ok(Some((profile_dir, uuid, webview, None)));
     }
-    if !profile_dir.is_dir() {
+    // 自动推送 allow_cold=false：没有热页就不冷启动临时页读
+    // Cookie，靠同步缓存/远端兜底（治理见 sync_bundle）。
+    if !allow_create || !profile_dir.is_dir() {
       return Ok(None);
     }
 
@@ -9788,7 +9754,7 @@ impl SessionManager {
     url: Url,
   ) -> Result<(String, platform::CookieExpirySummary), String> {
     let Some((profile_dir, uuid, webview, permit)) = self
-      .resolve_or_create_windows_cookie_webview(app, key, "cookie")
+      .resolve_or_create_windows_cookie_webview(app, key, "cookie", true)
       .await?
     else {
       return Err("该账号暂无可复制的 Cookie，请先登录".to_string());
@@ -9812,9 +9778,10 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
     allowed_hosts: Vec<String>,
+    allow_cold: bool,
   ) -> Result<Vec<platform::ImportedCookieSpec>, String> {
     let Some((profile_dir, uuid, webview, permit)) = self
-      .resolve_or_create_windows_cookie_webview(app, key, "sync-cookie")
+      .resolve_or_create_windows_cookie_webview(app, key, "sync-cookie", allow_cold)
       .await?
     else {
       return Ok(Vec::new());
@@ -10042,110 +10009,15 @@ impl SessionManager {
     )?;
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
 
-    if provider_id.is_gemini() {
-      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
-    }
     let win_cold_summary = self
       .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs)
       .await?;
     self.invalidate_windows_protocol_cookie_cache(&key);
-    if provider_id.is_gemini() {
-      #[cfg(desktop)]
-      self.clear_pending_gemini_login(&uuid);
-      {
-        let mut locked = self.inner.lock().await;
-        if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-          locked.gemini_browser_waiting_uuid = None;
-        }
-        locked.account_page_errors.remove(&key);
-        locked.account_page_error_summaries.remove(&key);
-        #[cfg(desktop)]
-        {
-          locked.prewarm_failed.remove(&key);
-          locked.cookie_checked_at.remove(&key);
-          if let Some(entry) = locked.warm_pool.remove(&key) {
-            Self::close_warm_entry(app, entry);
-          }
-        }
-        if let Some(target) = locked
-          .store
-          .accounts
-          .iter_mut()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-        {
-          target.lightweight_chat = true;
-          target.auth_state = AuthState::Unknown;
-          target.auth_updated_at_ms = now_ms();
-          target.cookie_expires_at_ms = None;
-          target.cookie_session_only = false;
-        }
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
-        #[cfg(desktop)]
-        Self::apply_desktop_layout_locked(app, &locked);
-      }
-      let _ = win_cold_summary;
-      let refresh_snap = self
-        .refresh_lightweight_account_status(app, key.clone(), true)
-        .await?;
-      let validate_reason = refresh_snap.notice.clone();
-      let authed = {
-        let locked = self.inner.lock().await;
-        locked.store.accounts.iter().any(|a| {
-          a.provider_id == key.provider_id
-            && a.uuid == key.uuid
-            && a.auth_state == AuthState::Authenticated
-        })
-      };
-      if !authed {
-        return Err(gemini_cookie_import_failure_message(
-          &specs,
-          validate_reason.as_deref(),
-        ));
-      }
-      #[cfg(desktop)]
-      if let Some(web_snap) = self.maybe_reopen_gemini_web_stage(app, &key).await {
-        let snap = {
-          let mut locked = self.inner.lock().await;
-          locked.notice = Some(if specs.iter().all(|sp| !sp.domain.starts_with('.')) {
-            // Header 粘贴无 domain 信息、全是 host-only：协议可用，
-            // 但网页侧 .google.com 轮换可能受限，提示用系统浏览器捕获。
-            "已导入 Gemini Cookie 并完成会话校验（提示：本次为 host-only Cookie，网页实验若登录不稳，请改用系统浏览器登录捕获）".to_string()
-          } else {
-            "已导入 Gemini Cookie 并完成会话校验".to_string()
-          });
-          Self::snapshot_from_locked(&locked)
-        };
-        let _ = web_snap;
-        self.emit_snapshot(app, &snap);
-        return Ok(snap);
-      }
-      let snap = {
-        let mut locked = self.inner.lock().await;
-        locked.notice = Some(if specs.iter().all(|sp| !sp.domain.starts_with('.')) {
-            // Header 粘贴无 domain 信息、全是 host-only：协议可用，
-            // 但网页侧 .google.com 轮换可能受限，提示用系统浏览器捕获。
-            "已导入 Gemini Cookie 并完成会话校验（提示：本次为 host-only Cookie，网页实验若登录不稳，请改用系统浏览器登录捕获）".to_string()
-          } else {
-            "已导入 Gemini Cookie 并完成会话校验".to_string()
-          });
-        Self::snapshot_from_locked(&locked)
-      };
-      self.emit_snapshot(app, &snap);
-      return Ok(snap);
-    }
+    self.invalidate_sync_cookie_cache(&key);
     #[cfg(desktop)]
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
     }
-    if provider_id.is_gemini() {
-      self.clear_pending_gemini_login(&uuid);
-      let profile_dir = {
-        let locked = self.inner.lock().await;
-        locked.app_data_dir.join("profiles").join(&uuid)
-      };
-      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
-    }
-
     #[cfg(desktop)]
     {
       let (was_active, was_warm) = {
@@ -10257,14 +10129,6 @@ impl SessionManager {
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
     }
-    if provider_id.is_gemini() {
-      self.clear_pending_gemini_login(&uuid);
-      let profile_dir = {
-        let locked = self.inner.lock().await;
-        locked.app_data_dir.join("profiles").join(&uuid)
-      };
-      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
-    }
     let closed_desktop_view = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -10306,9 +10170,6 @@ impl SessionManager {
       if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.hark_browser_waiting_uuid = None;
       }
-      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-        locked.gemini_browser_waiting_uuid = None;
-      }
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());
       }
@@ -10346,6 +10207,7 @@ impl SessionManager {
       tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
 
+    self.invalidate_sync_cookie_cache(&key);
     if self.delete_profile_for_key(app, &uuid).await.is_ok() {
       let mut locked = self.inner.lock().await;
       locked.store.pending_cleanup.retain(|k| k != &key);
@@ -10437,7 +10299,7 @@ impl SessionManager {
     let Some(nonce) = payload.nonce.as_deref() else {
       return;
     };
-    let entry = self.hark_login_state.lock().unwrap().nonces.remove(nonce);
+    let entry = self.hark_login_state.lock().unwrap_or_else(|e| e.into_inner()).nonces.remove(nonce);
     let Some(PendingHarkLogin {
       uuid,
       verifier,
@@ -10632,7 +10494,7 @@ impl SessionManager {
       }
     };
 
-    let (nonce, browser_url) = self.hark_login_state.lock().unwrap().register(uuid, started);
+    let (nonce, browser_url) = self.hark_login_state.lock().unwrap_or_else(|e| e.into_inner()).register(uuid, started);
 
     {
       let mut locked = self.inner.lock().await;
@@ -10649,7 +10511,7 @@ impl SessionManager {
       .map_err(|e| format!("拉起系统浏览器失败: {e}"))
       .and_then(|r| r);
     if let Err(err) = res {
-      self.hark_login_state.lock().unwrap().nonces.remove(&nonce);
+      self.hark_login_state.lock().unwrap_or_else(|e| e.into_inner()).nonces.remove(&nonce);
       self.finish_hark_oauth_error(app, uuid, err).await;
     }
   }
@@ -10675,7 +10537,7 @@ impl SessionManager {
       let url = self
         .hark_login_state
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .browser_url(&uuid)
         .ok_or_else(|| "Hark 授权已失效，请返回登录页重试".to_string())?;
       tokio::task::spawn_blocking(move || platform::open_external_browser(&url))
@@ -10709,291 +10571,6 @@ impl SessionManager {
     Ok(snap)
   }
 
-  #[cfg(desktop)]
-  fn clear_pending_gemini_login(&self, uuid: &str) {
-    if let Ok(mut cancels) = self.gemini_login_cancels.lock() {
-      if let Some(tx) = cancels.remove(uuid) {
-        let _ = tx.send(());
-      }
-    }
-  }
-
-  #[cfg(not(desktop))]
-  fn clear_pending_gemini_login(&self, _uuid: &str) {}
-
-  pub async fn start_gemini_browser_login(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    raw_uuid: &str,
-  ) -> Result<ManagerSnapshot, String> {
-    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    #[cfg(not(desktop))]
-    {
-      let _ = (app, uuid);
-      return Err("当前平台不支持系统浏览器 Gemini 登录".to_string());
-    }
-    #[cfg(desktop)]
-    {
-      let key = AccountKey {
-        provider_id: ProviderId::gemini(),
-        uuid: uuid.clone(),
-      };
-      {
-        let locked = self.inner.lock().await;
-        if !locked.conflicts.is_empty() {
-          return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
-        }
-        if locked.store.pending_cleanup.contains(&key) {
-          return Err("该账号正在清理缓存，请稍后再试".to_string());
-        }
-        let acc = locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id.is_gemini() && a.uuid == uuid)
-          .ok_or_else(|| "未找到对应的 Gemini 账号".to_string())?;
-        // 代理解析失败必须 fail-closed，不能让登录校验静默直连。
-        let _ = Self::resolve_account_effective_proxy(&locked.store, acc)?;
-      }
-      self.clear_pending_gemini_login(&uuid);
-      let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-      if let Ok(mut cancels) = self.gemini_login_cancels.lock() {
-        cancels.insert(uuid.clone(), cancel_tx);
-      }
-      let mut monitor =
-        crate::protocol_gemini::desktop_browser_login::SystemBrowserLoginMonitor::capture_baseline()
-          .await;
-      if !monitor.has_monitorable_browsers() {
-        self.clear_pending_gemini_login(&uuid);
-        return Err(
-          "未找到可监测的系统浏览器资料；请在外部浏览器登录 Gemini 后手动粘贴 Cookie".to_string(),
-        );
-      }
-      {
-        let mut locked = self.inner.lock().await;
-        locked.selected_provider_id = ProviderId::gemini();
-        locked.gemini_browser_waiting_uuid = Some(uuid.clone());
-        locked.notice = Some(
-          "已打开系统浏览器登录 Gemini；登录完成后将自动捕获并校验 Cookie".to_string(),
-        );
-        Self::apply_desktop_layout_locked(app, &locked);
-        let snap = Self::snapshot_from_locked(&locked);
-        drop(locked);
-        self.emit_snapshot(app, &snap);
-      }
-      let open_url =
-        crate::protocol_gemini::desktop_browser_login::GEMINI_BROWSER_LOGIN_URL.to_string();
-      let open_res = tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
-        .await
-        .map_err(|e| format!("拉起系统浏览器失败: {e}"))
-        .and_then(|r| r);
-      if let Err(err) = open_res {
-        self.clear_pending_gemini_login(&uuid);
-        let snap = {
-          let mut locked = self.inner.lock().await;
-          if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-            locked.gemini_browser_waiting_uuid = None;
-          }
-          locked.notice = Some(err.clone());
-          Self::apply_desktop_layout_locked(app, &locked);
-          Self::snapshot_from_locked(&locked)
-        };
-        self.emit_snapshot(app, &snap);
-        return Err(err);
-      }
-
-      let mgr = Arc::clone(self);
-      let app_task = app.clone();
-      let uuid_task = uuid.clone();
-      tauri::async_runtime::spawn(async move {
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(600);
-        let mut psidts_wait_until: Option<tokio::time::Instant> = None;
-        let result: Result<(), String> = async {
-          loop {
-            if tokio::time::Instant::now() >= deadline {
-              return Err("等待 Gemini 系统浏览器登录超过 10 分钟，请重试或手动粘贴 Cookie".to_string());
-            }
-            tokio::select! {
-              _ = &mut cancel_rx => return Err("__cancelled__".to_string()),
-              _ = tokio::time::sleep(tokio::time::Duration::from_millis(1200)) => {}
-            }
-            match monitor.poll().await {
-              Ok(Some(captured)) => {
-                if !crate::protocol_gemini::desktop_browser_login::cookies_json_has_psidts(
-                  &captured.cookies_json,
-                ) {
-                  let until = *psidts_wait_until.get_or_insert_with(|| {
-                    tokio::time::Instant::now() + tokio::time::Duration::from_secs(8)
-                  });
-                  if tokio::time::Instant::now() < until {
-                    continue;
-                  }
-                }
-                let profile_dir = {
-                  let locked = mgr.inner.lock().await;
-                  locked.app_data_dir.join("profiles").join(&uuid_task)
-                };
-                if captured.auth_user.is_some() {
-                  crate::protocol_gemini::save_persisted_auth_user_for_psid(
-                    &profile_dir,
-                    &captured.psid,
-                    captured.auth_user,
-                  );
-                }
-                mgr
-                  .import_account_cookies(&app_task, "gemini", &uuid_task, &captured.cookies_json)
-                  .await?;
-                return Ok(());
-              }
-              Ok(None) => {}
-              Err(err) => return Err(err),
-            }
-          }
-        }
-        .await;
-        if let Ok(mut cancels) = mgr.gemini_login_cancels.lock() {
-          cancels.remove(&uuid_task);
-        }
-        match result {
-          Ok(()) => {
-            platform::focus_main_window(&app_task);
-          }
-          Err(err) if err == "__cancelled__" => {}
-          Err(err) => {
-            let snap = {
-              let mut locked = mgr.inner.lock().await;
-              if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
-                locked.gemini_browser_waiting_uuid = None;
-              }
-              locked.notice = Some(err);
-              Self::apply_desktop_layout_locked(&app_task, &locked);
-              Self::snapshot_from_locked(&locked)
-            };
-            mgr.emit_snapshot(&app_task, &snap);
-            platform::focus_main_window(&app_task);
-          }
-        }
-      });
-      Ok(self.get_snapshot().await)
-    }
-  }
-
-  pub async fn reopen_gemini_browser_login(
-    &self,
-    raw_uuid: &str,
-  ) -> Result<ManagerSnapshot, String> {
-    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    {
-      let locked = self.inner.lock().await;
-      if !locked
-        .store
-        .accounts
-        .iter()
-        .any(|a| a.provider_id.is_gemini() && a.uuid == uuid)
-      {
-        return Err("未找到对应的 Gemini 账号".to_string());
-      }
-    }
-    #[cfg(desktop)]
-    {
-      let url =
-        crate::protocol_gemini::desktop_browser_login::GEMINI_BROWSER_LOGIN_URL.to_string();
-      tokio::task::spawn_blocking(move || platform::open_external_browser(&url))
-        .await
-        .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
-    }
-    #[cfg(not(desktop))]
-    return Err("当前平台不支持系统浏览器 Gemini 登录".to_string());
-    #[cfg(desktop)]
-    Ok(self.get_snapshot().await)
-  }
-
-  pub async fn cancel_gemini_browser_waiting(
-    &self,
-    app: &AppHandle,
-    raw_uuid: &str,
-  ) -> Result<ManagerSnapshot, String> {
-    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    self.clear_pending_gemini_login(&uuid);
-    let snap = {
-      let mut locked = self.inner.lock().await;
-      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-        locked.gemini_browser_waiting_uuid = None;
-      }
-      locked.notice = None;
-      #[cfg(desktop)]
-      Self::apply_desktop_layout_locked(app, &locked);
-      Self::snapshot_from_locked(&locked)
-    };
-    self.emit_snapshot(app, &snap);
-    Ok(snap)
-  }
-
-  #[cfg(desktop)]
-  async fn run_gemini_keepalive_tick(self: &Arc<Self>, app: &AppHandle) {
-    let targets: Vec<(AccountKey, PathBuf, Option<Url>)> = {
-      let locked = self.inner.lock().await;
-      locked
-        .store
-        .accounts
-        .iter()
-        .filter(|a| {
-          a.provider_id.is_gemini()
-            && a.auth_state == AuthState::Authenticated
-            // 网页热页开着时网页仓是登录态真相，协议保活暂停，
-            // 避免双边轮换 PSIDTS 互相踢登录；关页后自动恢复。
-            && !locked.warm_pool.contains_key(&AccountKey {
-              provider_id: a.provider_id.clone(),
-              uuid: a.uuid.clone(),
-            })
-        })
-        .filter_map(|acc| {
-          let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok()?;
-          Some((
-            AccountKey {
-              provider_id: acc.provider_id.clone(),
-              uuid: acc.uuid.clone(),
-            },
-            locked.app_data_dir.join("profiles").join(&acc.uuid),
-            proxy,
-          ))
-        })
-        .collect()
-    };
-    for (idx, (key, profile_dir, proxy_url)) in targets.into_iter().enumerate() {
-      if idx > 0 {
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-      }
-      if crate::protocol_gemini::is_keepalive_paused(&key.uuid) {
-        continue;
-      }
-      let cookie_header = self
-        .read_protocol_cookie_header_for_key(app, &key)
-        .await
-        .unwrap_or_default();
-      if !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header) {
-        continue;
-      }
-      let outcome = crate::protocol_gemini::keepalive_rotate_once(
-        &profile_dir,
-        &key.uuid,
-        proxy_url.as_ref(),
-        &cookie_header,
-      )
-      .await;
-      if let crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(msg) = outcome {
-        self.apply_logged_out_state(app, key.clone(), 0).await;
-        let snap = {
-          let mut locked = self.inner.lock().await;
-          locked.notice = Some(msg);
-          Self::snapshot_from_locked(&locked)
-        };
-        self.emit_snapshot(app, &snap);
-      }
-    }
-  }
-
-  #[cfg(desktop)]
   async fn handle_external_google_oauth(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -11009,70 +10586,6 @@ impl SessionManager {
       self
         .trigger_muse_external_google_oauth(app, key, view_instance_id, oauth_url)
         .await;
-    } else if key.provider_id.is_gemini() {
-      // 网页实验拦截 Google 登录跳转：不自动拉系统浏览器 OAuth，
-      // 明确提示走系统浏览器重新登录/更新 Cookie，禁止内嵌输密码。
-      let snap_opt = {
-        let mut locked = self.inner.lock().await;
-        let matches = locked
-          .active_slot
-          .as_ref()
-          .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
-          .unwrap_or(false);
-        if !matches {
-          None
-        } else {
-          // 初始加载就被重定向到 Google 登录：页面永远 paint 不了，
-          // 丢弃视图并把状态打回未知，前端回落登录卡，不永久 loading。
-          let initial_redirect = locked
-            .warm_pool
-            .get(&key)
-            .is_some_and(|entry| !entry.paint_ready && !entry.navigation_reached);
-          crate::page_obs::record_key(
-            &key,
-            Some(view_instance_id),
-            "life",
-            "login_redirect_blocked",
-            serde_json::json!({
-              "host": "google_auth",
-              "path": "login",
-              "paint_ready": locked.warm_pool.get(&key).is_some_and(|e| e.paint_ready),
-              "navigation_reached": locked
-                .warm_pool
-                .get(&key)
-                .is_some_and(|e| e.navigation_reached)
-            }),
-          );
-          if initial_redirect {
-            if let Some(acc) = locked
-              .store
-              .accounts
-              .iter_mut()
-              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-            {
-              acc.auth_state = AuthState::Unknown;
-            }
-            let _ = save_store_atomic(&locked.store_path, &locked.store);
-            self.discard_desktop_view_locked(
-              app,
-              &mut locked,
-              &key,
-              view_instance_id,
-              "Gemini 网页登录态已失效，已回落登录卡：请用系统浏览器重新登录或更新 Cookie，不要在内嵌页里输入 Google 密码"
-                .to_string(),
-            );
-          } else {
-            locked.notice = Some(
-              "Gemini 网页登录态可能已失效：请打开详情抽屉，用「系统浏览器登录 / 更新 Cookie」重新登录，不要在内嵌页里输入 Google 密码"
-                .to_string(),
-            );
-          }
-          Some(Self::snapshot_from_locked(&locked))
-        }
-      };
-      if let Some(snap) = snap_opt {
-        self.emit_snapshot(app, &snap);
-      }
     } else {
       self
         .notify_external_auth_policy(app, key, view_instance_id)
@@ -11143,436 +10656,9 @@ impl SessionManager {
   
   
   
-  /// Gemini 网页实验是否正在决定单聊舞台：仅桌面、仅已登录。
-  /// 未登录/失效时回落原生登录卡，绝不在内嵌 WebView 里走 Google
-  /// 登录；偏好保留，系统浏览器重新登录后自动恢复网页。
-  fn gemini_web_experiment_active(acc: &AccountRecord) -> bool {
-    cfg!(desktop)
-      && acc.provider_id.is_gemini()
-      && acc.gemini_web_experiment == Some(true)
-      && acc.auth_state == AuthState::Authenticated
-  }
-
   fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
-    // Gemini 默认纯原生协议；网页实验开启且已登录时单聊舞台改走
-    // 账号隔离 WebView。lightweight_chat 对 Gemini 恒真不变，
-    // 群聊/直聊协议门控不受网页模式影响。
-    if acc.provider_id.is_gemini() {
-      return !Self::gemini_web_experiment_active(acc);
-    }
     acc.auth_state == AuthState::Authenticated
       && ((acc.provider_id.is_hark() || acc.provider_id.is_muse()) && acc.lightweight_chat)
-  }
-
-  /// 账号持久化多账号序号：网页仓现读 Cookie 校验 PSID 后查侧车
-  /// （与 Gemini 入口 /u/<n>/agent 同一来源、同一 google.com 读取
-  /// 作用域，不扩大）。读失败/无序号返回 None，调用方按默认账号
-  /// 处理。非 Windows 入口本就不带序号，恒 None。
-  #[cfg(desktop)]
-  async fn gemini_persisted_auth_user_for_webview(
-    webview: &tauri::Webview,
-    profile_dir: &Path,
-  ) -> Option<u32> {
-    #[cfg(not(windows))]
-    {
-      let _ = (webview, profile_dir);
-      None
-    }
-    #[cfg(windows)]
-    {
-      let specs =
-        platform::read_windows_cookie_specs(webview, vec!["google.com".to_string()])
-          .await
-          .ok()?;
-      let header = specs
-        .iter()
-        .filter(|s| !s.name.trim().is_empty())
-        .map(|s| format!("{}={}", s.name.trim(), s.value))
-        .collect::<Vec<_>>()
-        .join("; ");
-      crate::protocol_gemini::persisted_auth_user(profile_dir, &header)
-    }
-  }
-
-  #[cfg(desktop)]
-  fn workspace_guard_key(tag: &str, url: &Url) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    tag.hash(&mut hasher);
-    url.as_str().hash(&mut hasher);
-    hasher.finish()
-  }
-
-  #[cfg(desktop)]
-  fn workspace_guard_seen(
-    guard: &GeminiWorkspaceNavGuard,
-    key: u64,
-    ttl: std::time::Duration,
-  ) -> bool {
-    guard
-      .lock()
-      .map(|map| map.get(&key).is_some_and(|at| at.elapsed() < ttl))
-      .unwrap_or(false)
-  }
-
-  #[cfg(desktop)]
-  fn workspace_guard_mark(guard: &GeminiWorkspaceNavGuard, key: u64) {
-    if let Ok(mut map) = guard.lock() {
-      if map.len() > 256 {
-        map.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(600));
-        if map.len() > 256 {
-          map.clear();
-        }
-      }
-      map.insert(key, std::time::Instant::now());
-    }
-  }
-
-  /// Gemini workspace 链接同页打开：链接无 authuser 且账号有持久
-  /// 化序号时补 authuser=<n>（docs/drive 按默认账号打开会与文档
-  /// 所属账号不一致，Google 返回 401）；已有 authuser 原样保留。
-  /// 序号解析限时 3 秒，超时/失败原样打开，不拖住点击。导航前
-  /// 在 guard 里登记原始与目标 URL，同页导航回调据此放行我们自
-  /// 己的 navigate，不二次拦截。只记 host/path 类别与 authuser
-  /// 布尔，文档 ID/完整 URL/序号本身不落盘。
-  #[cfg(desktop)]
-  #[allow(clippy::too_many_arguments)]
-  async fn navigate_gemini_workspace(
-    app: AppHandle,
-    label: String,
-    key: AccountKey,
-    view_instance_id: u64,
-    profile_dir: PathBuf,
-    guard: GeminiWorkspaceNavGuard,
-    url: Url,
-  ) {
-    let Some(webview) = app.get_webview(&label) else {
-      return;
-    };
-    let persisted = tokio::time::timeout(
-      std::time::Duration::from_secs(3),
-      Self::gemini_persisted_auth_user_for_webview(&webview, &profile_dir),
-    )
-    .await
-    .ok()
-    .flatten();
-    let has_authuser = crate::providers::gemini_workspace_has_authuser(&url);
-    let link_authuser = crate::providers::gemini_workspace_authuser(&url);
-    let authuser_match = match (link_authuser, persisted) {
-      (Some(link), Some(saved)) => Some(link == saved),
-      _ => None,
-    };
-    let (target, added) = match persisted {
-      Some(auth_user) if !has_authuser => (
-        crate::providers::gemini_workspace_with_authuser(&url, auth_user),
-        true,
-      ),
-      _ => (url.clone(), false),
-    };
-    Self::workspace_guard_mark(&guard, Self::workspace_guard_key("nav", &url));
-    if target != url {
-      Self::workspace_guard_mark(&guard, Self::workspace_guard_key("nav", &target));
-    }
-    crate::page_obs::record_key(
-      &key,
-      Some(view_instance_id),
-      "life",
-      "workspace_nav",
-      serde_json::json!({
-        "host": crate::page_obs::url_host_cat(&url),
-        "path": crate::page_obs::url_path_cat(&url),
-        "has_authuser": has_authuser,
-        "authuser_match": authuser_match,
-        "authuser_added": added,
-        "result": if added { "authuser_added" } else { "unchanged" }
-      }),
-    );
-    let _ = webview.navigate(target);
-  }
-
-  /// Gemini workspace 落地探针：导航放行约 5 秒后只读看当前页是
-  /// 否 Google 401 错误页，记 life/workspace_probe 结果类别。
-  /// 401 且链接序号与账号持久化序号不一致（或账号无持久化序
-  /// 号、入口走默认账号）时，序号多半指向 profile 里不存在的账
-  /// 号槽位，去掉 authuser 按默认账号重试一次（同一文档 10 分
-  /// 钟内只重试一次，防重定向把序号加回来后循环）。序号一致还
-  /// 401 说明成因不在序号，不动链接，用户顶栏刷新回 Gemini 入
-  /// 口。探针只回传 href/host/布尔，href 只在 Rust 侧比对、不
-  /// 落盘。
-  #[cfg(desktop)]
-  #[allow(clippy::too_many_arguments)]
-  fn spawn_gemini_workspace_probe(
-    app: AppHandle,
-    label: String,
-    key: AccountKey,
-    view_instance_id: u64,
-    profile_dir: PathBuf,
-    guard: GeminiWorkspaceNavGuard,
-    alive_flag: Arc<AtomicBool>,
-    url: Url,
-  ) {
-    let probe_key = Self::workspace_guard_key("probe", &url);
-    if Self::workspace_guard_seen(&guard, probe_key, std::time::Duration::from_secs(15)) {
-      return;
-    }
-    Self::workspace_guard_mark(&guard, probe_key);
-    tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-      if !alive_flag.load(Ordering::SeqCst) {
-        return;
-      }
-      let Some(webview) = app.get_webview(&label) else {
-        return;
-      };
-      let script = r#"(() => {
-        try {
-          const text = document.body ? (document.body.textContent || '') : '';
-          const head = text.slice(0, 600);
-          const http401 = /(^|\s)401\./.test(head) && (
-            head.includes('服务器无法处理') ||
-            head.includes('这就是我们所知道的全部信息') ||
-            head.includes('cannot process the request') ||
-            head.includes("That's all we know") ||
-            head.includes('That’s all we know'));
-          return JSON.stringify({
-            href: location.href,
-            host: (location.hostname || '').toLowerCase(),
-            http401,
-            ready: document.readyState
-          });
-        } catch (_) {
-          return null;
-        }
-      })()"#;
-      let Some(val) = Self::eval_json_callback(&webview, script).await else {
-        return;
-      };
-      if !alive_flag.load(Ordering::SeqCst) {
-        return;
-      }
-      let host = val.get("host").and_then(|v| v.as_str()).unwrap_or_default();
-      let host_cat = crate::page_obs::host_cat(Some(host));
-      let http401 = val
-        .get("http401")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-      let ready = val.get("ready").and_then(|v| v.as_str()).unwrap_or_default();
-      let current_url = val
-        .get("href")
-        .and_then(|v| v.as_str())
-        .and_then(|href| Url::parse(href).ok())
-        .filter(|current| crate::providers::is_gemini_workspace_url(current));
-      let workspace_host = matches!(host_cat, "google_docs" | "google_drive");
-      let result = if http401 && workspace_host {
-        "http_401"
-      } else if workspace_host && matches!(ready, "interactive" | "complete") {
-        "ok"
-      } else {
-        "unknown"
-      };
-      // 以落地 URL 为准（docs/drive 会规范化成 /u/<n>/ 形式），
-      // 解析不到时退回导航目标。
-      let landed = current_url.as_ref().unwrap_or(&url);
-      let has_authuser = crate::providers::gemini_workspace_has_authuser(landed);
-      let link_authuser = crate::providers::gemini_workspace_authuser(landed);
-      let persisted = if has_authuser {
-        tokio::time::timeout(
-          std::time::Duration::from_secs(3),
-          Self::gemini_persisted_auth_user_for_webview(&webview, &profile_dir),
-        )
-        .await
-        .ok()
-        .flatten()
-      } else {
-        None
-      };
-      let authuser_match = match (link_authuser, persisted) {
-        (Some(link), Some(saved)) => Some(link == saved),
-        _ => None,
-      };
-      crate::page_obs::record_key(
-        &key,
-        Some(view_instance_id),
-        "life",
-        "workspace_probe",
-        serde_json::json!({
-          "host": host_cat,
-          "path": crate::page_obs::url_path_cat(landed),
-          "has_authuser": has_authuser,
-          "authuser_match": authuser_match,
-          "result": result
-        }),
-      );
-      if result != "http_401" || !has_authuser || authuser_match == Some(true) {
-        return;
-      }
-      let Some(current) = current_url else {
-        return;
-      };
-      let stripped = crate::providers::gemini_workspace_without_authuser(&current);
-      if stripped == current {
-        return;
-      }
-      let retry_key = Self::workspace_guard_key("retry", &stripped);
-      if Self::workspace_guard_seen(&guard, retry_key, std::time::Duration::from_secs(600)) {
-        return;
-      }
-      Self::workspace_guard_mark(&guard, retry_key);
-      Self::workspace_guard_mark(&guard, Self::workspace_guard_key("nav", &stripped));
-      crate::page_obs::record_key(
-        &key,
-        Some(view_instance_id),
-        "life",
-        "workspace_nav",
-        serde_json::json!({
-          "host": crate::page_obs::url_host_cat(&current),
-          "path": crate::page_obs::url_path_cat(&current),
-          "has_authuser": true,
-          "authuser_match": authuser_match,
-          "authuser_added": false,
-          "result": "retry_without_authuser"
-        }),
-      );
-      let _ = webview.navigate(stripped);
-    });
-  }
-
-  /// 协议轮换出的 __Secure-1PSIDTS 同步进网页 Cookie 仓（导航前 /
-  /// 协议发送后调用）：克隆现有规格只换值，domain（含前导点作用域）、
-  /// path、Secure、HttpOnly、SameSite、过期原样保留；无现有规格时
-  /// 按 .google.com domain cookie 构造。失败只返回 Err 给调用方
-  /// 决定是否阻断导航，绝不带 Cookie 值。
-  #[cfg(windows)]
-  async fn sync_gemini_rotated_cookie_to_webview(
-    webview: &tauri::Webview,
-    profile_dir: &Path,
-  ) -> Result<(), String> {
-    let specs =
-      platform::read_windows_cookie_specs(webview, vec!["google.com".to_string()]).await?;
-    let header = specs
-      .iter()
-      .filter(|s| !s.name.trim().is_empty())
-      .map(|s| format!("{}={}", s.name.trim(), s.value))
-      .collect::<Vec<_>>()
-      .join("; ");
-    if !crate::protocol_gemini::has_gemini_auth_cookie(&header) {
-      return Ok(());
-    }
-    let Some(rotated) =
-      crate::protocol_gemini::persisted_rotated_1psidts(profile_dir, &header)
-    else {
-      return Ok(());
-    };
-    let current = specs
-      .iter()
-      .find(|s| s.name == "__Secure-1PSIDTS")
-      .map(|s| s.value.clone());
-    if current.as_deref() == Some(rotated.as_str()) {
-      crate::protocol_gemini::clear_rotated_cookie_file(profile_dir);
-      return Ok(());
-    }
-    let mut spec = specs
-      .iter()
-      .find(|s| s.name == "__Secure-1PSIDTS")
-      .cloned()
-      .unwrap_or(platform::ImportedCookieSpec {
-        name: "__Secure-1PSIDTS".to_string(),
-        value: String::new(),
-        domain: ".google.com".to_string(),
-        path: "/".to_string(),
-        secure: true,
-        http_only: true,
-        same_site: Some("none".to_string()),
-        max_age_secs: Some(180 * 86_400),
-      });
-    spec.value = rotated;
-    platform::write_windows_cookie_specs(webview, &[spec]).await?;
-    crate::protocol_gemini::clear_rotated_cookie_file(profile_dir);
-    Ok(())
-  }
-
-  /// 网页热页存在时把协议轮换值回注其 Cookie 仓（群聊/直聊协议
-  /// 发送后）：网页下一次请求即用新值，不与协议互相踢登录。
-  #[cfg(desktop)]
-  async fn sync_gemini_rotated_cookie_to_warm(&self, app: &AppHandle, key: &AccountKey) {
-    #[cfg(windows)]
-    {
-      if !key.provider_id.is_gemini() {
-        return;
-      }
-      let (profile_dir, webview) = {
-        let locked = self.inner.lock().await;
-        let wv = locked
-          .warm_pool
-          .get(key)
-          .and_then(|entry| app.get_webview(&entry.webview_label));
-        (
-          locked.app_data_dir.join("profiles").join(&key.uuid),
-          wv,
-        )
-      };
-      if let Some(webview) = webview {
-        let _ = Self::sync_gemini_rotated_cookie_to_webview(&webview, &profile_dir).await;
-      }
-    }
-    #[cfg(not(windows))]
-    {
-      let _ = (app, key);
-    }
-  }
-
-  /// 网页模式下网页自己轮换的 PSIDTS 回写协议侧车（切回协议前
-  /// 调用）：以网页 Cookie 仓现读值为准，协议随后 effective
-  /// header 不会再拿旧轮换值覆盖。读不到就跳过，不阻断切换。
-  #[cfg(desktop)]
-  async fn sync_gemini_web_cookie_to_protocol(&self, app: &AppHandle, key: &AccountKey) {
-    if !key.provider_id.is_gemini() {
-      return;
-    }
-    let profile_dir = {
-      let locked = self.inner.lock().await;
-      locked.app_data_dir.join("profiles").join(&key.uuid)
-    };
-    if let Ok(header) = self.read_protocol_cookie_header_for_key(app, key).await {
-      if let Some(ts) =
-        crate::protocol_gemini::extract_cookie_value(&header, "__Secure-1PSIDTS")
-      {
-        crate::protocol_gemini::save_rotated_1psidts(&profile_dir, &header, &ts);
-        crate::protocol_gemini::invalidate_account_caches(&key.uuid);
-      }
-    }
-    self.invalidate_windows_protocol_cookie_cache(key);
-  }
-
-  /// 登录成功后若活动账号开着网页实验且还没有热页，补建网页舞台
-  /// （导入 Cookie / 系统浏览器登录回填后调用）。
-  #[cfg(desktop)]
-  async fn maybe_reopen_gemini_web_stage(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    key: &AccountKey,
-  ) -> Option<ManagerSnapshot> {
-    if !key.provider_id.is_gemini() {
-      return None;
-    }
-    let should = {
-      let locked = self.inner.lock().await;
-      locked
-        .active_slot
-        .as_ref()
-        .is_some_and(|s| &s.account_key == key)
-        && !locked.warm_pool.contains_key(key)
-        && locked.store.accounts.iter().any(|a| {
-          a.provider_id == key.provider_id
-            && a.uuid == key.uuid
-            && Self::gemini_web_experiment_active(a)
-        })
-    };
-    if should {
-      self.switch_account_internal(app, key.clone(), true).await.ok()
-    } else {
-      None
-    }
   }
 
   async fn read_protocol_cookie_header_for_key(
@@ -11643,9 +10729,6 @@ impl SessionManager {
   }
 
   fn is_direct_thread_url(provider_id: &ProviderId, raw_url: &str) -> bool {
-    if provider_id.is_gemini() {
-      return raw_url.trim().starts_with("gemini://");
-    }
     let Ok(u) = Url::parse(raw_url.trim()) else {
       return false;
     };
@@ -11730,15 +10813,11 @@ impl SessionManager {
     };
     // 已登录账号（或 120 秒内刚导入/确认登录）一时读不到 Cookie，
     // 多半是网页轮换/存储未落盘的瞬时空读：原样返回快照，不清额度、
-    // 不改登录态、不关 Gemini 热页，等下一次同步自愈。非轻量协议
+    // 不改登录态、不关热页，等下一次同步自愈。非轻量协议
     // 服务（Today/外部）不在本函数处理范围，保持原 Err 路径。
-    let lightweight_provider =
-      key.provider_id.is_hark() || key.provider_id.is_muse() || key.provider_id.is_gemini();
-    let transient_empty = lightweight_provider
-      && (cookie_read_failed
-        || cookie_header.trim().is_empty()
-        || (key.provider_id.is_gemini()
-          && !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header)));
+    let lightweight_provider = key.provider_id.is_hark() || key.provider_id.is_muse();
+    let transient_empty =
+      lightweight_provider && (cookie_read_failed || cookie_header.trim().is_empty());
     if transient_empty
       && (was_authenticated || now_ms().saturating_sub(auth_updated_at_ms) <= 120_000)
     {
@@ -11857,191 +10936,8 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
-    } else if key.provider_id.is_gemini() {
-      let profile_dir = {
-        let locked = self.inner.lock().await;
-        locked.app_data_dir.join("profiles").join(&key.uuid)
-      };
-      if !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header) {
-        self.apply_logged_out_state(app, key.clone(), 0).await;
-        let mut locked = self.inner.lock().await;
-        if emit_notice {
-          locked.notice = Some("Gemini 尚未登录，请在外部浏览器登录或粘贴 Cookie".to_string());
-        }
-        let snap = Self::snapshot_from_locked(&locked);
-        drop(locked);
-        self.emit_snapshot(app, &snap);
-        return Ok(snap);
-      }
-      let web_hot = {
-        let locked = self.inner.lock().await;
-        locked.warm_pool.contains_key(&key)
-      };
-      // 网页热页开着：只读解析（不轮换、不判掉线），用量照常同步；
-      // 无热页保持原协议刷新（含轮换保活语义）。
-      let resolve_outcome = if web_hot {
-        crate::protocol_gemini::resolve_session_info_readonly(
-          &profile_dir,
-          &key.uuid,
-          proxy_url.as_ref(),
-          &cookie_header,
-        )
-        .await
-      } else {
-        crate::protocol_gemini::resolve_session_info(
-          &profile_dir,
-          &key.uuid,
-          proxy_url.as_ref(),
-          &cookie_header,
-          true,
-        )
-        .await
-      };
-      match resolve_outcome {
-        crate::protocol_client::ProtocolOutcome::Ok(info) => {
-          let identity = info.email.clone().or(info.display_name.clone());
-          // 用量限额只读探测（jSf9Qc）：失败诚实无数据，不影响状态同步。
-          let usage =
-            crate::protocol_gemini::fetch_usage_status(&info, proxy_url.as_ref()).await;
-          let (quota_text, quota_percent, quota_detail) = match usage {
-            Some(u) => (u.quota_text, u.quota_percent, u.quota_detail),
-            None => (None, None, None),
-          };
-          let _ = self
-            .apply_detected_metadata(
-              app,
-              key.clone(),
-              0,
-              identity,
-              None,
-              info.avatar_url.clone(),
-              quota_text,
-              quota_percent,
-              quota_detail,
-            )
-            .await;
-          let mut locked = self.inner.lock().await;
-          if emit_notice {
-            locked.notice = Some("已同步 Gemini 原生协议状态与用量".to_string());
-          }
-          let snap = Self::snapshot_from_locked(&locked);
-          drop(locked);
-          self.emit_snapshot(app, &snap);
-          Ok(snap)
-        }
-        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-          self.apply_logged_out_state(app, key, 0).await;
-          let mut locked = self.inner.lock().await;
-          if emit_notice {
-            locked.notice = Some(msg);
-          }
-          let snap = Self::snapshot_from_locked(&locked);
-          drop(locked);
-          self.emit_snapshot(app, &snap);
-          Ok(snap)
-        }
-        crate::protocol_client::ProtocolOutcome::FallbackWebView(err)
-        | crate::protocol_client::ProtocolOutcome::SentUnconfirmed { reason: err, .. } => {
-          let mut locked = self.inner.lock().await;
-          if emit_notice {
-            locked.notice = Some(err);
-          }
-          let snap = Self::snapshot_from_locked(&locked);
-          drop(locked);
-          self.emit_snapshot(app, &snap);
-          Ok(snap)
-        }
-        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
-          Ok(self.get_snapshot().await)
-        }
-      }
     } else {
       Err("该服务暂不支持原生轻量状态同步".to_string())
-    }
-  }
-
-  pub async fn set_gemini_web_experiment(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    raw_uuid: &str,
-    enabled: bool,
-  ) -> Result<ManagerSnapshot, String> {
-    #[cfg(not(desktop))]
-    {
-      let _ = (app, raw_uuid, enabled);
-      Err("Gemini 网页实验仅桌面端可用".to_string())
-    }
-    #[cfg(desktop)]
-    {
-      let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-      let key = AccountKey {
-        provider_id: ProviderId::gemini(),
-        uuid: uuid.clone(),
-      };
-      // 切回协议前先把网页轮换值回写协议侧车（热页还在时现读）。
-      if !enabled {
-        self.sync_gemini_web_cookie_to_protocol(app, &key).await;
-      }
-      let (is_active, alias) = {
-        let mut locked = self.inner.lock().await;
-        let idx = locked
-          .store
-          .accounts
-          .iter()
-          .position(|a| a.provider_id.is_gemini() && a.uuid == uuid)
-          .ok_or_else(|| "未找到对应的 Gemini 账号记录".to_string())?;
-        if enabled && locked.store.accounts[idx].auth_state != AuthState::Authenticated {
-          return Err(
-            "请先在系统浏览器登录 Gemini 并完成 Cookie 校验，再开启网页实验".to_string(),
-          );
-        }
-        let now = now_ms();
-        let prev_ts = locked.store.accounts[idx].gemini_web_experiment_updated_at_ms;
-        locked.store.accounts[idx].gemini_web_experiment = Some(enabled);
-        locked.store.accounts[idx].gemini_web_experiment_updated_at_ms =
-          now.max(prev_ts.saturating_add(1));
-        // 协议能力不变量不碰：lightweight_chat 保持恒真。
-        locked.store.accounts[idx].lightweight_chat = true;
-        let alias = locked.store.accounts[idx].alias.clone();
-        if !enabled {
-          if let Some(entry) = locked.warm_pool.remove(&key) {
-            Self::close_warm_entry(app, entry);
-          }
-          locked.pending_open_urls.remove(&key);
-          locked.prewarm_failed.remove(&key);
-        }
-        save_store_atomic(&locked.store_path, &locked.store)?;
-        let is_active = locked
-          .active_slot
-          .as_ref()
-          .is_some_and(|s| s.account_key == key);
-        (is_active, alias)
-      };
-      if is_active {
-        // 活动账号立即按新模式重建舞台（开启建隔离网页、关闭回原生）。
-        let _snap = self.switch_account_internal(app, key, true).await?;
-        let mut locked = self.inner.lock().await;
-        locked.notice = Some(if enabled {
-          format!("已为「{alias}」开启 Gemini 网页实验（仅单聊，群聊仍走原生协议）")
-        } else {
-          format!("已将「{alias}」切回 Gemini 原生协议单聊")
-        });
-        let snap = Self::snapshot_from_locked(&locked);
-        drop(locked);
-        self.emit_snapshot(app, &snap);
-        return Ok(snap);
-      }
-      let snap = {
-        let mut locked = self.inner.lock().await;
-        locked.notice = Some(if enabled {
-          format!("已为「{alias}」开启 Gemini 网页实验（仅单聊，群聊仍走原生协议）")
-        } else {
-          format!("已将「{alias}」切回 Gemini 原生协议单聊")
-        });
-        Self::snapshot_from_locked(&locked)
-      };
-      self.emit_snapshot(app, &snap);
-      Ok(snap)
     }
   }
 
@@ -12054,11 +10950,8 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    if provider_id.is_gemini() && !enabled {
-      return Err("Gemini 协议能力不能关闭；网页单聊请用「网页实验」开关".to_string());
-    }
-    if !provider_id.is_hark() && !provider_id.is_muse() && !provider_id.is_gemini() {
-      return Err("仅 Hark、Muse 与 Gemini 账号支持原生轻量单聊模式".to_string());
+    if !provider_id.is_hark() && !provider_id.is_muse() {
+      return Err("仅 Hark 与 Muse 账号支持原生轻量单聊模式".to_string());
     }
     let key = AccountKey {
       provider_id: provider_id.clone(),
@@ -12224,17 +11117,14 @@ impl SessionManager {
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
-    if !provider_id.is_hark()
-      && !provider_id.is_muse()
-      && !provider_id.is_gemini()
-      && !provider_id.is_external()
+    if !provider_id.is_hark() && !provider_id.is_muse() && !provider_id.is_external()
     {
       return Err("该服务暂不支持原生协议单聊".to_string());
     }
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let content = raw_content.trim().chars().take(20000).collect::<String>();
     let mut atts = attachments.unwrap_or_default();
-    // 文档附件预提取文本（doc_extract）：Gemini 内联、外部 API/CLI 拼
+    // 文档附件预提取文本（doc_extract）：外部 API/CLI 拼
     // prompt 用；Muse/Hark 照常真送文件本体。
     for att in &mut atts {
       if att.extracted_text.is_none() {
@@ -12687,22 +11577,6 @@ impl SessionManager {
               Some(prog_tx.clone()),
             )
             .await
-          } else if key.provider_id.is_gemini() {
-            let profile_dir = {
-              let locked = mgr.inner.lock().await;
-              locked.app_data_dir.join("profiles").join(&key.uuid)
-            };
-            crate::protocol_gemini::send_and_stream_reply(
-              &profile_dir,
-              &key.uuid,
-              proxy_url.as_ref(),
-              &cookie_header,
-              &content,
-              &attachments,
-              bound_thread_url.as_deref(),
-              Some(prog_tx.clone()),
-            )
-            .await
           } else {
             crate::protocol_client::ProtocolOutcome::FallbackWebView(
               "该服务暂不支持原生协议单聊".to_string(),
@@ -12724,9 +11598,6 @@ impl SessionManager {
 
       if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
         map.remove(&cancel_key);
-      }
-      if key.provider_id.is_gemini() {
-        mgr.sync_gemini_rotated_cookie_to_warm(&app_handle, &key).await;
       }
       if outcome_opt.is_none() {
         fwd_handle.abort();
@@ -12923,10 +11794,7 @@ impl SessionManager {
     msg_id: &str,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
-    if !provider_id.is_hark()
-      && !provider_id.is_muse()
-      && !provider_id.is_gemini()
-      && !provider_id.is_external()
+    if !provider_id.is_hark() && !provider_id.is_muse() && !provider_id.is_external()
     {
       return Err("该服务暂不支持原生协议单聊".to_string());
     }
@@ -13687,7 +12555,7 @@ impl SessionManager {
         })()"#;
         if wv
           .eval_with_callback(eval_script, move |raw| {
-            if let Some(sender) = tx_inner.lock().unwrap().take() {
+            if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
               let _ = sender.send(raw);
             }
           })
@@ -13880,17 +12748,10 @@ impl SessionManager {
     };
 
     self.invalidate_windows_protocol_cookie_cache(&key);
+    self.invalidate_sync_cookie_cache(&key);
     #[cfg(desktop)]
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
-    }
-    if provider_id.is_gemini() {
-      self.clear_pending_gemini_login(&uuid);
-      let profile_dir = {
-        let locked = self.inner.lock().await;
-        locked.app_data_dir.join("profiles").join(&uuid)
-      };
-      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
     }
     let (was_active, closed_desktop_view) = {
       let mut locked = self.inner.lock().await;
@@ -13925,9 +12786,6 @@ impl SessionManager {
       locked.cookie_identity_hints.remove(&key);
       if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.hark_browser_waiting_uuid = None;
-      }
-      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-        locked.gemini_browser_waiting_uuid = None;
       }
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());
@@ -14418,7 +13276,7 @@ impl SessionManager {
       let path = self
         .recent_downloads
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&download_id)
         .cloned()
         .ok_or_else(|| "未找到对应的下载文件记录".to_string())?;
@@ -14451,7 +13309,121 @@ impl SessionManager {
         }
       }
     }
+    // 上游 v0.9.8 子集：Muse 登录态有 host-only Cookie 落在子域上，
+    // 只按 allowed_hosts 的裸域逐 URL 取会漏。补 muse/meta 子域；
+    // facebook/instagram 子域不在本次子集内（不扩大收集面）。
+    // Windows 原生全量读按 allowed_hosts 后缀过滤，本来就覆盖子域，
+    // 这里主要补移动端逐 URL 收集。
+    if spec.info.id.is_muse() {
+      const MUSE_META_SUBDOMAIN_URLS: &[&str] = &[
+        "https://www.muse.ai/",
+        "https://app.muse.ai/",
+        "https://auth.meta.com/",
+        "https://accountscenter.meta.com/",
+        "https://www.meta.com/",
+        "https://www.meta.ai/",
+      ];
+      for raw in MUSE_META_SUBDOMAIN_URLS {
+        if let Ok(u) = Url::parse(raw) {
+          if seen.insert(u.as_str().to_string()) {
+            urls.push(u);
+          }
+        }
+      }
+    }
     urls
+  }
+
+  /// 读单个账号的同步 Cookie specs。活跃账号按 provider 允许域
+  /// 过滤；休眠（已移除/未知平台）账号无 provider 配置，手动
+  /// 全量（allow_cold=true）时读其隔离 profile 全部 Cookie 原样
+  /// 保留供回滚，自动推送（allow_cold=false）不冷读、靠远端
+  /// 兜底。Windows allow_cold=false 时只读已有热页，绝不为读
+  /// Cookie 冷启动临时页（自动推送 CPU 治理）。
+  async fn read_account_cookie_specs(
+    &self,
+    app: &AppHandle,
+    acc: &AccountRecord,
+    allow_cold: bool,
+  ) -> Vec<platform::ImportedCookieSpec> {
+    let spec = resolve_provider(&acc.provider_id);
+    if let Some(spec) = &spec {
+      if !spec.info.enabled {
+        return Vec::new();
+      }
+    }
+    if spec.is_none() && !allow_cold {
+      return Vec::new();
+    }
+    let allowed_hosts: Vec<String> = spec
+      .as_ref()
+      .map(|sp| sp.allowed_hosts.clone())
+      .unwrap_or_default();
+    let mut cookie_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    {
+      if let Ok(parsed_uuid) = Uuid::parse_str(&acc.uuid) {
+        if let Ok(list) =
+          platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, allowed_hosts).await
+        {
+          cookie_specs = list;
+        }
+      }
+    }
+
+    #[cfg(windows)]
+    {
+      let key = AccountKey {
+        provider_id: acc.provider_id.clone(),
+        uuid: acc.uuid.clone(),
+      };
+      match self
+        .read_windows_cookie_specs_for_hosts(app, &key, allowed_hosts, allow_cold)
+        .await
+      {
+        Ok(list) => cookie_specs = list,
+        // 单账号读失败不拖垮整包同步（缺 Cookie 的合并不会删对方
+        // 的），但留痕，不再静默当没有。只记平台与错误，不记值。
+        Err(err) => eprintln!("[sync-cookie-export] {:?}: {}", key.provider_id, err),
+      }
+    }
+
+    #[cfg(mobile)]
+    {
+      // 移动端休眠账号无 provider 入口 URL 可枚举，Cookie 靠
+      // 远端兜底保留；活跃账号照旧按入口 URL 导出。
+      if let Some(spec) = &spec {
+        let urls = Self::collect_provider_cookie_urls(spec)
+          .into_iter()
+          .map(|u| u.to_string())
+          .collect::<Vec<_>>();
+        if let Ok(list) =
+          platform::mobile::export_profile_cookies(app, &acc.uuid, allowed_hosts, urls).await
+        {
+          cookie_specs = list
+            .into_iter()
+            .map(|c| platform::ImportedCookieSpec {
+              name: c.name,
+              value: c.value,
+              domain: c.domain,
+              path: c.path,
+              secure: c.secure,
+              http_only: c.http_only,
+              same_site: c.same_site,
+              max_age_secs: c.max_age_secs,
+            })
+            .collect();
+        }
+      }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows, mobile)))]
+    {
+      let _ = (app, allowed_hosts);
+    }
+
+    cookie_specs
   }
 
   async fn build_sync_bundle_payload(
@@ -14459,6 +13431,7 @@ impl SessionManager {
     app: &AppHandle,
     include_proxy: bool,
     account_keys: Option<&[String]>,
+    allow_cold: bool,
   ) -> Result<(crate::sync_bundle::SyncBundlePayload, usize), String> {
     let (accounts, group_chats, external_agents, direct_chats, deleted_group_tombstones, proxy_pools, deleted_proxy_pool_tombstones) = {
       let locked = self.inner.lock().await;
@@ -14470,11 +13443,15 @@ impl SessionManager {
         .accounts
         .iter()
         .filter(|a| {
-          !locked
-            .store
-            .pending_cleanup
-            .iter()
-            .any(|p| p.provider_id == a.provider_id && p.uuid == a.uuid)
+          // 休眠账号即使挂着移除前的待清理项也进同步包：清理
+          // 不执行（retry_pending_cleanups 跳过），记录必须保留
+          // 可回滚，不能在推送组包时被剔除后覆盖云端副本。
+          a.provider_id.is_dormant()
+            || !locked
+              .store
+              .pending_cleanup
+              .iter()
+              .any(|p| p.provider_id == a.provider_id && p.uuid == a.uuid)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -14536,7 +13513,10 @@ impl SessionManager {
           .cloned()
           .filter_map(|mut grp| {
             let member_kept = |m: &AccountKey| -> bool {
+              // 休眠成员在子集包里也保留：选账号分享不该把已有
+              // 的已移除平台成员从群里裁掉（接收方合并会保留）。
               m.provider_id.is_external()
+                || m.provider_id.is_dormant()
                 || kept_keys.contains(&(m.provider_id.clone(), m.uuid.to_ascii_lowercase()))
             };
             grp.members.retain(&member_kept);
@@ -14570,7 +13550,9 @@ impl SessionManager {
           .cloned()
           .filter(|c| {
             c.provider_id.as_ref().is_some_and(|pid| {
-              pid.is_external() || kept_keys.contains(&(pid.clone(), c.account_uuid.to_ascii_lowercase()))
+              pid.is_external()
+                || pid.is_dormant()
+                || kept_keys.contains(&(pid.clone(), c.account_uuid.to_ascii_lowercase()))
             })
           })
           .collect::<Vec<_>>()
@@ -14612,86 +13594,13 @@ impl SessionManager {
     let mut cookie_account_count = 0usize;
 
     for acc in &accounts {
-      let Some(spec) = resolve_provider(&acc.provider_id) else {
-        continue;
-      };
-      if !spec.info.enabled {
-        continue;
-      }
-      let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
-      let mut cookie_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
-
-      #[cfg(target_os = "macos")]
-      {
-        let _ = app;
-        if let Ok(parsed_uuid) = Uuid::parse_str(&acc.uuid) {
-          if let Ok(list) = platform::read_macos_cookie_specs_for_hosts(
-            app,
-            parsed_uuid,
-            spec.allowed_hosts.clone(),
-          )
-          .await
-          {
-            cookie_specs = list;
-          }
-        }
-      }
-
-      #[cfg(windows)]
-      {
-        let key = AccountKey {
-          provider_id: acc.provider_id.clone(),
-          uuid: acc.uuid.clone(),
-        };
-        match self
-          .read_windows_cookie_specs_for_hosts(app, &key, spec.allowed_hosts.clone())
-          .await
-        {
-          Ok(list) => cookie_specs = list,
-          // 单账号读失败不拖垮整包同步（缺 Cookie 的合并不会删对方
-          // 的），但留痕，不再静默当没有。只记平台与错误，不记值。
-          Err(err) => eprintln!("[sync-cookie-export] {:?}: {}", key.provider_id, err),
-        }
-      }
-
-      #[cfg(mobile)]
-      {
-        let urls = Self::collect_provider_cookie_urls(&spec)
-          .into_iter()
-          .map(|u| u.to_string())
-          .collect::<Vec<_>>();
-        if let Ok(list) = platform::mobile::export_profile_cookies(
-          app,
-          &acc.uuid,
-          spec.allowed_hosts.clone(),
-          urls,
-        )
-        .await
-        {
-          cookie_specs = list
-            .into_iter()
-            .map(|c| platform::ImportedCookieSpec {
-              name: c.name,
-              value: c.value,
-              domain: c.domain,
-              path: c.path,
-              secure: c.secure,
-              http_only: c.http_only,
-              same_site: c.same_site,
-              max_age_secs: c.max_age_secs,
-            })
-            .collect();
-        }
-      }
-
-      #[cfg(not(any(target_os = "macos", windows, mobile)))]
-      {
-        let _ = (app, &spec);
-      }
-
+      let cookie_specs = self.read_account_cookie_specs(app, acc, allow_cold).await;
       if !cookie_specs.is_empty() {
         cookie_account_count += 1;
-        account_cookies.insert(key_str, cookie_specs);
+        account_cookies.insert(
+          format!("{}:{}", acc.provider_id.as_str(), acc.uuid),
+          cookie_specs,
+        );
       }
     }
 
@@ -14732,8 +13641,6 @@ impl SessionManager {
     // 本次合并里代理状态真变了的已有账号：合并锁内关掉旧 warm（旧 WebView 还在用旧代理），
     // 结尾若是活动账号再 reload 重开。
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
-    // 同步翻转了 Gemini 网页实验偏好的账号：活动舞台结尾跟随重建。
-    let mut gemini_web_changed_keys: Vec<AccountKey> = Vec::new();
     // 同步关掉过非活动页（含再平衡换节点关的）：结尾补一次预热链。
     let mut sync_closed_nonactive = false;
 
@@ -14794,9 +13701,15 @@ impl SessionManager {
         let Some(norm_uuid) = normalize_uuid(&incoming.uuid) else {
           continue;
         };
-        if resolve_provider(&incoming.provider_id).is_none() {
+        // 休眠（已移除/未知平台）账号照常合并保留可回滚，只拒
+        // 格式非法与 external 冒充账号记录两种。
+        let Some(norm_provider) = ProviderId::from_stored(incoming.provider_id.as_str()) else {
+          continue;
+        };
+        if norm_provider.is_external() {
           continue;
         }
+        incoming.provider_id = norm_provider;
         incoming.uuid = norm_uuid.clone();
         if incoming
           .custom_avatar_url
@@ -14839,7 +13752,35 @@ impl SessionManager {
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
-          if !incoming.alias.trim().is_empty() {
+          // 上游 v0.9.8 同步合并陈旧守卫：旧包（登录态时间戳更旧）不许
+          // 盖掉本地别名/头像。accept_cookie 与下方 Cookie 写入门控同义，
+          // 另加：同戳但带 meta.com/meta.ai Cookie 的 Muse 包视为不陈旧
+          // （子域 Cookie 补齐后的包时间戳可能与本地相同）。
+          let incoming_key_str = format!("{}:{}", incoming.provider_id.as_str(), incoming.uuid);
+          let has_incoming_meta_cookie = incoming.provider_id.is_muse()
+            && payload.account_cookies.get(&incoming_key_str).is_some_and(|list| {
+              list.iter().any(|c| {
+                let d = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+                d == "meta.com"
+                  || d.ends_with(".meta.com")
+                  || d == "meta.ai"
+                  || d.ends_with(".meta.ai")
+              })
+            });
+          let accept_cookie = if existing.auth_state == AuthState::Authenticated {
+            incoming.auth_updated_at_ms > existing.auth_updated_at_ms
+              || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0)
+              || (has_incoming_meta_cookie
+                && incoming.auth_updated_at_ms == existing.auth_updated_at_ms)
+          } else {
+            incoming.auth_state != AuthState::LoggedOut
+          };
+          if !incoming.alias.trim().is_empty()
+            && (accept_cookie
+              || existing.auto_alias
+              || !incoming.auto_alias
+              || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms)
+          {
             existing.alias = incoming.alias.clone();
             existing.auto_alias = incoming.auto_alias;
           }
@@ -14886,11 +13827,12 @@ impl SessionManager {
             }
             // 两边都没有有效代理时不动本地：保持「不传播删除代理」的现状。
             // 指纹也算：同池换节点若只比池 id，桥路由和热页收尾会漏。
-            if (
-              existing.proxy_url.clone(),
-              existing.proxy_pool_id.clone(),
-              existing.proxy_node_fingerprint.clone(),
-            ) != prev_proxy_state
+            if !existing.provider_id.is_dormant()
+              && (
+                existing.proxy_url.clone(),
+                existing.proxy_pool_id.clone(),
+                existing.proxy_node_fingerprint.clone(),
+              ) != prev_proxy_state
             {
               proxy_changed_keys.push(AccountKey {
                 provider_id: existing.provider_id.clone(),
@@ -14901,29 +13843,35 @@ impl SessionManager {
           if tz_valid.is_some() {
             existing.timezone = tz_valid;
           }
-          if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
+          if incoming.avatar_url.is_some()
+            && (existing.avatar_url.is_none()
+              || accept_cookie
+              || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms)
+          {
             existing.avatar_url = incoming.avatar_url;
           }
-          if incoming.lightweight_chat || existing.provider_id.is_gemini() {
+          if incoming.lightweight_chat || existing.provider_id.is_dormant() {
             existing.lightweight_chat = true;
           }
-          // 网页实验偏好 LWW：旧版包字段缺失（None）不覆盖本地，
-          // 新版 Some 且时间戳更新才覆盖（关闭写 Some(false)）。
-          if existing.provider_id.is_gemini() {
-            if let Some(incoming_web) = incoming.gemini_web_experiment {
-              if incoming.gemini_web_experiment_updated_at_ms
-                > existing.gemini_web_experiment_updated_at_ms
-              {
-                if existing.gemini_web_experiment != Some(incoming_web) {
-                  gemini_web_changed_keys.push(AccountKey {
-                    provider_id: existing.provider_id.clone(),
-                    uuid: existing.uuid.clone(),
-                  });
-                }
-                existing.gemini_web_experiment = Some(incoming_web);
-                existing.gemini_web_experiment_updated_at_ms =
-                  incoming.gemini_web_experiment_updated_at_ms;
-              }
+          // 历史字段（已移除平台的网页实验偏好）LWW 原样保留供
+          // 回滚：旧版包字段缺失（None）不覆盖本地，新版 Some
+          // 且时间戳更新才覆盖。当前版本无任何路径读它。
+          if let Some(incoming_web) = incoming.gemini_web_experiment {
+            if incoming.gemini_web_experiment_updated_at_ms
+              > existing.gemini_web_experiment_updated_at_ms
+            {
+              existing.gemini_web_experiment = Some(incoming_web);
+              existing.gemini_web_experiment_updated_at_ms =
+                incoming.gemini_web_experiment_updated_at_ms;
+            }
+          }
+          // 未知字段并集保留：远端缺失的键不删本地；同键冲突时
+          // 远端不旧于本地才覆盖，陈旧包不盖本地新值。
+          for (k, v) in incoming.preserved_extra.clone() {
+            if !existing.preserved_extra.contains_key(&k)
+              || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms
+            {
+              existing.preserved_extra.insert(k, v);
             }
           }
           if incoming.auth_updated_at_ms > existing.auth_updated_at_ms {
@@ -14963,15 +13911,15 @@ impl SessionManager {
             crate::proxy_pool::clear_home_node(&mut rec);
           }
           rec.timezone = tz_valid;
-          if rec.provider_id.is_gemini() {
+          if rec.provider_id.is_dormant() {
+            // 休眠新记录原样保留（历史字段/登录态/过期信息），
+            // 无活跃探针会刷新它，回滚旧版本看到的应是原值。
             rec.lightweight_chat = true;
           } else {
-            rec.gemini_web_experiment = None;
-            rec.gemini_web_experiment_updated_at_ms = 0;
+            rec.auth_state = AuthState::Unknown;
+            rec.cookie_expires_at_ms = None;
+            rec.cookie_session_only = false;
           }
-          rec.auth_state = AuthState::Unknown;
-          rec.cookie_expires_at_ms = None;
-          rec.cookie_session_only = false;
           if rec.alias.trim().is_empty() {
             rec.alias = format!("账号 {}", locked.store.accounts.len() + 1);
             rec.auto_alias = true;
@@ -15000,6 +13948,10 @@ impl SessionManager {
         let member_valid = |m: &AccountKey| -> bool {
           if m.provider_id.is_external() {
             exts_snapshot.iter().any(|e| e.account_key() == *m)
+          } else if m.provider_id.is_dormant() {
+            // 休眠成员即使账号记录不在本机也保留成员资格，显示
+            // 不可用而非静默删成员（数据保留可回滚）。
+            true
           } else {
             accs_snapshot
               .iter()
@@ -15086,7 +14038,7 @@ impl SessionManager {
             .iter()
             .any(|a| a.provider_id == target_pid && a.uuid == norm_uuid)
         };
-        if !owner_exists {
+        if !owner_exists && !target_pid.is_dormant() {
           continue;
         }
         dc.account_uuid = norm_uuid.clone();
@@ -15153,9 +14105,21 @@ impl SessionManager {
           ))
           .copied()
           .unwrap_or(0);
+        // 同戳但带 meta.com/meta.ai Cookie 的 Muse 包不算陈旧（上游
+        // v0.9.8）：子域 Cookie 补齐后时间戳可能与本地相同，拒写会让
+        // 对端永远拿不到 meta 登录态。
+        let has_meta_cookie = acc.provider_id.is_muse()
+          && specs.iter().any(|c| {
+            let d = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+            d == "meta.com"
+              || d.ends_with(".meta.com")
+              || d == "meta.ai"
+              || d.ends_with(".meta.ai")
+          });
         let accept_cookie = acc.auth_state != AuthState::Authenticated
           || remote_auth > local_auth
-          || (remote_auth == 0 && local_auth == 0);
+          || (remote_auth == 0 && local_auth == 0)
+          || (has_meta_cookie && remote_auth == local_auth);
         if !accept_cookie {
           continue;
         }
@@ -15168,7 +14132,7 @@ impl SessionManager {
         if !spec.info.enabled {
           continue;
         }
-        let mut merged_specs = specs.clone();
+        let merged_specs = specs.clone();
         let key = AccountKey {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
@@ -15205,7 +14169,10 @@ impl SessionManager {
         let tomb_ids: HashSet<String> = locked.store.deleted_proxy_pool_tombstones.iter().map(|t| t.pool_id.clone()).collect();
         let live_ids: HashSet<String> = locked.store.proxy_pools.iter().map(|p| p.id.clone()).collect();
         for acc in &mut locked.store.accounts {
-          if acc.proxy_pool_id.as_ref().is_some_and(|id| tomb_ids.contains(id) && !live_ids.contains(id)) {
+          // 休眠账号的池绑定原样保留，不因墓碑解绑（回滚需要）。
+          if !acc.provider_id.is_dormant()
+            && acc.proxy_pool_id.as_ref().is_some_and(|id| tomb_ids.contains(id) && !live_ids.contains(id))
+          {
             acc.proxy_pool_id = None;
             acc.proxy_pool_node_id = None;
             acc.proxy_node_fingerprint = None;
@@ -15298,7 +14265,8 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
 
     for key in &refreshed_keys {
-      if key.provider_id.is_hark() || key.provider_id.is_muse() || key.provider_id.is_gemini() {
+      self.invalidate_sync_cookie_cache(key);
+      if key.provider_id.is_hark() || key.provider_id.is_muse() {
         let is_lightweight = {
           let locked = self.inner.lock().await;
           locked
@@ -15319,20 +14287,6 @@ impl SessionManager {
     {
       // Cookie 刷新过的照旧；代理变了的也要走一遍——活动账号的 warm 已在合并时关掉，
       // 不 reload 右侧就是空白（上游 v0.6.0 只 reload refreshed_keys，有这个洞）。
-      // 网页偏好被同步翻转且正是活动账号：按新模式重建舞台
-      // （关->原生分支关热页，开->建隔离网页），不留错位舞台。
-      for key in &gemini_web_changed_keys {
-        let is_active = {
-          let locked = self.inner.lock().await;
-          locked
-            .active_slot
-            .as_ref()
-            .is_some_and(|s| &s.account_key == key)
-        };
-        if is_active {
-          let _ = self.switch_account_internal(app, key.clone(), true).await;
-        }
-      }
       let mut reload_keys = refreshed_keys.clone();
       for key in &proxy_changed_keys {
         if !reload_keys.contains(key) {
@@ -15367,7 +14321,7 @@ impl SessionManager {
       });
     }
     #[cfg(not(desktop))]
-    let _ = (&proxy_changed_keys, &gemini_web_changed_keys, sync_closed_nonactive);
+    let _ = (&proxy_changed_keys, sync_closed_nonactive);
 
     let final_snap = self.get_snapshot().await;
 
@@ -15392,10 +14346,11 @@ impl SessionManager {
     account_keys: Option<Vec<String>>,
   ) -> Result<crate::sync_bundle::ExportSyncBundleResponse, String> {
     let (payload, cookie_account_count) = self
-      .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref())
+      .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref(), true)
       .await?;
     let account_count = payload.accounts.len();
-    let bundle_json = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
+    let bundle_json =
+      crate::sync_bundle::encrypt_sync_bundle_async(payload, passphrase).await?;
     let filename = format!("account-manager-sync-{}.maam", now_ms() / 1000);
 
     #[cfg(desktop)]
@@ -15412,7 +14367,7 @@ impl SessionManager {
         self
           .recent_downloads
           .lock()
-          .unwrap()
+          .unwrap_or_else(|e| e.into_inner())
           .insert(id, dest.clone());
         (Some(dest.to_string_lossy().to_string()), Some(id))
       } else {
@@ -15442,7 +14397,8 @@ impl SessionManager {
     passphrase: String,
     include_proxy: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
-    let payload = crate::sync_bundle::decrypt_sync_bundle(&bundle_json, &passphrase)?;
+    let payload =
+      crate::sync_bundle::decrypt_sync_bundle_async(bundle_json, passphrase).await?;
     self.apply_sync_bundle(app, payload, include_proxy).await
   }
 
@@ -15461,10 +14417,11 @@ impl SessionManager {
     };
 
     let (payload, cookie_account_count) = self
-      .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref())
+      .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref(), true)
       .await?;
     let account_count = payload.accounts.len();
-    let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &pass)?;
+    let encrypted =
+      crate::sync_bundle::encrypt_sync_bundle_async(payload, pass.clone()).await?;
     let started = crate::sync_bundle::spawn_lan_sync_server(encrypted, pass.clone(), 3, 180).await?;
 
     {
@@ -15501,7 +14458,7 @@ impl SessionManager {
     let base_url =
       crate::sync_bundle::normalize_relay_base_url(relay_url.as_deref().unwrap_or(""))?;
     let (payload, cookie_account_count) = self
-      .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref())
+      .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref(), true)
       .await?;
     let account_count = payload.accounts.len();
     let prepared = crate::sync_bundle::prepare_relay_drop(&payload, &base_url, 3, 180)?;
@@ -15524,7 +14481,7 @@ impl SessionManager {
     Ok(crate::sync_bundle::LanSyncShareInfo {
       mode: "relay".to_string(),
       relay_url: Some(base_url),
-      address: format!("{host} / {}", &prepared.channel_id[..8]),
+      address: format!("{host} / {}", prepared.channel_id.chars().take(8).collect::<String>()),
       passphrase: "每次随机 256-bit 密钥（仅含于二维码）".to_string(),
       sync_uri: prepared.sync_uri,
       qr_svg: prepared.qr_svg,
@@ -15564,7 +14521,7 @@ impl SessionManager {
     }
     let (ip, port, pass) = crate::sync_bundle::parse_lan_target(&address, &passphrase)?;
     let encrypted = crate::sync_bundle::fetch_lan_sync_bundle(ip, port, &pass).await?;
-    let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &pass)?;
+    let payload = crate::sync_bundle::decrypt_sync_bundle_async(encrypted, pass).await?;
     self.apply_sync_bundle(app, payload, include_proxy).await
   }
 
@@ -15631,15 +14588,16 @@ impl SessionManager {
     let snap = {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.webdav.clone();
-      if success {
-        locked.store.settings.webdav.last_sync_at_ms = now_ms();
+      // 无变化不落盘不发快照：自动同步每轮同状态回写会白烧
+      // 写盘并触发 watcher 自激。
+      if !locked
+        .store
+        .settings
+        .webdav
+        .apply_sync_meta(status, success, remote_exported_at_ms, now_ms())
+      {
+        return;
       }
-      if let Some(ts) = remote_exported_at_ms {
-        if ts > locked.store.settings.webdav.last_remote_exported_at_ms {
-          locked.store.settings.webdav.last_remote_exported_at_ms = ts;
-        }
-      }
-      locked.store.settings.webdav.last_sync_status = status.to_string();
       if save_store_atomic(&locked.store_path, &locked.store).is_err() {
         locked.store.settings.webdav = previous;
         return;
@@ -15694,6 +14652,7 @@ impl SessionManager {
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
     // 推送前先看远端：有更新的包先合并再推；远端读不到/解不开（非 404）中止，
     // 绝不盲目覆盖另一台的新数据。手动选了账号子集时跳过前置合并（子集推送语义）。
+    let mut remote_payload: Option<crate::sync_bundle::SyncBundlePayload> = None;
     if account_keys.is_none() {
       match crate::sync_bundle::download_webdav_bundle(
         app,
@@ -15705,16 +14664,23 @@ impl SessionManager {
       .await
       {
         Ok(encrypted) => {
-          let remote = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)
-            .map_err(|e| format!("远端同步包无法解密，已中止推送以免覆盖：{e}"))?;
+          let remote = crate::sync_bundle::decrypt_sync_bundle_async(
+            encrypted,
+            passphrase.clone(),
+          )
+          .await
+          .map_err(|e| format!("远端同步包无法解密，已中止推送以免覆盖：{e}"))?;
           let cfg = self.webdav_config_snapshot().await;
           if remote.exported_at_ms > cfg.last_remote_exported_at_ms {
             let remote_ts = remote.exported_at_ms;
-            self.apply_sync_bundle(app, remote, include_proxy).await?;
+            self
+              .apply_sync_bundle(app, remote.clone(), include_proxy)
+              .await?;
             self
               .update_webdav_sync_meta(app, "推送前已合并远端更新", false, Some(remote_ts))
               .await;
           }
+          remote_payload = Some(remote);
         }
         Err(err) if err.contains("尚无备份") => {}
         Err(err) => {
@@ -15722,13 +14688,33 @@ impl SessionManager {
         }
       }
     }
-    let (payload, cookie_account_count) = self
-      .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref())
+    let (mut payload, mut cookie_account_count) = self
+      .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref(), true)
       .await?;
+    if let Some(remote) = &remote_payload {
+      // 全量推送永不删除休眠数据：远端独有休眠记录原样并回，
+      // 缺失 Cookie 用远端兜底（本地读不到不等于要删云端登录态）。
+      crate::sync_bundle::preserve_remote_dormant_records(&mut payload, remote);
+      if let Ok(mut cache) = self.sync_cookie_cache.lock() {
+        crate::sync_bundle::fill_missing_account_cookies(
+          &mut payload,
+          &mut cache,
+          &remote.account_cookies,
+          std::time::Instant::now(),
+        );
+      }
+      cookie_account_count = payload
+        .account_cookies
+        .values()
+        .filter(|l| !l.is_empty())
+        .count();
+    }
     let account_count = payload.accounts.len();
-    let fingerprint = crate::sync_bundle::sync_payload_fingerprint(&payload);
+    let fingerprint =
+      crate::sync_bundle::sync_payload_fingerprint_async(payload.clone()).await;
     let exported_at_ms = payload.exported_at_ms;
-    let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
+    let encrypted =
+      crate::sync_bundle::encrypt_sync_bundle_async(payload, passphrase).await?;
     let size_bytes = encrypted.len();
     let remote_url = crate::sync_bundle::upload_webdav_bundle(
       app,
@@ -15750,6 +14736,7 @@ impl SessionManager {
         .update_webdav_sync_meta(app, "已推送到 WebDAV", true, Some(exported_at_ms))
         .await;
       self.mark_webdav_synced_generation();
+      self.reset_webdav_auto_push_backoff();
     }
     Ok(crate::sync_bundle::WebDavPushResult {
       remote_url,
@@ -15780,7 +14767,8 @@ impl SessionManager {
       filename.as_deref(),
     )
     .await?;
-    let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)?;
+    let payload =
+      crate::sync_bundle::decrypt_sync_bundle_async(encrypted, passphrase).await?;
     let remote_ts = payload.exported_at_ms;
     let _ = self
       .persist_webdav_config(app, &url, &username, &password, filename.as_deref())
@@ -15790,6 +14778,7 @@ impl SessionManager {
       .update_webdav_sync_meta(app, "已从 WebDAV 拉取合并", true, Some(remote_ts))
       .await;
     self.mark_webdav_synced_generation();
+    self.reset_webdav_auto_push_backoff();
     Ok(res)
   }
 
@@ -15833,6 +14822,8 @@ impl SessionManager {
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
+    // 配置/口令变更后清退避与停推，立刻按新配置重试。
+    self.reset_webdav_auto_push_backoff();
     if enabled {
       // 开启后立即拉一次，让本机先对齐远端；拉取完成后的本地变更由 watcher 推送。
       let mgr = Arc::clone(self);
@@ -15888,7 +14879,12 @@ impl SessionManager {
         return;
       }
     };
-    let payload = match crate::sync_bundle::decrypt_sync_bundle(&encrypted, &cfg.sync_passphrase) {
+    let payload = match crate::sync_bundle::decrypt_sync_bundle_async(
+      encrypted,
+      cfg.sync_passphrase.clone(),
+    )
+    .await
+    {
       Ok(v) => v,
       Err(err) => {
         self
@@ -15915,6 +14911,7 @@ impl SessionManager {
           .update_webdav_sync_meta(app, "已自动拉取合并", true, Some(remote_ts))
           .await;
         self.mark_webdav_synced_generation();
+        self.reset_webdav_auto_push_backoff();
       }
       Err(err) => {
         self
@@ -15924,8 +14921,13 @@ impl SessionManager {
     }
   }
 
-  /// 自动推送：先合并远端更新（读不到远端则中止），内容指纹未变则跳过上传。
+  /// 自动推送治理（sync_bundle 状态机接线）：入口 gate（最小
+  /// 间隔/退避/口令停推），每轮 record 结果；组包 allow_cold=
+  /// false 只读热页，缺失 Cookie 靠缓存+远端兜底，冷读至多 1
+  /// 个账号摊平 CPU；加解密/指纹走 spawn_blocking。先合并远端
+  /// 更新（读不到远端则中止），内容指纹未变则跳过上传。
   pub async fn run_webdav_auto_push(self: &Arc<Self>, app: &AppHandle) {
+    use crate::sync_bundle::{CloudAutoPushOutcome, CloudAutoPushTrigger};
     let cfg = self.webdav_config_snapshot().await;
     if !Self::webdav_auto_ready(&cfg) {
       return;
@@ -15935,6 +14937,27 @@ impl SessionManager {
     if !Self::webdav_auto_ready(&cfg) {
       return;
     }
+    // watcher 脏触发：45s 最小间隔，防落盘风暴连推。
+    let gated = self
+      .webdav_auto_push_state
+      .lock()
+      .map(|mut st| {
+        st.gate(
+          CloudAutoPushTrigger::Dirty,
+          &cfg.sync_passphrase,
+          std::time::Instant::now(),
+        )
+      })
+      .unwrap_or(false);
+    if !gated {
+      return;
+    }
+    let record = |mgr: &Self, outcome: CloudAutoPushOutcome| {
+      if let Ok(mut st) = mgr.webdav_auto_push_state.lock() {
+        st.record(&outcome, std::time::Instant::now());
+      }
+    };
+    let mut remote_payload: Option<crate::sync_bundle::SyncBundlePayload> = None;
     match crate::sync_bundle::download_webdav_bundle(
       app,
       &cfg.url,
@@ -15945,10 +14968,20 @@ impl SessionManager {
     .await
     {
       Ok(encrypted) => {
-        let remote = match crate::sync_bundle::decrypt_sync_bundle(&encrypted, &cfg.sync_passphrase)
+        let remote = match crate::sync_bundle::decrypt_sync_bundle_async(
+          encrypted,
+          cfg.sync_passphrase.clone(),
+        )
+        .await
         {
           Ok(v) => v,
           Err(err) => {
+            // 远端解不开：同口令停推，改口令（gate 比对）才恢复，
+            // 避免每轮白烧下载+PBKDF2。
+            record(
+              self,
+              CloudAutoPushOutcome::FatalPassphrase(cfg.sync_passphrase.clone()),
+            );
             self
               .update_webdav_sync_meta(
                 app,
@@ -15963,9 +14996,10 @@ impl SessionManager {
         if remote.exported_at_ms > cfg.last_remote_exported_at_ms {
           let remote_ts = remote.exported_at_ms;
           if let Err(err) = self
-            .apply_sync_bundle(app, remote, cfg.auto_include_proxy)
+            .apply_sync_bundle(app, remote.clone(), cfg.auto_include_proxy)
             .await
           {
+            record(self, CloudAutoPushOutcome::RetryableError);
             self
               .update_webdav_sync_meta(
                 app,
@@ -15983,9 +15017,11 @@ impl SessionManager {
             fp.clear();
           }
         }
+        remote_payload = Some(remote);
       }
       Err(err) if err.contains("尚无备份") => {}
       Err(err) => {
+        record(self, CloudAutoPushOutcome::RetryableError);
         self
           .update_webdav_sync_meta(
             app,
@@ -15997,32 +15033,90 @@ impl SessionManager {
         return;
       }
     }
-    let (payload, _) = match self
-      .build_sync_bundle_payload(app, cfg.auto_include_proxy, None)
+    // allow_cold=false：只读热页 Cookie，不冷启动临时页。
+    let (mut payload, _) = match self
+      .build_sync_bundle_payload(app, cfg.auto_include_proxy, None, false)
       .await
     {
       Ok(v) => v,
       Err(err) => {
+        record(self, CloudAutoPushOutcome::RetryableError);
         self
           .update_webdav_sync_meta(app, &format!("自动推送失败：{err}"), false, None)
           .await;
         return;
       }
     };
-    let fingerprint = crate::sync_bundle::sync_payload_fingerprint(&payload);
+    let remote_cookies = remote_payload
+      .as_ref()
+      .map(|r| r.account_cookies.clone())
+      .unwrap_or_default();
+    if let Some(remote) = &remote_payload {
+      // 远端独有休眠记录原样并回，自动推送永不删除休眠数据。
+      crate::sync_bundle::preserve_remote_dormant_records(&mut payload, remote);
+    }
+    let fill_report = {
+      let mut cache = self
+        .sync_cookie_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      crate::sync_bundle::fill_missing_account_cookies(
+        &mut payload,
+        &mut cache,
+        &remote_cookies,
+        std::time::Instant::now(),
+      )
+    };
+    // 冷读至多 1 个：其余靠缓存/远端兜底，下一轮再补。
+    for key_str in fill_report
+      .cold_candidate_keys
+      .iter()
+      .take(crate::sync_bundle::MAX_COLD_COOKIE_READS_PER_PUSH)
+    {
+      let Some(acc) = payload
+        .accounts
+        .iter()
+        .find(|a| format!("{}:{}", a.provider_id.as_str(), a.uuid) == *key_str)
+        .cloned()
+      else {
+        continue;
+      };
+      let specs = self.read_account_cookie_specs(app, &acc, true).await;
+      let mut cache = self
+        .sync_cookie_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      crate::sync_bundle::record_cold_cookie_read(
+        &mut payload,
+        &mut cache,
+        key_str,
+        specs,
+        std::time::Instant::now(),
+      );
+    }
+    let fingerprint =
+      crate::sync_bundle::sync_payload_fingerprint_async(payload.clone()).await;
     let unchanged = self
       .webdav_last_pushed_fingerprint
       .lock()
       .map(|fp| !fp.is_empty() && *fp == fingerprint)
       .unwrap_or(false);
     if unchanged {
+      // 内容与上次推送一致：本轮治理周期完整跑通，记成功清退避。
+      record(self, CloudAutoPushOutcome::Succeeded);
       self.mark_webdav_synced_generation();
       return;
     }
     let exported_at_ms = payload.exported_at_ms;
-    let encrypted = match crate::sync_bundle::encrypt_sync_bundle(&payload, &cfg.sync_passphrase) {
+    let encrypted = match crate::sync_bundle::encrypt_sync_bundle_async(
+      payload,
+      cfg.sync_passphrase.clone(),
+    )
+    .await
+    {
       Ok(v) => v,
       Err(err) => {
+        record(self, CloudAutoPushOutcome::RetryableError);
         self
           .update_webdav_sync_meta(app, &format!("自动推送失败：{err}"), false, None)
           .await;
@@ -16043,18 +15137,21 @@ impl SessionManager {
         if let Ok(mut fp) = self.webdav_last_pushed_fingerprint.lock() {
           *fp = fingerprint;
         }
+        record(self, CloudAutoPushOutcome::Succeeded);
         self
           .update_webdav_sync_meta(app, "已自动推送到 WebDAV", true, Some(exported_at_ms))
           .await;
         self.mark_webdav_synced_generation();
       }
       Err(err) => {
+        record(self, CloudAutoPushOutcome::RetryableError);
         self
           .update_webdav_sync_meta(app, &format!("自动推送失败：{err}"), false, None)
           .await;
       }
     }
   }
+
 
   /// 窗口切回前台时触发自动拉取，60 秒冷却防频繁切换刷请求。
   pub fn trigger_webdav_auto_pull_on_focus(self: &Arc<Self>, app: &AppHandle) {
@@ -16379,7 +15476,7 @@ impl SessionManager {
             .store
             .accounts
             .iter()
-            .filter(|a| a.auth_state == AuthState::Authenticated)
+            .filter(|a| a.auth_state == AuthState::Authenticated && a.provider_id.is_builtin())
             .map(|a| AccountKey {
               provider_id: a.provider_id.clone(),
               uuid: a.uuid.clone(),
@@ -16406,10 +15503,7 @@ impl SessionManager {
             .filter(|a| {
               a.auth_state == AuthState::Authenticated
                 && a.lightweight_chat
-                && (a.provider_id.is_hark() || a.provider_id.is_muse() || a.provider_id.is_gemini())
-                // Gemini 网页热页开着也刷新：refresh 内部改走只读
-                // session 解析+用量探测，不轮换 Cookie、不关网页页，
-                // 日常网页模式额度也能更新。
+                && (a.provider_id.is_hark() || a.provider_id.is_muse())
             })
             .map(|a| AccountKey {
               provider_id: a.provider_id.clone(),
@@ -16486,10 +15580,9 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       {
-        ((cfg!(mobile)
+        cfg!(mobile)
           && (key.provider_id.is_hark() || key.provider_id.is_muse())
-          && acc.lightweight_chat)
-          || key.provider_id.is_gemini())
+          && acc.lightweight_chat
           && acc.auth_state != AuthState::Authenticated
       } else {
         false
@@ -16697,7 +15790,7 @@ impl SessionManager {
                 if let Some(main_win) = app.get_window("main") {
                   let _ = main_win.set_title(&title);
                 }
-                let need_watcher = !watcher_running && !key.provider_id.is_gemini();
+                let need_watcher = !watcher_running;
                 if let Some(entry) = locked.warm_pool.get_mut(&key) {
                   entry.last_used_ms = now_ms();
                   if need_watcher {
@@ -16996,7 +16089,7 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn record_recent_download(&self, download_id: u64, path: PathBuf) {
-    let mut recent = self.recent_downloads.lock().unwrap();
+    let mut recent = self.recent_downloads.lock().unwrap_or_else(|e| e.into_inner());
     recent.insert(download_id, path);
     while recent.len() > 32 {
       if let Some(&oldest_id) = recent.keys().min() {
@@ -17219,7 +16312,7 @@ impl SessionManager {
     if get("policy").is_some() && get("signature").is_some() {
       return true;
     }
-    // 签名时强制视频内容类型（Gemini 等生成的视频下载链接）。
+    // 签名时强制视频内容类型（AI 生成的视频下载链接）。
     if let Some(v) = get("response-content-type") {
       if v.trim().to_ascii_lowercase().starts_with("video") {
         return true;
@@ -17317,7 +16410,7 @@ impl SessionManager {
         let filename = Self::extract_download_filename(Some(resolved_dest.as_path()), &url);
         pending
           .lock()
-          .unwrap()
+          .unwrap_or_else(|e| e.into_inner())
           .entry(url.as_str().to_string())
           .or_default()
           .push_back((download_id, resolved_dest));
@@ -17334,7 +16427,7 @@ impl SessionManager {
       }
       tauri::webview::DownloadEvent::Finished { url, path, success } => {
         let entry = {
-          let mut map = pending.lock().unwrap();
+          let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
           let popped = map.get_mut(url.as_str()).and_then(VecDeque::pop_front);
           if map.get(url.as_str()).is_some_and(VecDeque::is_empty) {
             map.remove(url.as_str());
@@ -17400,13 +16493,6 @@ impl SessionManager {
     let allow_blank_nav = Arc::clone(&allow_blank);
     let spec_for_nav = provider_spec.clone();
     let key_for_nav = key.clone();
-    let label_for_nav = webview_label.to_string();
-    let profile_dir_for_nav = profile_dir.to_path_buf();
-    // Gemini workspace 同页导航防重入（补 authuser / 401 重试 /
-    // 探针去抖共用一份，视图级生命周期）。
-    let workspace_guard: GeminiWorkspaceNavGuard =
-      Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let guard_for_nav = Arc::clone(&workspace_guard);
 
     let alive_popup = Arc::clone(&alive_flag);
     let active_vid_popup = Arc::clone(&self.active_view_id);
@@ -17414,9 +16500,6 @@ impl SessionManager {
     let app_for_popup = app.clone();
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
-    let label_for_popup = webview_label.to_string();
-    let profile_dir_for_popup = profile_dir.to_path_buf();
-    let guard_for_popup = Arc::clone(&workspace_guard);
     let popup_counter = Arc::new(AtomicU64::new(1));
 
     let alive_load = Arc::clone(&alive_flag);
@@ -17513,31 +16596,13 @@ impl SessionManager {
     if key_for_load.provider_id.is_muse() {
       builder = builder.initialization_script(crate::page_obs::PAGE_OBS_INIT_JS);
     }
-    // Gemini 网页实验尽量接近原生网页：不装 Muse/Hark 的登录捕获、
-    // 网络钩子、emoji 观察器与协议抓包脚本。它们会包装 fetch/XHR/WS、
-    // 克隆响应流并跑 MutationObserver/interval，在 Gemini 重页面上
-    // 抢主线程，表现为卡顿与功能点击迟迟无响应。只保留外链拦截
-    // （无外发/无日志桥）；卡片报错不自动重试，Boss 手动处理，
-    // 只留只读探针诊断（card_probe / tracking_prevention 日志）；
-    // 导航/弹窗/下载仍由 Rust 侧回调把关，登录拦截语义不变。
-    let mut builder = if key_for_load.provider_id.is_gemini() {
-      crate::page_obs::record_key(
-        &key_for_load,
-        Some(view_instance_id),
-        "life",
-        "scripts",
-        serde_json::json!({ "result": "gemini_minimal" }),
-      );
-      builder.initialization_script(external_links_script)
-    } else {
-      builder
+    let mut builder = builder
         .initialization_script(LOGIN_CAPTURE_INIT_JS)
         .initialization_script(BACKGROUND_RAF_INIT_JS)
         .initialization_script(EMOJI_FALLBACK_INIT_JS)
         .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
         .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
-        .initialization_script(external_links_script)
-    };
+        .initialization_script(external_links_script);
 
     if key_for_load.provider_id.is_hark() {
       builder = builder.initialization_script(
@@ -17595,55 +16660,6 @@ impl SessionManager {
           }
         }),
       );
-      // Gemini workspace（docs/drive）同页导航：链接无 authuser
-      // 时拦下原导航，异步补账号持久化序号后同页打开（文档按默
-      // 认账号打开与所属账号不一致会 401）；已有 authuser 或我们
-      // 自己改写/重试的导航直接放行，并挂落地探针记结果类别、
-      // 401 时去序号重试一次。下载链接不拦，accounts.google.com
-      // 不在此列，登录拦截不变。
-      if key_for_nav.provider_id.is_gemini()
-        && crate::providers::is_gemini_workspace_url(url)
-        && !Self::has_explicit_download_hint(url)
-      {
-        if crate::providers::gemini_workspace_has_authuser(url)
-          || Self::workspace_guard_seen(
-            &guard_for_nav,
-            Self::workspace_guard_key("nav", url),
-            std::time::Duration::from_secs(60),
-          )
-        {
-          Self::spawn_gemini_workspace_probe(
-            app_for_nav.clone(),
-            label_for_nav.clone(),
-            key_for_nav.clone(),
-            view_instance_id,
-            profile_dir_for_nav.clone(),
-            Arc::clone(&guard_for_nav),
-            Arc::clone(&alive_nav),
-            url.clone(),
-          );
-          return true;
-        }
-        let app_ws = app_for_nav.clone();
-        let label_ws = label_for_nav.clone();
-        let key_ws = key_for_nav.clone();
-        let profile_dir_ws = profile_dir_for_nav.clone();
-        let guard_ws = Arc::clone(&guard_for_nav);
-        let target = url.clone();
-        tauri::async_runtime::spawn(async move {
-          Self::navigate_gemini_workspace(
-            app_ws,
-            label_ws,
-            key_ws,
-            view_instance_id,
-            profile_dir_ws,
-            guard_ws,
-            target,
-          )
-          .await;
-        });
-        return false;
-      }
       match decision {
         NavigationDecision::AllowBlank => true,
         NavigationDecision::AllowHttps => true,
@@ -17700,73 +16716,6 @@ impl SessionManager {
           let _ = open::that_detached(unwrapped.as_str());
           return tauri::webview::NewWindowResponse::Deny;
         }
-      }
-      // Gemini 回复里的 Google 文档/云端硬盘链接多为新窗口打开：
-      // 交系统浏览器会丢账号隔离 profile 登录态与账号代理，文档
-      // 打不开/渲染错误。改同页导航（同 profile/代理/登录态），
-      // 顶栏刷新回 Gemini 入口；accounts.google.com 不在此列，
-      // 仍走登录拦截，Cookie 读取/同步作用域不扩大。
-      if key_for_popup.provider_id.is_gemini()
-        && crate::providers::is_gemini_workspace_url(&url)
-        && !Self::has_explicit_download_hint(&url)
-      {
-        crate::page_obs::record_key(
-          &key_for_popup,
-          Some(view_instance_id),
-          "life",
-          "popup_blocked",
-          serde_json::json!({
-            "host": crate::page_obs::url_host_cat(&url),
-            "path": crate::page_obs::url_path_cat(&url),
-            "result": "in_page"
-          }),
-        );
-        // 同页打开前补 authuser（链接无序号且账号有持久化序号
-        // 时）；落地探针由同页导航回调挂载，401 去序号重试一次。
-        let app_nav = app_for_popup.clone();
-        let label_nav = label_for_popup.clone();
-        let key_nav = key_for_popup.clone();
-        let profile_dir_nav = profile_dir_for_popup.clone();
-        let guard_nav = Arc::clone(&guard_for_popup);
-        let target = url.clone();
-        tauri::async_runtime::spawn(async move {
-          Self::navigate_gemini_workspace(
-            app_nav,
-            label_nav,
-            key_nav,
-            view_instance_id,
-            profile_dir_nav,
-            guard_nav,
-            target,
-          )
-          .await;
-        });
-        return tauri::webview::NewWindowResponse::Deny;
-      }
-      // Gemini 弹窗窗没有账号 profile/代理绑定（通用弹窗实现），
-      // 放行会静默直连且无登录态：实验版一律拦截，https 外链交
-      // 系统浏览器，accounts.google.com 仍走上面的登录拦截语义。
-      if key_for_popup.provider_id.is_gemini()
-        && !matches!(
-          classify_top_level_url(&spec_for_popup, &url, true),
-          NavigationDecision::ExternalGoogleOAuth | NavigationDecision::AllowBlank
-        )
-      {
-        crate::page_obs::record_key(
-          &key_for_popup,
-          Some(view_instance_id),
-          "life",
-          "popup_blocked",
-          serde_json::json!({
-            "host": crate::page_obs::url_host_cat(&url),
-            "path": crate::page_obs::url_path_cat(&url),
-            "result": "external"
-          }),
-        );
-        if matches!(url.scheme(), "https" | "http") && !Self::has_explicit_download_hint(&url) {
-          let _ = open::that_detached(url.as_str());
-        }
-        return tauri::webview::NewWindowResponse::Deny;
       }
       let decision = classify_top_level_url(&spec_for_popup, &url, true);
       match decision {
@@ -18247,17 +17196,6 @@ impl SessionManager {
     platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
     #[cfg(windows)]
     platform::configure_windows_timezone(webview, timezone.as_deref()).await?;
-    #[cfg(windows)]
-    if key.provider_id.is_gemini() {
-      let result = platform::relax_windows_gemini_tracking_prevention(webview).await;
-      crate::page_obs::record_key(
-        key,
-        Some(view_instance_id),
-        "life",
-        "tracking_prevention",
-        serde_json::json!({ "result": result }),
-      );
-    }
     #[cfg(not(windows))]
     let _ = timezone;
     #[cfg(target_os = "macos")]
@@ -18285,7 +17223,7 @@ impl SessionManager {
       .await?;
     }
     #[cfg(windows)]
-    if uses_proxy || key.provider_id.is_gemini() {
+    if uses_proxy {
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
@@ -18333,13 +17271,6 @@ impl SessionManager {
                   "result": "failed"
                 }),
               );
-              // Gemini 导航被取消/未知状态不立即判死：重定向链取消时
-              // 页面可能已加载，交给 watchdog 探针救援；真失败才丢弃。
-              if key.provider_id.is_gemini()
-                && matches!(failure.reason, "canceled" | "unknown_status")
-              {
-                return;
-              }
               mgr.fail_initial_proxy_load(
                 &app,
                 key,
@@ -18358,28 +17289,6 @@ impl SessionManager {
       .await?;
     }
 
-    // Gemini 网页实验入口固定 Agent 页；多 Google 账号带持久化
-    // 序号 /u/<n>/agent，避免进默认号或跳账号选择器（与协议侧
-    // 身份保持一致）。只改入口，页面内导航不锁定。
-    #[cfg(windows)]
-    let entry_url_str = if key.provider_id.is_gemini()
-      && entry_url_str == "https://gemini.google.com/app"
-    {
-      // Cookie 读失败也保持 Agent 入口（无序号），不回落 /app。
-      let auth_user =
-        Self::gemini_persisted_auth_user_for_webview(webview, &profile_dir).await;
-      crate::protocol_gemini::gemini_web_entry_url(auth_user)
-    } else {
-      entry_url_str
-    };
-    #[cfg(not(windows))]
-    let entry_url_str = if key.provider_id.is_gemini()
-      && entry_url_str == "https://gemini.google.com/app"
-    {
-      crate::protocol_gemini::gemini_web_entry_url(None)
-    } else {
-      entry_url_str
-    };
     let entry_url = entry_url_str
       .parse()
       .map_err(|err| format!("服务入口地址错误: {err}"))?;
@@ -18402,35 +17311,9 @@ impl SessionManager {
         "proxy": uses_proxy
       }),
     );
-    #[cfg(windows)]
-    if key.provider_id.is_gemini() {
-      // 导航前把协议轮换的 PSIDTS 注入网页仓；注入失败不阻断
-      // 打开（网页仓原 Cookie 可能仍有效），失效时走重新登录路径。
-      let _ = Self::sync_gemini_rotated_cookie_to_webview(webview, &profile_dir).await;
-    }
-    let entry_url_for_watchdog = entry_url.clone();
     webview.navigate(entry_url).map_err(|err| format!("导航到服务入口失败: {err}"))?;
 
-    if key.provider_id.is_gemini() {
-      let mgr = Arc::clone(self);
-      let app = app.clone();
-      let key = key.clone();
-      let webview = webview.clone();
-      let load_gen = Arc::clone(load_gen);
-      tauri::async_runtime::spawn(async move {
-        mgr
-          .gemini_load_watchdog(
-            &app,
-            key,
-            view_instance_id,
-            webview,
-            load_gen,
-            entry_url_for_watchdog,
-            uses_proxy,
-          )
-          .await;
-      });
-    } else if uses_proxy {
+    if uses_proxy {
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
@@ -18489,385 +17372,6 @@ impl SessionManager {
     }
   }
 
-  /// Gemini 网页实验页面状态探针：只读 location/readyState/正文长度，
-  /// 不回传正文、标题或完整 URL（日志只记主机/路径类别）。
-  #[cfg(desktop)]
-  async fn eval_gemini_page_state(
-    webview: &tauri::Webview,
-  ) -> Option<(Url, String, u64)> {
-    let script = r#"(() => {
-      try {
-        const text = document.body ? (document.body.textContent || '') : '';
-        return JSON.stringify({
-          href: location.href,
-          ready: document.readyState || 'unknown',
-          textLen: text.trim().length
-        });
-      } catch (_) {
-        return JSON.stringify({ href: 'about:blank', ready: 'unknown', textLen: 0 });
-      }
-    })()"#;
-    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
-    let tx_cell = Arc::new(std::sync::Mutex::new(Some(tx)));
-    let tx_inner = Arc::clone(&tx_cell);
-    webview
-      .eval_with_callback(script, move |raw| {
-        if let Some(sender) = tx_inner.lock().unwrap().take() {
-          let _ = sender.send(raw);
-        }
-      })
-      .ok()?;
-    let raw = tokio::time::timeout(std::time::Duration::from_millis(900), rx)
-      .await
-      .ok()?
-      .ok()?;
-    let inner = serde_json::from_str::<String>(&raw).ok()?;
-    let val = serde_json::from_str::<serde_json::Value>(&inner).ok()?;
-    let href = val.get("href").and_then(|v| v.as_str())?;
-    let url = Url::parse(href).ok()?;
-    let ready = val
-      .get("ready")
-      .and_then(|v| v.as_str())
-      .unwrap_or("unknown")
-      .to_string();
-    let text_len = val.get("textLen").and_then(|v| v.as_u64()).unwrap_or(0);
-    Some((url, ready, text_len))
-  }
-
-  /// Gemini 卡片探针诊断：paint_ready 后约 12 秒只读统计 iframe
-  /// 数量、usercontent.goog/Google 帧数量、页面是否含卡片错误
-  /// 文案，记 life/card_probe。帧内跨站加载 Rust 侧看不见，这条
-  /// 用来区分「帧没建起来 / 帧在但报错 / 帧在且无错」。每次导航
-  /// （view_instance_id + load_gen）最多一次；视图失效或 eval
-  /// 失败静默，不回传 URL/正文。
-  #[cfg(desktop)]
-  fn spawn_gemini_card_probe(
-    app: AppHandle,
-    key: AccountKey,
-    view_instance_id: u64,
-    webview_label: String,
-    alive_flag: Arc<AtomicBool>,
-    load_gen: Arc<AtomicU64>,
-    expected_load_gen: u64,
-  ) {
-    static PROBED: std::sync::OnceLock<std::sync::Mutex<HashSet<u64>>> =
-      std::sync::OnceLock::new();
-    {
-      let probed = PROBED.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
-      let Ok(mut probed) = probed.lock() else {
-        return;
-      };
-      if probed.len() > 512 {
-        probed.clear();
-      }
-      if !probed.insert(view_instance_id) {
-        return;
-      }
-    }
-    tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-      let still_valid = || {
-        alive_flag.load(Ordering::SeqCst)
-          && load_gen.load(Ordering::SeqCst) == expected_load_gen
-      };
-      if !still_valid() {
-        return;
-      }
-      let Some(webview) = app.get_webview(&webview_label) else {
-        return;
-      };
-      let script = r#"(() => {
-        try {
-          if ((location.hostname || '').toLowerCase() !== 'gemini.google.com') return null;
-          const frames = document.querySelectorAll('iframe');
-          let googleFrames = 0;
-          for (const frame of frames) {
-            try {
-              const host = new URL(frame.src || '', location.href).hostname.toLowerCase();
-              if (host === 'usercontent.goog' || host.endsWith('.usercontent.goog') ||
-                  host === 'google.com' || host.endsWith('.google.com') ||
-                  host.endsWith('.googleapis.com') || host.endsWith('.gstatic.com') ||
-                  host.endsWith('.googleusercontent.com')) {
-                googleFrames += 1;
-              }
-            } catch (_) {}
-          }
-          const text = document.body ? (document.body.textContent || '') : '';
-          return JSON.stringify({
-            frames: frames.length,
-            googleFrames,
-            error: text.includes("Couldn't load this content") ||
-              text.includes('Couldn’t load this content')
-          });
-        } catch (_) {
-          return null;
-        }
-      })()"#;
-      let Some(val) = Self::eval_json_callback(&webview, script).await else {
-        return;
-      };
-      if !still_valid() {
-        return;
-      }
-      let (Some(frames), Some(google_frames), Some(error)) = (
-        val.get("frames").and_then(|v| v.as_u64()),
-        val.get("googleFrames").and_then(|v| v.as_u64()),
-        val.get("error").and_then(|v| v.as_bool()),
-      ) else {
-        return;
-      };
-      crate::page_obs::record_key(
-        &key,
-        Some(view_instance_id),
-        "life",
-        "card_probe",
-        serde_json::json!({
-          "frames": frames,
-          "google_frames": google_frames,
-          "error": error
-        }),
-      );
-    });
-  }
-
-  /// Gemini 网页实验加载 watchdog（30 秒分阶段）：
-  /// NavigationCompleted 可能因重定向链取消而永不成功回调，页面其实
-  /// 已加载；旧逻辑只等 paint_ready/navigation_reached，30 秒误判
-  /// 超时并丢弃。现分阶段探针：页面已在 Gemini/Google 允许域且
-  /// interactive/complete 或已有正文，就救援放行；/u/<n>/agent 卡
-  /// 空白时回退 /agent 一次；最终仍不行按探针结果分类提示。
-  #[cfg(desktop)]
-  #[allow(clippy::too_many_arguments)]
-  async fn gemini_load_watchdog(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    key: AccountKey,
-    view_instance_id: u64,
-    webview: tauri::Webview,
-    load_gen: Arc<AtomicU64>,
-    entry_url: Url,
-    uses_proxy: bool,
-  ) {
-    let started = std::time::Instant::now();
-    let mut fallback_done = false;
-    let mut last_state: Option<(Url, String, u64)> = None;
-    for delay_secs in [5_u64, 7, 8, 10] {
-      tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-      {
-        let locked = self.inner.lock().await;
-        let Some(entry) = locked.warm_pool.get(&key) else {
-          return;
-        };
-        if entry.view_instance_id != view_instance_id
-          || entry.paint_ready
-          || entry.navigation_reached
-        {
-          return;
-        }
-      }
-      let state = Self::eval_gemini_page_state(&webview).await;
-      let elapsed_ms = started.elapsed().as_millis() as u64;
-      match &state {
-        Some((url, ready, text_len)) => {
-          crate::page_obs::record_key(
-            &key,
-            Some(view_instance_id),
-            "life",
-            "load_probe",
-            serde_json::json!({
-              "host": crate::page_obs::url_host_cat(url),
-              "path": crate::page_obs::url_path_cat(url),
-              "ready_state": if matches!(ready.as_str(), "loading" | "interactive" | "complete") {
-                ready.as_str()
-              } else {
-                "unknown"
-              },
-              "n": (*text_len).min(100_000),
-              "ms": elapsed_ms,
-              "proxy": uses_proxy
-            }),
-          );
-        }
-        None => {
-          crate::page_obs::record_key(
-            &key,
-            Some(view_instance_id),
-            "life",
-            "load_probe",
-            serde_json::json!({
-              "host": "unknown",
-              "path": "other",
-              "ready_state": "unknown",
-              "reason": "probe_fail",
-              "ms": elapsed_ms,
-              "proxy": uses_proxy
-            }),
-          );
-        }
-      }
-      if let Some((url, ready, text_len)) = &state {
-        let spec = resolve_provider(&key.provider_id);
-        let allowed = spec
-          .as_ref()
-          .is_some_and(|spec| {
-            classify_top_level_url(spec, url, false) == NavigationDecision::AllowHttps
-          });
-        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        let google_host = host == "gemini.google.com"
-          || host == "google.com"
-          || host.ends_with(".google.com");
-        let usable = allowed
-          && google_host
-          && (matches!(ready.as_str(), "interactive" | "complete") || *text_len > 20);
-        if usable {
-          crate::page_obs::record_key(
-            &key,
-            Some(view_instance_id),
-            "life",
-            "load_rescued",
-            serde_json::json!({
-              "host": crate::page_obs::url_host_cat(url),
-              "path": crate::page_obs::url_path_cat(url),
-              "ready_state": if matches!(ready.as_str(), "loading" | "interactive" | "complete") {
-                ready.as_str()
-              } else {
-                "unknown"
-              },
-              "ms": elapsed_ms,
-              "proxy": uses_proxy,
-              "rescued": true,
-              "result": "rescued"
-            }),
-          );
-          // 认领新一代 load_gen，旧等待循环作废；后续 Finished
-          // 回调再增代，paint 已就绪时只补 watcher/提交语义。
-          let expected_gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
-          self
-            .wait_paint_and_finalize_desktop(
-              app,
-              key.clone(),
-              view_instance_id,
-              url.clone(),
-              expected_gen,
-              false,
-            )
-            .await;
-          return;
-        }
-        // /u/<n>/agent 卡空白：回退普通 /agent 一次（序号可能已
-        // 失效）；仍保持 Agent 页，不回落 /app。
-        if !fallback_done
-          && elapsed_ms >= 12_000
-          && entry_url.path().starts_with("/u/")
-          && (url.as_str() == "about:blank" || *text_len == 0)
-        {
-          fallback_done = true;
-          if let Ok(fallback) =
-            Url::parse(&crate::protocol_gemini::gemini_web_entry_url(None))
-          {
-            crate::page_obs::record_key(
-              &key,
-              Some(view_instance_id),
-              "life",
-              "entry_nav",
-              serde_json::json!({
-                "host": "gemini",
-                "path": "agent",
-                "proxy": uses_proxy,
-                "reason": "not_ready"
-              }),
-            );
-            let _ = webview.navigate(fallback);
-          }
-        }
-      }
-      last_state = state;
-    }
-
-    // 30 秒仍未就绪：按最后探针分类，不再只说“加载超时”。
-    let (reason, notice) = match &last_state {
-      Some((url, _, _))
-        if url
-          .host_str()
-          .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com")) =>
-      {
-        (
-          "login_redirect",
-          "Gemini 网页登录态已失效（被重定向到 Google 登录）：请用系统浏览器重新登录或更新 Cookie，不要在内嵌页里输入 Google 密码",
-        )
-      }
-      Some((url, _, _)) if url.as_str() == "about:blank" => (
-        "blank",
-        "Gemini 网页加载超时：页面未开始导航（空白页），请检查该账号代理连接后重试；协议单聊不受影响",
-      ),
-      Some((url, _, _))
-        if !matches!(
-          crate::page_obs::url_host_cat(url),
-          "gemini" | "google" | "google_auth"
-        ) =>
-      {
-        (
-          "blocked_host",
-          "Gemini 网页加载超时：页面被重定向到未放行域名并已拦截，请重试或切回协议单聊",
-        )
-      }
-      Some(_) => (
-        "not_ready",
-        "Gemini 网页加载超时：页面已到达 Gemini 但长时间未就绪，可能是代理或资源加载缓慢，请重试或切回协议单聊",
-      ),
-      None => (
-        "probe_fail",
-        "Gemini 网页加载超时：页面无响应，请检查该账号代理连接后重试；协议单聊不受影响",
-      ),
-    };
-    crate::page_obs::record_key(
-      &key,
-      Some(view_instance_id),
-      "life",
-      "load_timeout",
-      serde_json::json!({
-        "host": last_state
-          .as_ref()
-          .map(|(url, _, _)| crate::page_obs::url_host_cat(url))
-          .unwrap_or("unknown"),
-        "path": last_state
-          .as_ref()
-          .map(|(url, _, _)| crate::page_obs::url_path_cat(url))
-          .unwrap_or("other"),
-        "ready_state": last_state
-          .as_ref()
-          .map(|(_, ready, _)| {
-            if matches!(ready.as_str(), "loading" | "interactive" | "complete") {
-              ready.as_str()
-            } else {
-              "unknown"
-            }
-          })
-          .unwrap_or("unknown"),
-        "reason": reason,
-        "ms": started.elapsed().as_millis() as u64,
-        "proxy": uses_proxy,
-        "result": "discarded"
-      }),
-    );
-    if reason == "login_redirect" {
-      let mut locked = self.inner.lock().await;
-      if let Some(acc) = locked
-        .store
-        .accounts
-        .iter_mut()
-        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-      {
-        acc.auth_state = AuthState::Unknown;
-      }
-      let _ = save_store_atomic(&locked.store_path, &locked.store);
-    }
-    self
-      .fail_initial_proxy_load(app, key, view_instance_id, notice)
-      .await;
-  }
-
-  #[cfg(desktop)]
   async fn open_desktop_session(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -19014,7 +17518,7 @@ impl SessionManager {
     let tx_inner = Arc::clone(&tx_cell);
     if webview
       .eval_with_callback(DOM_PAINT_READY_JS, move |raw| {
-        if let Some(sender) = tx_inner.lock().unwrap().take() {
+        if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = sender.send(raw);
         }
       })
@@ -19204,28 +17708,11 @@ impl SessionManager {
           return;
         }
         entry.paint_ready = true;
-        if key.provider_id.is_gemini() {
-          crate::page_obs::record_key(
-            &key,
-            Some(view_instance_id),
-            "life",
-            "paint_ready",
-            serde_json::json!({
-              "host": crate::page_obs::url_host_cat(&loaded_url),
-              "path": crate::page_obs::url_path_cat(&loaded_url),
-              "paint_ready": true,
-              "navigation_reached": true
-            }),
-          );
-        }
         if is_foreground_waiting {
           entry.staged_painted = true;
         }
         entry.last_url = Some(loaded_url);
-        // Gemini 网页实验不跑身份/额度 watcher：探针对 Gemini 只会
-        // 返回 loading，却每几秒 eval 扫 DOM 抢主线程。登录失效由
-        // 导航拦截与协议校验把关。
-        if !entry.watcher_running && !key.provider_id.is_gemini() {
+        if !entry.watcher_running {
           entry.watcher_running = true;
           need_watcher = true;
         }
@@ -19273,18 +17760,6 @@ impl SessionManager {
         (Some(Self::snapshot_from_locked(&locked)), need_watcher, Some(probe_notify))
       }
     };
-
-    if key.provider_id.is_gemini() {
-      Self::spawn_gemini_card_probe(
-        app.clone(),
-        key.clone(),
-        view_instance_id,
-        wv_label.clone(),
-        Arc::clone(&alive_flag),
-        Arc::clone(&load_gen),
-        expected_load_gen,
-      );
-    }
 
     if let Some(probe_notify) = probe_notify_opt {
       if start_watcher {
@@ -19504,8 +17979,6 @@ impl SessionManager {
           .find(|a| {
             a.provider_id == key.provider_id
               && a.uuid == key.uuid
-              // Gemini 网页实验只手动打开，悬停不预热（风控/资源）。
-              && !a.provider_id.is_gemini()
               && !Self::uses_native_direct_stage(a)
           })
           .cloned()
@@ -19574,9 +18047,9 @@ impl SessionManager {
             HashSet::new()
           };
           let is_eligible_cold = |a: &AccountRecord| {
-            // Gemini 永不自动预热：lightweight 恒真已排除，这里
-            // 再显式守一道，网页实验开启也不例外。
-            if a.lightweight_chat || a.provider_id.is_gemini() {
+            // 休眠账号（已移除平台）永不预热：resolve_provider 为
+            // None 已排除，lightweight 恒真再守一道。
+            if a.lightweight_chat {
               return false;
             }
             if !resolve_provider(&a.provider_id).is_some_and(|s| s.info.enabled) {
@@ -20393,7 +18866,7 @@ impl SessionManager {
           }
         }
         tick_count = tick_count.saturating_add(1);
-        // 非当前平台的隐藏页降速（#77 只降 Gemini 前台时，现对称化：
+        // 非当前平台的隐藏页降速（#77 只降单一平台前台时，现对称化：
         // Hark 前台时 Muse 后台页同样每 6.5s eval 身份探针+quota
         // 手术跟前台重页面抢主线程/GPU，表现为卡顿/加载慢）。
         // tick>=6 后额外等 23.5s（约 30s 一轮），切回该平台自动恢复；
@@ -20769,7 +19242,7 @@ impl SessionManager {
     let tx_inner = Arc::clone(&tx_cell);
     webview
       .eval_with_callback(&script, move |raw| {
-        if let Some(sender) = tx_inner.lock().unwrap().take() {
+        if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = sender.send(raw);
         }
       })
@@ -20862,7 +19335,7 @@ impl SessionManager {
 
   fn is_view_instance_valid(locked: &InnerState, key: &AccountKey, view_instance_id: u64) -> bool {
     if view_instance_id == 0
-      && (key.provider_id.is_hark() || key.provider_id.is_muse() || key.provider_id.is_gemini())
+      && (key.provider_id.is_hark() || key.provider_id.is_muse())
     {
       return true;
     }
@@ -21407,6 +19880,7 @@ impl SessionManager {
     view_instance_id: u64,
   ) {
     self.invalidate_windows_protocol_cookie_cache(&key);
+    self.invalidate_sync_cookie_cache(&key);
     let snap_opt = {
       let mut locked = self.inner.lock().await;
       Self::apply_logged_out_state_locked(&mut locked, &key, view_instance_id)
@@ -21414,28 +19888,6 @@ impl SessionManager {
 
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
-      // Gemini 登录失效：关掉网页热页回落登录卡，不让未登录网页
-      // 留在舞台上诱导内嵌登录。偏好保留，重登后恢复。
-      #[cfg(desktop)]
-      if key.provider_id.is_gemini() {
-        let snap2 = {
-          let mut locked = self.inner.lock().await;
-          let mut changed = false;
-          if let Some(entry) = locked.warm_pool.remove(&key) {
-            Self::close_warm_entry(app, entry);
-            changed = true;
-          }
-          if changed {
-            Self::apply_desktop_layout_locked(app, &locked);
-            Some(Self::snapshot_from_locked(&locked))
-          } else {
-            None
-          }
-        };
-        if let Some(snap2) = snap2 {
-          self.emit_snapshot(app, &snap2);
-        }
-      }
     }
   }
 
@@ -21851,6 +20303,16 @@ impl SessionManager {
         members.push(key);
         continue;
       }
+      let already_member = allowed_existing.is_some_and(|ex| ex.contains(&key));
+      if key.provider_id.is_dormant() {
+        // 已移除平台的存量成员保留资格（账号记录缺失/已登出也
+        // 不静默删成员）；新加入休眠账号明确拒绝。
+        if already_member {
+          members.push(key);
+          continue;
+        }
+        return Err("该账号所属平台已移除，当前版本不可用，不能新加入群聊（数据保留）".to_string());
+      }
       let Some(acc) = locked
         .store
         .accounts
@@ -21859,10 +20321,9 @@ impl SessionManager {
       else {
         return Err("所选账号不存在或已被移除".to_string());
       };
-      if acc.auth_state == AuthState::LoggedOut {
+      if acc.auth_state == AuthState::LoggedOut && !already_member {
         return Err(format!("账号「{}」已退出登录，不能加入群聊", acc.alias));
       }
-      let already_member = allowed_existing.is_some_and(|ex| ex.contains(&key));
       if !already_member && !Self::is_account_group_eligible(acc, now) {
         return Err(format!(
           "账号「{}」尚未完成有效登录（或登录态已过期）",
@@ -21919,8 +20380,10 @@ impl SessionManager {
       "Muse"
     } else if provider_id.is_hark() {
       "Hark"
-    } else if provider_id.is_gemini() {
-      "Gemini"
+    } else if provider_id.is_dormant() {
+      // 已移除平台的存量成员：@别名(已移除) 可明确点名，发送时
+      // 由调度层明确提示不可用，不静默吞掉。
+      "已移除"
     } else if provider_id.is_api() {
       "API"
     } else if provider_id.is_cli() {
@@ -22280,8 +20743,20 @@ impl SessionManager {
         .position(|g| g.id == group_id)
         .ok_or_else(|| "未找到对应的群聊".to_string())?;
       let existing_members = locked.store.group_chats[idx].members.clone();
-      let valid_members =
+      let submitted_members =
         Self::normalize_group_members(&locked, members, Some(&existing_members))?;
+      // 防御：提交名单漏了已移除平台的存量成员时按原顺序补回，
+      // 编辑群聊不能静默删掉休眠成员（角色/绑定/投递随之保留）。
+      let mut valid_members: Vec<AccountKey> = existing_members
+        .iter()
+        .filter(|m| submitted_members.contains(m) || m.provider_id.is_dormant())
+        .cloned()
+        .collect();
+      for m in submitted_members {
+        if !valid_members.contains(&m) {
+          valid_members.push(m);
+        }
+      }
 
       let prev_name = locked.store.group_chats[idx].name.clone();
       let prev_roles = locked.store.group_chats[idx].member_roles.clone();
@@ -23053,8 +21528,22 @@ impl SessionManager {
       eligible_members.iter().map(|(k, _)| k.clone()).collect();
     let (mention_all, mentioned_keys) =
       Self::parse_at_mentions_preferring(trimmed_content, &all_members, &eligible_keys);
+    // 已移除平台的存量成员被跳过时明确提示，不静默少发。
+    let dormant_skipped: Vec<String> = all_members
+      .iter()
+      .filter(|(k, _)| k.provider_id.is_dormant() && !eligible_keys.contains(k))
+      .map(|(_, a)| a.clone())
+      .collect();
+    let dormant_skip_notice = (!dormant_skipped.is_empty()).then(|| {
+      format!(
+        "已跳过已移除平台的成员：{}（数据保留，当前版本不可用），其余成员照常发送",
+        dormant_skipped.join("、")
+      )
+    });
     if mention_all {
-      // @全体 的正常语义不变：发给全部可用成员，不逐个提示不可用者。
+      if let Some(notice) = dormant_skip_notice {
+        locked.notice = Some(notice);
+      }
       return Ok(
         eligible_members
           .iter()
@@ -23064,7 +21553,7 @@ impl SessionManager {
     }
 
     let unavailable_label = |key: &AccountKey| -> String {
-      all_members
+      let alias = all_members
         .iter()
         .find(|(k, _)| k == key)
         .map(|(_, a)| a.clone())
@@ -23074,7 +21563,12 @@ impl SessionManager {
             "未知成员（{}）",
             key.uuid.chars().take(6).collect::<String>()
           )
-        })
+        });
+      if key.provider_id.is_dormant() {
+        format!("{alias}（已移除平台，不可用）")
+      } else {
+        alias
+      }
     };
 
     // 明确指定只有两条路径：正文 @，或芯片 target_members（分类芯片在
@@ -23122,7 +21616,16 @@ impl SessionManager {
     let mut parsed_channels: Vec<ProviderId> = Vec::new();
     for raw_ch in auto_channels.unwrap_or_default() {
       let Some(pid) = ProviderId::parse(&raw_ch) else {
-        return Err(format!("指定的自动选号渠道不存在：{}", raw_ch.trim()));
+        return Err(
+          if ProviderId::from_stored(raw_ch.trim()).is_some_and(|p| p.is_dormant()) {
+            format!(
+              "指定的自动选号渠道平台已移除：{}（成员数据保留，当前版本不可用）",
+              raw_ch.trim()
+            )
+          } else {
+            format!("指定的自动选号渠道不存在：{}", raw_ch.trim())
+          },
+        );
       };
       if !parsed_channels.contains(&pid) {
         parsed_channels.push(pid);
@@ -23167,6 +21670,9 @@ impl SessionManager {
             unavailable_labels.join("、")
           )
         });
+      }
+      if let Some(notice) = dormant_skip_notice {
+        locked.notice = Some(notice);
       }
       return Ok(
         eligible_members
@@ -24008,7 +22514,11 @@ impl SessionManager {
             })
         };
         if !member_available {
-          return Err("该成员当前未登录或配置不可用，请先检查成员状态".to_string());
+          return Err(if member_key.provider_id.is_dormant() {
+            "该成员所属平台已移除，当前版本不可用（数据保留），无法重试/同步".to_string()
+          } else {
+            "该成员当前未登录或配置不可用，请先检查成员状态".to_string()
+          });
         }
 
         let (user_msg_id, raw_content, original_attachments) =
@@ -24021,7 +22531,7 @@ impl SessionManager {
         // 重试带原附件（不看投递集合）；协议成员的本体不在本机就
         // 当场报错，不把消息打成排队再悄悄纯文字发。Today/API/CLI
         // 本来就只收文字，不受本体缺失拦。
-        if member_key.provider_id.is_muse() || member_key.provider_id.is_hark() || member_key.provider_id.is_gemini() {
+        if member_key.provider_id.is_muse() || member_key.provider_id.is_hark() {
           let missing: Vec<String> = original_attachments
             .iter()
             .filter(|a| !locked.group_attachment_local_ids.contains(&a.id))
@@ -24148,7 +22658,11 @@ impl SessionManager {
               && resolve_provider(&acc.provider_id).is_some_and(|s| s.info.enabled)
           });
         if !member_available {
-          return Err("该成员当前未登录或配置不可用，请先检查成员状态".to_string());
+          return Err(if member_key.provider_id.is_dormant() {
+            "该成员所属平台已移除，当前版本不可用（数据保留），无法重试/同步".to_string()
+          } else {
+            "该成员当前未登录或配置不可用，请先检查成员状态".to_string()
+          });
         }
         let raw_user_content = locked.store.group_chats[g_idx].messages[..msg_idx]
           .iter()
@@ -24341,7 +22855,7 @@ impl SessionManager {
     let tx_inner = Arc::clone(&tx_cell);
     webview
       .eval_with_callback(js, move |raw| {
-        if let Some(sender) = tx_inner.lock().unwrap().take() {
+        if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = sender.send(raw);
         }
       })
@@ -24424,9 +22938,8 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
   ) -> Result<(tauri::Webview, u64), String> {
-    // 群聊 Gemini 永远走协议，网页实验模式也不许群回合借网页发送。
-    if key.provider_id.is_gemini() {
-      return Err("Gemini 群成员走原生协议，不使用网页视图发送".to_string());
+    if key.provider_id.is_dormant() {
+      return Err("该成员所属平台已移除，当前版本不可用（数据保留）".to_string());
     }
     // 等的是某一个具体实例：条目消失/换代/被关/被丢弃时这个实例
     // 永远不会就绪，立刻失败，不再干等 200×250ms。协议优先、
@@ -24741,6 +23254,11 @@ impl SessionManager {
         ExternalAgentKind::OpenaiApi => ResolvedMemberTransport::OpenAiApi { agent: ext },
         ExternalAgentKind::LocalCli => ResolvedMemberTransport::LocalCli { agent: ext },
       });
+    }
+    if key.provider_id.is_dormant() {
+      // 调度层本应已跳过休眠成员；真走到回合也明确报错，
+      // 绝不回退网页发送。
+      return Err("该成员所属平台已移除，当前版本不可用（数据保留）".to_string());
     }
     Ok(ResolvedMemberTransport::WebView { key: key.clone() })
   }
@@ -25359,9 +23877,7 @@ impl SessionManager {
         let names = crate::group_attachments::attachment_name_list(attachments);
         match attachment_mode {
           GroupAttachmentMode::Deliver
-            if member_key.provider_id.is_muse()
-              || member_key.provider_id.is_hark()
-              || member_key.provider_id.is_gemini() =>
+            if member_key.provider_id.is_muse() || member_key.provider_id.is_hark() =>
           {
             format!("我随这条消息附了文件：{names}。请结合文件内容回答。")
           }
@@ -25869,20 +24385,7 @@ impl SessionManager {
     if member_key.provider_id.is_muse() {
       self.cancel_group_muse_watcher(&member_key.uuid, group_id);
     }
-    let initial_outcome = if member_key.provider_id.is_gemini() {
-      let profile_dir = app_data_dir.join("profiles").join(&member_key.uuid);
-      crate::protocol_gemini::send_and_stream_reply(
-        &profile_dir,
-        &member_key.uuid,
-        proxy_url.as_ref(),
-        &cookie_header,
-        &prompt,
-        &upload_attachments,
-        bound_thread_url.as_deref(),
-        Some(prog_tx.clone()),
-      )
-      .await
-    } else if member_key.provider_id.is_hark() {
+    let initial_outcome = if member_key.provider_id.is_hark() {
       crate::protocol_hark::send_and_poll_reply(
         proxy_url.as_ref(),
         &cookie_header,
@@ -25934,9 +24437,6 @@ impl SessionManager {
     )
     .await;
     let _ = fwd_handle.await;
-    if member_key.provider_id.is_gemini() {
-      self.sync_gemini_rotated_cookie_to_warm(app, member_key).await;
-    }
 
     match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(reply) => {
@@ -26134,21 +24634,6 @@ impl SessionManager {
             .await;
           return Some(GroupMemberTurnOutcome::Failed);
         }
-        if member_key.provider_id.is_gemini() {
-          // Gemini 无内置 WebView 可回退，协议失败直接定版 Error。
-          self
-            .update_group_message_state(
-              app,
-              group_id,
-              msg_id,
-              GroupReplyStatus::Error,
-              None,
-              Some(Some(reason)),
-              true,
-            )
-            .await;
-          return Some(GroupMemberTurnOutcome::Failed);
-        }
         self
           .update_group_message_state(
             app,
@@ -26202,6 +24687,8 @@ impl SessionManager {
     eprintln!("[smoke] found {} authenticated targets", targets.len());
     for (pid, uuid, alias, tz, proxy, entry_url) in targets {
       let Ok(url) = Url::parse(&entry_url) else { continue };
+      #[cfg(not(target_os = "macos"))]
+      let _ = (&uuid, &url);
       let cookie_header = {
         #[cfg(target_os = "macos")]
         {
@@ -26312,41 +24799,6 @@ impl SessionManager {
 
     match transport {
       ResolvedMemberTransport::WebView { .. } => {
-        if member_key.provider_id.is_gemini() {
-          // Gemini 纯协议：不回退网页，协议未定局也定版 Error。
-          if let Some(proto_res) = self
-            .try_protocol_member_turn(
-              app,
-              group_id,
-              member_key,
-              msg_id,
-              user_msg_id,
-              raw_user_content,
-              stage_instruction,
-              fallback_stage_instruction,
-              attachment,
-              hop_depth,
-              attachment_mode,
-            )
-            .await
-          {
-            return proto_res;
-          }
-          self
-            .update_group_message_state(
-              app,
-              group_id,
-              msg_id,
-              GroupReplyStatus::Error,
-              None,
-              Some(Some(
-                "Gemini 协议发送未完成（请确认已登录、代理可用后重试）".to_string(),
-              )),
-              true,
-            )
-            .await;
-          return GroupMemberTurnOutcome::Failed;
-        }
         if member_key.provider_id.is_hark() || member_key.provider_id.is_muse() {
           if let Some(proto_res) = self
             .try_protocol_member_turn(
@@ -26960,7 +25412,7 @@ impl SessionManager {
         };
         if should_refocus_manager {
           if let Some(mgr_wv) = app.get_webview("manager") {
-            let _ = mgr_wv.set_focus();
+            platform::focus_desktop_webview(&mgr_wv);
           }
         }
       }
@@ -27761,6 +26213,7 @@ mod tests {
       gemini_web_experiment: None,
       gemini_web_experiment_updated_at_ms: 0,
       auth_updated_at_ms: 0,
+      preserved_extra: Default::default(),
     }
   }
 
@@ -27826,37 +26279,6 @@ mod tests {
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
-  #[test]
-  fn gemini_web_experiment_stage_predicate() {
-    let mut acc = make_test_account(
-      ProviderId::gemini(),
-      "00000000-0000-4000-8000-000000000091",
-      "g1",
-    );
-    acc.lightweight_chat = true;
-    acc.auth_state = AuthState::Authenticated;
-    // 默认关：原生协议舞台。
-    assert!(SessionManager::uses_native_direct_stage(&acc));
-    assert!(!SessionManager::gemini_web_experiment_active(&acc));
-    // 开启且已登录（桌面）：网页舞台，协议不变量不变。
-    acc.gemini_web_experiment = Some(true);
-    #[cfg(desktop)]
-    {
-      assert!(SessionManager::gemini_web_experiment_active(&acc));
-      assert!(!SessionManager::uses_native_direct_stage(&acc));
-    }
-    assert!(acc.lightweight_chat);
-    // 未登录回落原生登录卡，偏好保留。
-    acc.auth_state = AuthState::LoggedOut;
-    assert!(!SessionManager::gemini_web_experiment_active(&acc));
-    assert!(SessionManager::uses_native_direct_stage(&acc));
-    // 显式关闭同样回原生。
-    acc.auth_state = AuthState::Authenticated;
-    acc.gemini_web_experiment = Some(false);
-    assert!(SessionManager::uses_native_direct_stage(&acc));
-  }
-
-  #[cfg(desktop)]
   #[test]
   fn download_filename_truncate_and_reserved_guard() {
     // 120 字符上限保扩展名。

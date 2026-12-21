@@ -59,9 +59,7 @@ pub fn truncate_head_tail(text: &str, max_chars: usize) -> String {
 
 /// 是否有跨机共享的服务端会话（决定是否参与持久投递）。
 pub fn has_persistent_delivery(member: &AccountKey) -> bool {
-  // Gemini 线程绑定（cid）随群元数据同步、会话在服务端，与
-  // Muse/Hark 同理参与持久投递。
-  member.provider_id.is_muse() || member.provider_id.is_hark() || member.provider_id.is_gemini()
+  member.provider_id.is_muse() || member.provider_id.is_hark()
 }
 
 pub fn delivered_ids_for(group: &GroupChatRecord, member: &AccountKey) -> HashSet<String> {
@@ -142,7 +140,9 @@ pub fn prune_member_deliveries(group: &mut GroupChatRecord) {
   let message_ids: Vec<&str> = group.messages.iter().map(|m| m.id.as_str()).collect();
   let mut out: Vec<GroupMemberDelivery> = Vec::new();
   for delivery in std::mem::take(&mut group.member_deliveries) {
-    if !has_persistent_delivery(&delivery.member)
+    // 休眠（已移除平台）成员的投递集合原样保留供回滚，不因
+    // 平台删除被修剪掉；新投递只记 Muse/Hark（record_delivery）。
+    if (!has_persistent_delivery(&delivery.member) && !delivery.member.provider_id.is_dormant())
       || !group.members.contains(&delivery.member)
       || out.iter().any(|d| d.member == delivery.member)
     {

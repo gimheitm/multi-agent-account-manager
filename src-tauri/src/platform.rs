@@ -528,8 +528,16 @@ pub fn format_account_proxy(proxy: &url::Url) -> String {
     "socks5" | "socks5h" => "socks5",
     _ => "http",
   };
-  let host = proxy.host_str().expect("validated proxy host");
-  let port = proxy.port_or_known_default().expect("validated proxy port");
+  // 上游 v0.9.8 panic 硬化：host 缺失时原样返回，不 expect 炸掉调用方；
+  // 无已知默认端口时按 scheme 兜底。
+  let Some(host) = proxy.host_str() else {
+    return proxy.as_str().to_string();
+  };
+  let port = proxy.port_or_known_default().unwrap_or(match scheme {
+    "https" => 443,
+    "socks5" => 1080,
+    _ => 80,
+  });
   if !proxy.username().is_empty() || proxy.password().is_some() {
     let user = unescape_template_braces(proxy.username());
     if let Some(pass) = proxy.password() {
@@ -712,7 +720,7 @@ impl WindowsAccountWebView {
     self
       .browser_exit
       .lock()
-      .unwrap()
+      .unwrap_or_else(|e| e.into_inner())
       .as_ref()
       .filter(|(_, receiver)| !*receiver.borrow() && receiver.has_changed().is_ok())
       .map(|(_, receiver)| receiver.clone())
@@ -754,7 +762,7 @@ pub async fn create_windows_account_webview(
 
   static PROFILES: OnceLock<Mutex<HashMap<PathBuf, Arc<WindowsAccountWebView>>>> = OnceLock::new();
   let profile = {
-    let mut profiles = PROFILES.get_or_init(Default::default).lock().unwrap();
+    let mut profiles = PROFILES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     // 表锁内完成清理+取项：排队/创建中的条目 strong_count > 1 必被保留，
     // 不会出现同一 profile 被清掉后又建出第二个锁的竞态。
     profiles.retain(|_, profile| {
@@ -819,7 +827,7 @@ async fn register_windows_browser_exit(
         view.controller().CoreWebView2()?.BrowserProcessId(&mut pid)?;
         // 登记检查与回写各自短暂持锁，中间的 COM 调用不持 std Mutex：
         // 创建锁已保证同一 profile 的登记串行，不怕检查与回写之间被插队。
-        if profile.browser_exit.lock().unwrap().as_ref().is_some_and(
+        if profile.browser_exit.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(
           |(previous_pid, receiver)| {
             *previous_pid == pid && !*receiver.borrow() && receiver.has_changed().is_ok()
           },
@@ -845,7 +853,7 @@ async fn register_windows_browser_exit(
         let mut event_id = 0;
         environment.add_BrowserProcessExited(&handler, &mut event_id)?;
         token_slot.store(event_id, Ordering::Relaxed);
-        *profile.browser_exit.lock().unwrap() = Some((pid, receiver));
+        *profile.browser_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, receiver));
         Ok(())
       };
       let _ = registered.send(register());
@@ -911,7 +919,7 @@ pub async fn on_windows_navigation_completed(
               }
             }
           } else {
-            // CANCELED / UNKNOWN 以前被吞掉：Gemini 重定向链取消时
+            // CANCELED / UNKNOWN 以前被吞掉：重定向链取消时
             // 页面可能已加载，却永远等不到完成回调、30 秒误判超时。
             // 现在把分类交回上层记录并触发页面状态探针救援。
             let reason = if status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
@@ -1179,6 +1187,42 @@ pub fn raise_desktop_webview_to_front(webview: &tauri::Webview) {
   let _ = webview;
 }
 
+/// 上游 v0.9.10：Windows 上 tauri 的 set_focus 只激活宿主窗口，
+/// WebView2 内部键盘焦点未必跟上（点输入框打不了字）。先把 Win32
+/// 焦点给父窗口再 MoveFocus 进 WebView2；焦点已在本 webview 内
+/// （父窗口或其子窗口）时直接返回，不抢正在输入的元素。
+#[cfg(windows)]
+pub fn focus_windows_webview(webview: &tauri::Webview) {
+  let _ = webview.with_webview(|platform_wv| unsafe {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+    use windows::Win32::UI::WindowsAndMessaging::IsChild;
+
+    let controller = platform_wv.controller();
+    let mut hwnd = HWND::default();
+    if controller.ParentWindow(&mut hwnd).is_ok() && !hwnd.is_invalid() {
+      let cur = GetFocus();
+      if !cur.is_invalid() && (cur == hwnd || IsChild(hwnd, cur).as_bool()) {
+        return;
+      }
+      let _ = SetFocus(Some(hwnd));
+    }
+    let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+  });
+}
+
+pub fn focus_desktop_webview(webview: &tauri::Webview) {
+  #[cfg(windows)]
+  focus_windows_webview(webview);
+  #[cfg(target_os = "macos")]
+  {
+    let _ = webview.set_focus();
+  }
+  #[cfg(not(any(target_os = "macos", windows)))]
+  let _ = webview;
+}
+
 #[cfg(target_os = "macos")]
 pub async fn is_macos_webview_loading(webview: &tauri::Webview) -> bool {
   let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1376,7 +1420,7 @@ pub async fn configure_windows_timezone(
       let core = match platform_wv.controller().CoreWebView2() {
         Ok(core) => core,
         Err(e) => {
-          if let Some(sender) = tx_slot.lock().unwrap().take() {
+          if let Some(sender) = tx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = sender.send(Err(format!("获取 CoreWebView2 失败: {e}")));
           }
           return;
@@ -1393,7 +1437,7 @@ pub async fn configure_windows_timezone(
           } else {
             Err(format!("设置 WebView2 时区失败: {err_code:?}"))
           };
-          if let Some(sender) = tx_cb.lock().unwrap().take() {
+          if let Some(sender) = tx_cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = sender.send(outcome);
           }
           Ok(())
@@ -1402,7 +1446,7 @@ pub async fn configure_windows_timezone(
       let method_ptr = PCWSTR(method_w.as_ptr());
       let params_ptr = PCWSTR(params_w.as_ptr());
       if let Err(e) = core.CallDevToolsProtocolMethod(method_ptr, params_ptr, &handler) {
-        if let Some(sender) = tx_slot.lock().unwrap().take() {
+        if let Some(sender) = tx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = sender.send(Err(format!("调用 WebView2 时区接口失败: {e}")));
         }
       }
@@ -1413,77 +1457,6 @@ pub async fn configure_windows_timezone(
     Ok(Ok(res)) => res,
     Ok(Err(_)) => Err("Windows WebView2 时区设置回调中断".to_string()),
     Err(_) => Err("Windows WebView2 时区设置超时".to_string()),
-  }
-}
-
-/// Gemini Canvas/报告卡片在 *.scf.usercontent.goog 跨站 iframe
-/// 里渲染，编辑器需要登录态跨站携带；WebView2 默认跟踪防护
-/// （Balanced）会拦这类第三方 Cookie，卡片只剩
-/// “Couldn't load this content”，浏览器/手机端却正常。
-/// 只对 Gemini 的账号隔离 profile 关闭跟踪防护，导航前设置；
-/// 失败不阻断打开（旧运行时无 Profile3 时保持原样）。
-/// 返回结果类别供 page_obs 记录（#72 后卡片仍间歇失败，先确认
-/// 设置真的生效）：readback_none=设置后读回确为 None；
-/// ok=设置成功但读回接口失败；readback_other=读回不是 None；
-/// set_failed / no_profile3 / no_core / timeout 按字面。
-#[cfg(windows)]
-pub async fn relax_windows_gemini_tracking_prevention(
-  webview: &tauri::Webview,
-) -> &'static str {
-  let (tx, rx) = tokio::sync::oneshot::channel::<&'static str>();
-  let tx_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
-  let scheduled = webview.with_webview(move |platform_wv| unsafe {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-      ICoreWebView2Profile3, ICoreWebView2_13,
-      COREWEBVIEW2_TRACKING_PREVENTION_LEVEL,
-      COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
-    };
-    use windows::core::Interface;
-
-    let result: &'static str = 'classify: {
-      let Ok(core) = platform_wv.controller().CoreWebView2() else {
-        break 'classify "no_core";
-      };
-      let Ok(core13) = core.cast::<ICoreWebView2_13>() else {
-        break 'classify "no_profile3";
-      };
-      let Ok(profile) = core13.Profile() else {
-        break 'classify "no_profile3";
-      };
-      let Ok(profile3) = profile.cast::<ICoreWebView2Profile3>() else {
-        break 'classify "no_profile3";
-      };
-      if profile3
-        .SetPreferredTrackingPreventionLevel(
-          COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
-        )
-        .is_err()
-      {
-        break 'classify "set_failed";
-      }
-      let mut level = COREWEBVIEW2_TRACKING_PREVENTION_LEVEL(-1);
-      if profile3
-        .PreferredTrackingPreventionLevel(&mut level)
-        .is_err()
-      {
-        break 'classify "ok";
-      }
-      if level == COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE {
-        "readback_none"
-      } else {
-        "readback_other"
-      }
-    };
-    if let Some(sender) = tx_slot.lock().unwrap().take() {
-      let _ = sender.send(result);
-    }
-  });
-  if scheduled.is_err() {
-    return "no_core";
-  }
-  match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
-    Ok(Ok(result)) => result,
-    _ => "timeout",
   }
 }
 
@@ -3070,14 +3043,14 @@ pub async fn delete_desktop_profile(
 
         let ns_str = NSString::from_str(&uuid_formatted);
         let Some(ns_uuid) = NSUUID::initWithUUIDString(NSUUID::alloc(), &ns_str) else {
-          if let Some(sender) = tx_cell.lock().unwrap().take() {
+          if let Some(sender) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = sender.send(Err("构造 NSUUID 失败".to_string()));
           }
           return;
         };
 
         let Some(mtm) = objc2::MainThreadMarker::new() else {
-          if let Some(sender) = tx_cell.lock().unwrap().take() {
+          if let Some(sender) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = sender.send(Err("当前不在 macOS 主线程".to_string()));
           }
           return;
@@ -3097,7 +3070,7 @@ pub async fn delete_desktop_profile(
               Err(format!("移除 WKWebsiteDataStore 失败: {msg}"))
             }
           };
-          if let Some(sender) = tx_inner.lock().unwrap().take() {
+          if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = sender.send(outcome);
           }
         });
@@ -3419,19 +3392,19 @@ pub async fn authenticate_macos_web_session(
   app
     .run_on_main_thread(move || {
       let Some(mtm) = MainThreadMarker::new() else {
-        if let Some(s) = tx_cell.lock().unwrap().take() {
+        if let Some(s) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = s.send(Err("当前不在 macOS 主线程".to_string()));
         }
         return;
       };
       let Some(nsurl_cls) = AnyClass::get(c"NSURL") else {
-        if let Some(s) = tx_cell.lock().unwrap().take() {
+        if let Some(s) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = s.send(Err("无法加载 NSURL".to_string()));
         }
         return;
       };
       let Some(auth_cls) = AnyClass::get(c"ASWebAuthenticationSession") else {
-        if let Some(s) = tx_cell.lock().unwrap().take() {
+        if let Some(s) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = s.send(Err("系统不支持 ASWebAuthenticationSession".to_string()));
         }
         return;
@@ -3440,7 +3413,7 @@ pub async fn authenticate_macos_web_session(
       let ns_url: Option<Retained<AnyObject>> =
         unsafe { msg_send![nsurl_cls, URLWithString: &*ns_url_str] };
       let Some(ns_url) = ns_url else {
-        if let Some(s) = tx_cell.lock().unwrap().take() {
+        if let Some(s) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = s.send(Err("登录地址无效".to_string()));
         }
         return;
@@ -3453,7 +3426,7 @@ pub async fn authenticate_macos_web_session(
         .map(|p| p as usize)
         .unwrap_or(0);
       if win_ptr == 0 {
-        if let Some(s) = tx_cell.lock().unwrap().take() {
+        if let Some(s) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = s.send(Err("无法定位主窗口以展示系统授权弹窗".to_string()));
         }
         return;
@@ -3484,12 +3457,12 @@ pub async fn authenticate_macos_web_session(
           Err("未收到登录回调".to_string())
         };
 
-        if let Some(s) = tx_inner.lock().unwrap().take() {
+        if let Some(s) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = s.send(outcome);
         }
 
         let (raw_sess, raw_anchor) = {
-          let mut guard = session_ptr_cleanup.lock().unwrap();
+          let mut guard = session_ptr_cleanup.lock().unwrap_or_else(|e| e.into_inner());
           let pair = *guard;
           *guard = (0, 0);
           pair
@@ -3516,7 +3489,7 @@ pub async fn authenticate_macos_web_session(
         ]
       };
       let Some(session) = (unsafe { Retained::from_raw(raw_sess_init) }) else {
-        if let Some(s) = tx_cell.lock().unwrap().take() {
+        if let Some(s) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = s.send(Err("初始化系统认证会话失败".to_string()));
         }
         return;
@@ -3529,12 +3502,12 @@ pub async fn authenticate_macos_web_session(
 
       let raw_sess = Retained::into_raw(session.clone()) as usize;
       let raw_anchor = Retained::into_raw(anchor) as usize;
-      *session_ptr_cell.lock().unwrap() = (raw_sess, raw_anchor);
+      *session_ptr_cell.lock().unwrap_or_else(|e| e.into_inner()) = (raw_sess, raw_anchor);
 
       let started: Bool = unsafe { msg_send![&*session, start] };
       if !started.as_bool() {
         let (s_ptr, a_ptr) = {
-          let mut g = session_ptr_cell.lock().unwrap();
+          let mut g = session_ptr_cell.lock().unwrap_or_else(|e| e.into_inner());
           let pair = *g;
           *g = (0, 0);
           pair
@@ -3547,7 +3520,7 @@ pub async fn authenticate_macos_web_session(
             let _ = Retained::from_raw(a_ptr as *mut MaamWebAuthAnchorProvider);
           }
         }
-        if let Some(s) = tx_cell.lock().unwrap().take() {
+        if let Some(s) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = s.send(Err("无法拉起 macOS 系统登录窗".to_string()));
         }
       }

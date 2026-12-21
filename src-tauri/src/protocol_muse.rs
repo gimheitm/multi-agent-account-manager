@@ -3395,6 +3395,66 @@ pub(crate) fn muse_text_asks_user_choice(text: &str) -> bool {
   EN.iter().any(|k| low.contains(k))
 }
 
+/// 正文像拒绝/报错（上游 v0.9.8 词表）：这类回合服务端不会
+/// 再异步生成媒体，media watcher 挂着等纯属白等——还会把
+/// 下一轮的产出误写回这一轮。判定偏宽（宁可少挂 watcher，
+/// 正文/媒体已在定版里），只用于跳过等待、不改定版内容。
+pub(crate) fn muse_text_looks_like_refusal_or_error(text: &str) -> bool {
+  let lower = text.trim().to_ascii_lowercase();
+  if lower.is_empty() {
+    return false;
+  }
+  const KEYWORDS: &[&str] = &[
+    "无法",
+    "不能",
+    "不支持",
+    "没有权限",
+    "拒绝",
+    "违规",
+    "报错",
+    "失败",
+    "出错",
+    "错误",
+    "抱歉",
+    "sorry",
+    "cannot",
+    "can't",
+    "unable",
+    "refuse",
+    "failed",
+    "error",
+  ];
+  KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// 定版正文疑似截断（上游 v0.9.8）：太短、或不以句末标点
+/// 收尾。流式定版（settle）前先读一次历史恢复，别把半截
+/// 回复当完整回复交出去；历史里也没有更长版本时原样定版，
+/// 只是多一次只读请求。空正文不算截断（走原有空回复恢复）。
+fn muse_text_looks_truncated(text: &str) -> bool {
+  let trimmed = text.trim();
+  if trimmed.is_empty() {
+    return false;
+  }
+  trimmed.chars().count() < 40
+    || !matches!(
+      trimmed.chars().last(),
+      Some('。' | '！' | '？' | '.' | '!' | '?' | '`' | ')' | '）' | ']' | '】' | '"' | '”')
+    )
+}
+
+/// media watcher 是否不该等这一轮：拒绝/报错、等用户选择、
+/// 选项块占位都不会有异步媒体跟进（上游 v0.9.8
+/// muse_awaiting_expected_media 的 hybrid 对应判定）。
+pub(crate) fn muse_followup_watcher_should_skip(text: &str) -> bool {
+  let trimmed = text.trim();
+  !trimmed.is_empty()
+    && (trimmed.contains("[[muse_options]]")
+      || trimmed.contains("[[hatch_widget:")
+      || muse_text_asks_user_choice(trimmed)
+      || muse_text_looks_like_refusal_or_error(trimmed))
+}
+
 fn extract_current_turn_history_reply_text(hist_val: &Value, sent_node_id: &str) -> String {
   // widget 扫原始窗口（防 origin/execution 过滤把 presentation
   // 条目滤掉），正文仍走过滤窗口防串轮。
@@ -3540,14 +3600,16 @@ fn muse_settle_ms(state: &MuseStreamState) -> u64 {
   }
 }
 
-/// 流结束是否值得再读一次历史：空回复、经历过断连重连、或没见
-/// message_done（可能只收到部分）时恢复；无 sent_node_id（审批
-/// 恢复）不定位本轮，永不恢复。
+/// 流结束是否值得再读一次历史：空回复、经历过断连重连、没见
+/// message_done（可能只收到部分）、或定版正文疑似截断
+/// （上游 v0.9.8，哪怕见过 done 也先恢复再定版）时恢复；
+/// 无 sent_node_id（审批恢复）不定位本轮，永不恢复。
 fn should_final_history_recover(state: &MuseStreamState, fatal_reconnects: u32) -> bool {
   !state.sent_node_id.trim().is_empty()
     && ((muse_final_reply_text(state).trim().is_empty() && state.media.is_empty())
       || fatal_reconnects > 0
-      || !state.saw_message_done)
+      || !state.saw_message_done
+      || muse_text_looks_truncated(&muse_final_reply_text(state)))
 }
 
 /// 断连后重建 Noise 并按原 session_id 重新订阅（群聊绑定会话
@@ -3639,8 +3701,18 @@ async fn try_recover_muse_reply_from_history(
         &mut state.widgets,
       );
       let recovered = extract_current_turn_history_reply_text(&hist_val, &state.sent_node_id);
-      state.reply_text =
-        merge_recovered_text(&state.reply_text, &recovered, state.saw_message_done);
+      // 疑似截断时历史更长就采用，哪怕见过 done 且形态不包含
+      // 当前半截（标点/分段差异）——merge_recovered_text 的
+      // 「已定版不替换」防的是另一条消息，这里同轮锚点已定位，
+      // 更长的历史只会是这一轮的完整版。
+      if muse_text_looks_truncated(&muse_final_reply_text(state))
+        && recovered.trim().chars().count() > state.reply_text.trim().chars().count()
+      {
+        state.reply_text = recovered;
+      } else {
+        state.reply_text =
+          merge_recovered_text(&state.reply_text, &recovered, state.saw_message_done);
+      }
       let candidates = extract_current_turn_history_media(
         &hist_val,
         &state.sent_node_id,
@@ -4077,6 +4149,35 @@ fn take_muse_chat_stream_outcome(
   )
 }
 
+/// settle 定版前疑似截断先历史恢复（上游 v0.9.8）：只读一次
+/// 本轮 history，恢复到更长正文就更新进度；恢复不到原样定版。
+/// 无 sent_node_id 不定位本轮、跳过。只在 settle 到期调用
+/// 一次，不进轮询热路径。
+#[allow(clippy::too_many_arguments)]
+async fn recover_muse_reply_if_truncated(
+  conn: &mut MuseNoiseConn,
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  state: &mut MuseStreamState,
+  progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) {
+  if state.sent_node_id.trim().is_empty()
+    || !muse_text_looks_truncated(&muse_final_reply_text(state))
+  {
+    return;
+  }
+  let before_len = state.reply_text.len();
+  try_recover_muse_reply_from_history(conn, client, proxy_url, cookie_header, state).await;
+  if state.reply_text.len() > before_len {
+    if let Some(tx) = progress_tx {
+      let _ = tx.send(muse_progress_reply_text(state));
+      state.last_emit_at = Instant::now();
+      state.last_emit_len = state.reply_text.len();
+    }
+  }
+}
+
 async fn stream_muse_reply(
   conn: &mut MuseNoiseConn,
   client: &reqwest::Client,
@@ -4168,6 +4269,15 @@ async fn stream_muse_reply(
           };
         }
         if !muse_final_reply_text(&state).trim().is_empty() || !state.media.is_empty() {
+          recover_muse_reply_if_truncated(
+            conn,
+            client,
+            proxy_url,
+            cookie_header,
+            &mut state,
+            &progress_tx,
+          )
+          .await;
           return ProtocolOutcome::Ok(ProtocolReply {
             text: take_final_reply_text(&mut state),
             media: state.media,
@@ -4211,6 +4321,15 @@ async fn stream_muse_reply(
               };
             }
             if !muse_final_reply_text(&state).trim().is_empty() || !state.media.is_empty() {
+              recover_muse_reply_if_truncated(
+                conn,
+                client,
+                proxy_url,
+                cookie_header,
+                &mut state,
+                &progress_tx,
+              )
+              .await;
               return ProtocolOutcome::Ok(ProtocolReply {
                 text: take_final_reply_text(&mut state),
                 media: state.media,
@@ -5078,6 +5197,11 @@ pub(crate) async fn run_muse_session_followup_watcher(
   if clean_sid.is_empty() || cookie_header.trim().is_empty() {
     return;
   }
+  // 拒绝/报错/等用户选择的回合不会有异步媒体跟进（上游
+  // v0.9.8），不挂 watcher 白等 180/720s。
+  if muse_followup_watcher_should_skip(&initial_text) {
+    return;
+  }
   let client = match build_protocol_http_client(proxy_url.as_ref(), 25) {
     Ok(c) => c,
     Err(_) => return,
@@ -5184,6 +5308,12 @@ pub(crate) async fn run_muse_session_followup_watcher(
       let media_increased = candidates.len() > last_media_count;
       let text_changed =
         !effective_text.trim().is_empty() && effective_text.trim() != last_text.trim();
+      // 轮询中正文定格为拒绝/报错/等选择且媒体没增加：不会再
+      // 有异步产出，提前退出不陪满预算（上游 v0.9.8）。正文
+      // 刚变的那轮先走下面写回，下一轮再从这里退出。
+      if !media_increased && !text_changed && muse_followup_watcher_should_skip(&effective_text) {
+        return;
+      }
       if media_increased || text_changed {
         let mut media: Vec<GroupMediaAttachment> = Vec::new();
         for (kind, url) in &candidates {
@@ -5710,9 +5840,20 @@ mod tests {
       &test_stream_state("", 1, false, "node-1"),
       0
     ));
-    // 有输出、见 done、没断连：不恢复。
+    // 有完整输出（>=40 字且句末标点收尾）、见 done、没断连：不恢复。
+    let complete = format!("{}。", "完整正文".repeat(12));
     assert!(!should_final_history_recover(
+      &test_stream_state(&complete, 0, true, "node-1"),
+      0
+    ));
+    // 疑似截断（太短 / 无句末标点）：见过 done 也先历史恢复。
+    assert!(should_final_history_recover(
       &test_stream_state("正文", 0, true, "node-1"),
+      0
+    ));
+    let no_period = "没有标点收尾的长正文".repeat(6);
+    assert!(should_final_history_recover(
+      &test_stream_state(&no_period, 0, true, "node-1"),
       0
     ));
     assert!(!should_final_history_recover(
@@ -5728,6 +5869,24 @@ mod tests {
       &test_stream_state("", 0, false, "  "),
       0
     ));
+  }
+
+
+  #[test]
+  fn truncated_and_refusal_watcher_skip_predicates() {
+    assert!(!muse_text_looks_truncated(""));
+    assert!(muse_text_looks_truncated("短回复。"));
+    assert!(!muse_text_looks_truncated(&format!("{}。", "字".repeat(40))));
+    assert!(muse_text_looks_truncated(&"字".repeat(60)));
+    assert!(!muse_text_looks_truncated(&format!("{}！", "字".repeat(60))));
+    assert!(muse_text_looks_like_refusal_or_error("抱歉，我无法生成这张图片"));
+    assert!(muse_text_looks_like_refusal_or_error("Sorry, I cannot do that"));
+    assert!(!muse_text_looks_like_refusal_or_error("图片已经生成好了"));
+    assert!(muse_followup_watcher_should_skip("抱歉，生成失败了"));
+    assert!(muse_followup_watcher_should_skip("请选择一个方案"));
+    assert!(muse_followup_watcher_should_skip("[[muse_options]]"));
+    assert!(!muse_followup_watcher_should_skip("正在为你生成图片，稍等一下"));
+    assert!(!muse_followup_watcher_should_skip(""));
   }
 
   #[test]

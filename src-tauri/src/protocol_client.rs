@@ -144,15 +144,6 @@ pub fn build_fresh_protocol_http_client(
   build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false)
 }
 
-/// Gemini/Google 对 reqwest HTTP/2 偶发 RST_STREAM（浏览器同节点正常），
-/// 协议请求固定 HTTP/1.1，避免会话解析/发送被误判为代理不可用。
-pub fn build_gemini_http_client(
-  proxy_url: Option<&url::Url>,
-  timeout_secs: u64,
-) -> Result<reqwest::Client, String> {
-  build_protocol_http_client_inner(proxy_url, timeout_secs, true)
-}
-
 fn build_fresh_protocol_http_client_inner(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
@@ -193,43 +184,6 @@ pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
     if let Ok(mut guard) = cache.lock() {
       guard.retain(|(k, _, _), _| k != upstream.as_str());
     }
-  }
-}
-
-pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) -> Option<&'static str> {
-  let lower = chain.to_ascii_lowercase();
-  if lower.contains("http2") || lower.contains("stream error") {
-    Some("目标站重置了连接（HTTP/2 协议错误）")
-  } else if lower.contains("503") || lower.contains("tunnel") {
-    Some("代理隧道不可用，请检查账号代理或系统代理节点")
-  } else if lower.contains("407") {
-    Some("代理认证失败 (HTTP 407)")
-  } else if is_timeout || lower.contains("timed out") || lower.contains("timeout") {
-    Some("连接超时")
-  } else if is_connect {
-    Some("网络连接失败，请检查代理或网络")
-  } else {
-    None
-  }
-}
-
-pub fn format_reqwest_error(err: &reqwest::Error) -> String {
-  use std::error::Error as _;
-  let mut parts = vec![err.to_string()];
-  let mut cur = err.source();
-  while let Some(src) = cur {
-    let s = src.to_string();
-    if !parts.last().is_some_and(|p| p == &s) {
-      parts.push(s);
-    }
-    cur = src.source();
-  }
-  let chain = parts.join(": ");
-  match classify_transport_hint(&chain, err.is_timeout(), err.is_connect()) {
-    // HTTP/2 原始英文串对用户无意义，只给人话结论。
-    Some(hint) if hint.contains("HTTP/2") => hint.to_string(),
-    Some(hint) => format!("{hint} ({chain})"),
-    None => chain,
   }
 }
 

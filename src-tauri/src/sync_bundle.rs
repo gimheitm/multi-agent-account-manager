@@ -1,7 +1,7 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
   chat_message_activity_ms, group_chat_activity_ms, now_ms, sanitize_group_media,
-  sanitize_group_tombstones, AccountRecord, DirectChatRecord, ExternalAgentRecord,
+  sanitize_group_tombstones, AccountRecord, AuthState, DirectChatRecord, ExternalAgentRecord,
   GroupChatMessage, GroupChatRecord, GroupDeletionTombstone, GroupReplyStatus, ProxyPool,
   ProxyPoolTombstone,
 };
@@ -545,6 +545,448 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
 
   serde_json::from_slice::<SyncBundlePayload>(&plaintext)
     .map_err(|_| "同步备份内容解析失败".to_string())
+}
+
+/// 加解密含 PBKDF2 120k 轮 + 全包序列化，是纯 CPU 活：自动同步
+/// 路径必须走 spawn_blocking，别占 async worker 把 UI/探针拖卡
+/// （上游 v0.9.10）。手动导出/导入同理可直接换用。
+pub(crate) async fn encrypt_sync_bundle_async(
+  payload: SyncBundlePayload,
+  passphrase: String,
+) -> Result<String, String> {
+  tokio::task::spawn_blocking(move || encrypt_sync_bundle(&payload, &passphrase))
+    .await
+    .map_err(|e| format!("加密任务中断: {e}"))?
+}
+
+pub(crate) async fn decrypt_sync_bundle_async(
+  bundle_json: String,
+  passphrase: String,
+) -> Result<SyncBundlePayload, String> {
+  tokio::task::spawn_blocking(move || decrypt_sync_bundle(&bundle_json, &passphrase))
+    .await
+    .map_err(|e| format!("解密任务中断: {e}"))?
+}
+
+/// 指纹要克隆+序列化全包，同样是 CPU 活，自动推送别在 worker 上算。
+pub(crate) async fn sync_payload_fingerprint_async(payload: SyncBundlePayload) -> String {
+  tokio::task::spawn_blocking(move || sync_payload_fingerprint(&payload))
+    .await
+    .unwrap_or_default()
+}
+
+// ---- WebDAV 自动推送 CPU 治理（上游 v0.9.10 适配）----
+//
+// 上游把治理做在 session_manager/cloud_sync.rs；hybrid 的
+// session_manager.rs 是单文件、由另一部分接线，这里把可测的
+// 状态机/缓存/填充逻辑收在 sync_bundle，接线方只需：
+// 1. 持一份 CloudAutoPushState + SyncCookieCache（Mutex）；
+// 2. 自动推送入口先 gate()，每轮结束 record()；
+// 3. build payload 时自动推送传 allow_cold=false（只读热页），
+//    再 fill_missing_account_cookies()，cold_candidate_keys
+//    至多冷读 MAX_COLD_COOKIE_READS_PER_PUSH 个并回填缓存；
+// 4. 远端包 account_cookies 作 fallback 传入（防冷账号把
+//    云端已有登录态推没）；手动推送/导出仍全量冷读。
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Periodic/Immediate 预留给周期/立即触发接线
+pub(crate) enum CloudAutoPushTrigger {
+  /// 本地变更触发（watcher）：最小间隔 45s。
+  Dirty,
+  /// 周期触发：间隔由配置 auto_push_interval_mins 管，这里不叠加。
+  Periodic,
+  /// 登录态变更等立即触发：最小间隔 5s，防连发。
+  Immediate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Skipped 预留给被 gate 拦下的触发记录
+pub(crate) enum CloudAutoPushOutcome {
+  Skipped,
+  Succeeded,
+  RetryableError,
+  /// 远端包解不开（口令错误/损坏）：同口令停推，改口令才恢复，
+  /// 避免每轮白烧 PBKDF2+下载。携带当时的口令做比对。
+  FatalPassphrase(String),
+}
+
+pub(crate) const CLOUD_AUTO_PUSH_DIRTY_MIN_INTERVAL: Duration = Duration::from_secs(45);
+pub(crate) const CLOUD_AUTO_PUSH_IMMEDIATE_MIN_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const CLOUD_AUTO_PUSH_BACKOFF_STEPS: [Duration; 5] = [
+  Duration::from_secs(30),
+  Duration::from_secs(60),
+  Duration::from_secs(120),
+  Duration::from_secs(300),
+  Duration::from_secs(600),
+];
+/// 每轮自动推送至多冷读（为读 Cookie 新开 WebView）几个账号，
+/// 其余靠缓存/远端兜底，下一轮再补，摊平 CPU 峰值。
+pub(crate) const MAX_COLD_COOKIE_READS_PER_PUSH: usize = 1;
+
+#[derive(Debug, Default)]
+pub(crate) struct CloudAutoPushState {
+  last_push_at: Option<std::time::Instant>,
+  consecutive_failures: u32,
+  next_retry_at: Option<std::time::Instant>,
+  fatal_passphrase: Option<String>,
+}
+
+impl CloudAutoPushState {
+  /// 本轮是否放行。口令已变则清掉 fatal/退避（用户改了口令
+  /// 就该立刻重试）；退避未到期、距上轮太近都拦下。
+  pub(crate) fn gate(
+    &mut self,
+    trigger: CloudAutoPushTrigger,
+    passphrase: &str,
+    now: std::time::Instant,
+  ) -> bool {
+    if self.fatal_passphrase.as_deref() == Some(passphrase) {
+      return false;
+    }
+    if self.fatal_passphrase.is_some() {
+      self.fatal_passphrase = None;
+      self.consecutive_failures = 0;
+      self.next_retry_at = None;
+    }
+    if self.next_retry_at.is_some_and(|t| now < t) {
+      return false;
+    }
+    let min_interval = match trigger {
+      CloudAutoPushTrigger::Dirty => Some(CLOUD_AUTO_PUSH_DIRTY_MIN_INTERVAL),
+      CloudAutoPushTrigger::Immediate => Some(CLOUD_AUTO_PUSH_IMMEDIATE_MIN_INTERVAL),
+      CloudAutoPushTrigger::Periodic => None,
+    };
+    if let (Some(min), Some(last)) = (min_interval, self.last_push_at) {
+      if now.duration_since(last) < min {
+        return false;
+      }
+    }
+    true
+  }
+
+  pub(crate) fn record(&mut self, outcome: &CloudAutoPushOutcome, now: std::time::Instant) {
+    // Skipped 不是一轮推送，不刷新 last_push_at，否则被拦的
+    // 触发会把最小间隔无限顺延、永远推不出去。
+    if matches!(outcome, CloudAutoPushOutcome::Skipped) {
+      return;
+    }
+    self.last_push_at = Some(now);
+    match outcome {
+      CloudAutoPushOutcome::Succeeded => {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+        self.fatal_passphrase = None;
+      }
+      CloudAutoPushOutcome::RetryableError => {
+        let idx = (self.consecutive_failures as usize).min(CLOUD_AUTO_PUSH_BACKOFF_STEPS.len() - 1);
+        self.next_retry_at = Some(now + CLOUD_AUTO_PUSH_BACKOFF_STEPS[idx]);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+      }
+      CloudAutoPushOutcome::FatalPassphrase(pass) => {
+        self.fatal_passphrase = Some(pass.clone());
+        self.next_retry_at = None;
+      }
+      CloudAutoPushOutcome::Skipped => {}
+    }
+  }
+
+  /// 配置保存/手动推送成功/手动拉取后调用：清退避与停推。
+  pub(crate) fn reset_backoff(&mut self) {
+    self.consecutive_failures = 0;
+    self.next_retry_at = None;
+    self.fatal_passphrase = None;
+  }
+}
+
+/// 同步 Cookie 缓存：自动推送不冷读全部账号，热读/手动导出/
+/// 冷读补位读到的 specs 记下来复用，统一 TTL 2 小时（已移除
+/// 平台的特殊短 TTL 随功能删除一并简化；休眠账号的 Cookie
+/// 只走远端兜底原样回推、不入缓存，见 fill_missing）。
+pub(crate) const SYNC_COOKIE_CACHE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+
+#[derive(Debug, Default)]
+pub(crate) struct SyncCookieCache {
+  entries: HashMap<String, (std::time::Instant, Vec<ImportedCookieSpec>)>,
+}
+
+impl SyncCookieCache {
+  pub(crate) fn get_fresh(
+    &mut self,
+    key: &str,
+    now: std::time::Instant,
+  ) -> Option<Vec<ImportedCookieSpec>> {
+    let (at, specs) = self.entries.get(key)?;
+    if specs.is_empty() || now.duration_since(*at) > SYNC_COOKIE_CACHE_TTL {
+      self.entries.remove(key);
+      return None;
+    }
+    Some(specs.clone())
+  }
+
+  pub(crate) fn insert(
+    &mut self,
+    key: String,
+    specs: Vec<ImportedCookieSpec>,
+    now: std::time::Instant,
+  ) {
+    if specs.is_empty() {
+      self.entries.remove(&key);
+      return;
+    }
+    self.entries.insert(key, (now, specs));
+  }
+
+  /// 登出/删号/导入新 Cookie 时失效，防旧登录态被自动推送复活。
+  pub(crate) fn invalidate(&mut self, key: &str) {
+    self.entries.remove(key);
+  }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CookieFillReport {
+  pub from_cache: usize,
+  pub from_remote: usize,
+  /// 缓存/远端都补不上、需要冷读的账号键（账号顺序）。
+  /// 调用方每轮至多冷读前 MAX_COLD_COOKIE_READS_PER_PUSH 个。
+  pub cold_candidate_keys: Vec<String>,
+}
+
+/// 自动推送组包后补 Cookie：payload 里已有的（热页读到）顺手
+/// 入缓存；缺的先查缓存、再用远端包兜底（回推同值不丢登录
+/// 态），都补不上的列入冷读候选。LoggedOut 账号不补——把旧
+/// Cookie 推回去等于复活已登出的登录态。
+pub(crate) fn fill_missing_account_cookies(
+  payload: &mut SyncBundlePayload,
+  cache: &mut SyncCookieCache,
+  remote_fallback: &BTreeMap<String, Vec<ImportedCookieSpec>>,
+  now: std::time::Instant,
+) -> CookieFillReport {
+  let mut report = CookieFillReport::default();
+  for acc in &payload.accounts {
+    if acc.auth_state == AuthState::LoggedOut {
+      continue;
+    }
+    let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
+    if acc.provider_id.is_dormant() {
+      // 休眠（已移除/未知平台）账号：本地无热页可读、也不冷读
+      // 临时页；payload 已带（手动全量读到）就原样保留，缺的
+      // 用远端包同键 Cookie 原样兜底回推，绝不把云端已有的
+      // 登录态推没。远端也没有时留空（手动推送全量读 profile
+      // 补齐），不入缓存防旧值盖新值。
+      if payload
+        .account_cookies
+        .get(&key_str)
+        .is_some_and(|l| !l.is_empty())
+      {
+        continue;
+      }
+      if let Some(specs) = remote_fallback.get(&key_str).filter(|l| !l.is_empty()) {
+        payload.account_cookies.insert(key_str, specs.clone());
+        report.from_remote += 1;
+      }
+      continue;
+    }
+    if let Some(specs) = payload.account_cookies.get(&key_str).filter(|l| !l.is_empty()) {
+      cache.insert(key_str, specs.clone(), now);
+      continue;
+    }
+    if let Some(specs) = cache.get_fresh(&key_str, now) {
+      payload.account_cookies.insert(key_str, specs);
+      report.from_cache += 1;
+      continue;
+    }
+    if let Some(specs) = remote_fallback.get(&key_str).filter(|l| !l.is_empty()) {
+      let specs = specs.clone();
+      cache.insert(key_str.clone(), specs.clone(), now);
+      payload.account_cookies.insert(key_str, specs);
+      report.from_remote += 1;
+      continue;
+    }
+    report.cold_candidate_keys.push(key_str);
+  }
+  report
+}
+
+/// 冷读补位读到后回填 payload + 缓存（空结果不写，留给下轮）。
+pub(crate) fn record_cold_cookie_read(
+  payload: &mut SyncBundlePayload,
+  cache: &mut SyncCookieCache,
+  key: &str,
+  specs: Vec<ImportedCookieSpec>,
+  now: std::time::Instant,
+) {
+  if specs.is_empty() {
+    return;
+  }
+  cache.insert(key.to_string(), specs.clone(), now);
+  payload.account_cookies.insert(key.to_string(), specs);
+}
+
+/// 推送组包的休眠记录兜底：远端包里有、本地 payload 里没有的
+/// 休眠（已移除/未知平台）账号记录 + 其 Cookie + 其单聊记录，
+/// 原样并入待推 payload。旧版本合并时曾丢弃这类账号且远端戳
+/// 已记为已合并，本机再推送就会把云端仅剩的副本覆盖没——这道
+/// 兜底保证推送永不删除休眠数据。本地已有同键记录时以本地
+/// 为准（合并语义已处理），不回滚本地更新。
+pub(crate) fn preserve_remote_dormant_records(
+  payload: &mut SyncBundlePayload,
+  remote: &SyncBundlePayload,
+) -> usize {
+  let mut preserved = 0usize;
+  for acc in &remote.accounts {
+    if !acc.provider_id.is_dormant() {
+      continue;
+    }
+    let exists = payload
+      .accounts
+      .iter()
+      .any(|a| a.provider_id == acc.provider_id && a.uuid == acc.uuid);
+    if exists {
+      continue;
+    }
+    payload.accounts.push(acc.clone());
+    let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
+    if acc.auth_state != AuthState::LoggedOut {
+      if let Some(specs) = remote.account_cookies.get(&key_str).filter(|l| !l.is_empty()) {
+        payload.account_cookies.insert(key_str, specs.clone());
+      }
+    }
+    preserved += 1;
+  }
+  for dc in &remote.direct_chats {
+    let Some(pid) = dc.provider_id.as_ref() else {
+      continue;
+    };
+    if !pid.is_dormant() {
+      continue;
+    }
+    let exists = payload.direct_chats.iter().any(|c| {
+      c.provider_id.as_ref() == Some(pid) && c.account_uuid == dc.account_uuid
+    });
+    if !exists {
+      payload.direct_chats.push(dc.clone());
+    }
+  }
+  preserved
+}
+
+// ---- Muse Cookie 子域子集 + 同步陈旧守卫（上游 v0.9.8 适配）----
+//
+// Muse 登录态横跨 muse.ai 与 meta.com/meta.ai 子域：只读
+// entry host 会漏掉 Meta 子域 Cookie（同步过去登不上），而
+// 导入一个缺 Meta Cookie 的子集包时若先清掉本地 Meta 域
+// Cookie 再写子集，会把本地好好的登录态清没。
+
+/// 读 Muse Cookie 时除 allowed_hosts 外要一并覆盖的子域入口。
+#[allow(dead_code)]
+pub(crate) const MUSE_META_SUBDOMAIN_URLS: &[&str] = &[
+  "https://www.muse.ai/",
+  "https://app.muse.ai/",
+  "https://auth.meta.com/",
+  "https://accountscenter.meta.com/",
+  "https://www.meta.com/",
+  "https://www.meta.ai/",
+  "https://www.facebook.com/",
+  "https://m.facebook.com/",
+  "https://www.instagram.com/",
+];
+
+fn normalized_cookie_domain(domain: &str) -> String {
+  domain.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+#[allow(dead_code)]
+pub(crate) fn cookie_domain_is_meta(domain: &str) -> bool {
+  let d = normalized_cookie_domain(domain);
+  d == "meta.com" || d.ends_with(".meta.com") || d == "meta.ai" || d.ends_with(".meta.ai")
+}
+
+#[allow(dead_code)]
+pub(crate) fn has_muse_meta_cookie(specs: &[ImportedCookieSpec]) -> bool {
+  specs.iter().any(|c| cookie_domain_is_meta(&c.domain))
+}
+
+/// 导入 Muse Cookie 前要清的 host 列表：子集包不含 Meta
+/// Cookie 时保护本地 Meta 系域不清（子集没带不等于要删），
+/// 含 Meta Cookie 时按原列表全清再写，保持换号干净。
+#[allow(dead_code)]
+pub(crate) fn muse_cookie_clear_hosts(
+  hosts: Vec<String>,
+  specs: &[ImportedCookieSpec],
+) -> Vec<String> {
+  if has_muse_meta_cookie(specs) {
+    return hosts;
+  }
+  const PROTECTED_META_HOSTS: &[&str] = &[
+    "meta.com",
+    "meta.ai",
+    "facebook.com",
+    "fb.com",
+    "instagram.com",
+    "oculus.com",
+  ];
+  hosts
+    .into_iter()
+    .filter(|h| {
+      let norm = normalized_cookie_domain(h);
+      !PROTECTED_META_HOSTS
+        .iter()
+        .any(|p| norm == *p || norm.ends_with(&format!(".{p}")))
+    })
+    .collect()
+}
+
+/// 同步合并时是否接受远端 Cookie（陈旧守卫）：本地未登录可
+/// 接受；本地已登录只接受登录态更新的远端（两边都无戳的旧
+/// 数据保持旧行为），同戳但远端带 Meta Cookie 的子集更全，
+/// 也接受——这正是子域子集补齐的场景。远端已登出永不覆盖
+/// 本地已登录（登出不传播的既有语义）。
+#[allow(dead_code)]
+pub(crate) fn sync_accept_incoming_cookie(
+  existing_auth: AuthState,
+  incoming_auth: AuthState,
+  existing_auth_updated_at_ms: u64,
+  incoming_auth_updated_at_ms: u64,
+  incoming_has_meta_cookie: bool,
+) -> bool {
+  if existing_auth == AuthState::Authenticated {
+    incoming_auth == AuthState::Authenticated
+      && (incoming_auth_updated_at_ms > existing_auth_updated_at_ms
+        || (incoming_auth_updated_at_ms == 0 && existing_auth_updated_at_ms == 0)
+        || (incoming_has_meta_cookie
+          && incoming_auth_updated_at_ms == existing_auth_updated_at_ms))
+  } else {
+    incoming_auth != AuthState::LoggedOut
+  }
+}
+
+/// 陈旧包不该覆盖本地新资料：alias 只在接受其 Cookie、或本地
+/// 是自动别名、或远端是手动别名、或远端登录态不旧时才跟随。
+#[allow(dead_code)]
+pub(crate) fn sync_accept_incoming_alias(
+  accept_cookie: bool,
+  existing_auto_alias: bool,
+  incoming_auto_alias: bool,
+  existing_auth_updated_at_ms: u64,
+  incoming_auth_updated_at_ms: u64,
+) -> bool {
+  accept_cookie
+    || existing_auto_alias
+    || !incoming_auto_alias
+    || incoming_auth_updated_at_ms >= existing_auth_updated_at_ms
+}
+
+/// 头像同理：本地没有、或接受其 Cookie、或远端不旧时才更新。
+#[allow(dead_code)]
+pub(crate) fn sync_accept_incoming_avatar(
+  accept_cookie: bool,
+  existing_has_avatar: bool,
+  existing_auth_updated_at_ms: u64,
+  incoming_auth_updated_at_ms: u64,
+) -> bool {
+  !existing_has_avatar
+    || accept_cookie
+    || incoming_auth_updated_at_ms >= existing_auth_updated_at_ms
 }
 
 pub fn generate_lan_pin() -> String {
@@ -1686,6 +2128,7 @@ mod tests {
         gemini_web_experiment: None,
         gemini_web_experiment_updated_at_ms: 0,
         auth_updated_at_ms: 0,
+        preserved_extra: Default::default(),
       }],
       account_cookies: cookies,
       group_chats: Vec::new(),
@@ -2111,5 +2554,250 @@ mod tests {
     assert_eq!(payload.group_chats[0].messages_cleared_at_ms, 0);
     assert_eq!(payload.group_chats[0].messages[0].updated_at_ms, 0);
     assert!(payload.group_chats[0].messages[0].media.is_empty());
+  }
+
+  fn cookie_spec(domain: &str, value: &str) -> ImportedCookieSpec {
+    ImportedCookieSpec {
+      name: "sid".to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    }
+  }
+
+  fn payload_with_accounts(specs: &[(&str, &str, AuthState)]) -> SyncBundlePayload {
+    let accounts = specs
+      .iter()
+      .map(|(provider, uuid, auth)| AccountRecord {
+        provider_id: ProviderId::from_stored(provider).unwrap(),
+        uuid: uuid.to_string(),
+        alias: String::new(),
+        created_at_ms: 1,
+        auto_alias: true,
+        proxy_url: None,
+        proxy_pool_id: None,
+        proxy_pool_node_id: None,
+        proxy_node_fingerprint: None,
+        proxy_assignment_shared: false,
+        proxy_assignment_pinned: false,
+        proxy_assigned_at_ms: 0,
+        proxy_home_node_id: None,
+        proxy_home_node_fingerprint: None,
+        proxy_home_shared: false,
+        proxy_home_assigned_at_ms: 0,
+        proxy_pairing_blocks: Vec::new(),
+        timezone: None,
+        avatar_url: None,
+        custom_avatar_url: None,
+        quota_text: None,
+        quota_percent: None,
+        quota_detail: None,
+        auth_state: *auth,
+        cookie_expires_at_ms: None,
+        cookie_session_only: false,
+        lightweight_chat: false,
+        gemini_web_experiment: None,
+        gemini_web_experiment_updated_at_ms: 0,
+        auth_updated_at_ms: 0,
+        preserved_extra: Default::default(),
+      })
+      .collect();
+    SyncBundlePayload {
+      schema_version: 1,
+      exported_at_ms: 1,
+      source_platform: "windows".to_string(),
+      accounts,
+      account_cookies: BTreeMap::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      direct_chats: Vec::new(),
+      deleted_group_tombstones: Vec::new(),
+      proxy_pools: Vec::new(),
+      deleted_proxy_pool_tombstones: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn cloud_auto_push_gate_backoff_and_fatal_passphrase() {
+    let t0 = std::time::Instant::now();
+    let mut st = CloudAutoPushState::default();
+    assert!(st.gate(CloudAutoPushTrigger::Dirty, "pass1234", t0));
+    st.record(&CloudAutoPushOutcome::Succeeded, t0);
+    // Dirty 最小间隔 45s、Immediate 5s、Periodic 不叠加。
+    assert!(!st.gate(
+      CloudAutoPushTrigger::Dirty,
+      "pass1234",
+      t0 + Duration::from_secs(44)
+    ));
+    assert!(st.gate(
+      CloudAutoPushTrigger::Immediate,
+      "pass1234",
+      t0 + Duration::from_secs(5)
+    ));
+    assert!(st.gate(CloudAutoPushTrigger::Periodic, "pass1234", t0));
+    // 失败退避 30s 起步，Skipped 不刷新 last_push_at。
+    st.record(&CloudAutoPushOutcome::RetryableError, t0 + Duration::from_secs(50));
+    assert!(!st.gate(
+      CloudAutoPushTrigger::Immediate,
+      "pass1234",
+      t0 + Duration::from_secs(79)
+    ));
+    st.record(&CloudAutoPushOutcome::Skipped, t0 + Duration::from_secs(79));
+    assert!(st.gate(
+      CloudAutoPushTrigger::Immediate,
+      "pass1234",
+      t0 + Duration::from_secs(80)
+    ));
+    // 口令错误同口令停推，改口令立即恢复。
+    st.record(
+      &CloudAutoPushOutcome::FatalPassphrase("pass1234".to_string()),
+      t0 + Duration::from_secs(90),
+    );
+    assert!(!st.gate(
+      CloudAutoPushTrigger::Periodic,
+      "pass1234",
+      t0 + Duration::from_secs(3600)
+    ));
+    assert!(st.gate(
+      CloudAutoPushTrigger::Periodic,
+      "newpass99",
+      t0 + Duration::from_secs(3600)
+    ));
+  }
+
+  #[test]
+  fn fill_missing_cookies_cache_remote_cold_and_dormant_preservation() {
+    let t0 = std::time::Instant::now();
+    let mut payload = payload_with_accounts(&[
+      ("muse", "a1", AuthState::Authenticated),
+      ("hark", "a2", AuthState::Authenticated),
+      ("gemini", "a3", AuthState::Authenticated),
+      ("today", "a4", AuthState::Authenticated),
+      ("muse", "a5", AuthState::LoggedOut),
+    ]);
+    // a1 热读已有 -> 入缓存；a2 缓存；a3 休眠远端兜底不入
+    // 缓存不冷读；a4 无处补 -> 冷读候选；a5 已登出不补不候选。
+    payload
+      .account_cookies
+      .insert("muse:a1".to_string(), vec![cookie_spec(".muse.ai", "hot")]);
+    let mut cache = SyncCookieCache::default();
+    cache.insert(
+      "hark:a2".to_string(),
+      vec![cookie_spec(".hark.com", "cached")],
+      t0,
+    );
+    let mut remote = BTreeMap::new();
+    remote.insert(
+      "gemini:a3".to_string(),
+      vec![cookie_spec(".google.com", "remote")],
+    );
+    remote.insert(
+      "muse:a5".to_string(),
+      vec![cookie_spec(".muse.ai", "stale")],
+    );
+    let report = fill_missing_account_cookies(&mut payload, &mut cache, &remote, t0);
+    assert_eq!(report.from_cache, 1);
+    assert_eq!(report.from_remote, 1);
+    assert_eq!(report.cold_candidate_keys, vec!["today:a4".to_string()]);
+    assert!(!payload.account_cookies.contains_key("muse:a5"));
+    assert_eq!(
+      cache.get_fresh("muse:a1", t0).unwrap()[0].value,
+      "hot"
+    );
+    assert!(cache.get_fresh("gemini:a3", t0).is_none());
+    assert_eq!(
+      payload.account_cookies["gemini:a3"][0].value, "remote",
+      "休眠账号 Cookie 原样回推"
+    );
+    // 统一 TTL 2 小时。
+    assert!(cache
+      .get_fresh("hark:a2", t0 + Duration::from_secs(3600))
+      .is_some());
+    assert!(cache
+      .get_fresh("hark:a2", t0 + Duration::from_secs(7201))
+      .is_none());
+    // 冷读回填后下一轮不再是候选。
+    record_cold_cookie_read(
+      &mut payload,
+      &mut cache,
+      "today:a4",
+      vec![cookie_spec(".todayai.cn", "cold")],
+      t0,
+    );
+    let report2 = fill_missing_account_cookies(&mut payload, &mut cache, &remote, t0);
+    assert!(report2.cold_candidate_keys.is_empty());
+  }
+
+  #[test]
+  fn preserve_remote_dormant_records_never_drops_removed_provider() {
+    // 本地只有 muse，远端另有休眠 gemini 账号+Cookie+单聊：
+    // 推送组包必须原样并入，本地已有同键时不回滚。
+    let mut payload = payload_with_accounts(&[("muse", "a1", AuthState::Authenticated)]);
+    let mut remote = payload_with_accounts(&[
+      ("muse", "a1", AuthState::Authenticated),
+      ("gemini", "g1", AuthState::Authenticated),
+    ]);
+    remote.accounts[1].alias = "g-alias".to_string();
+    remote.account_cookies.insert(
+      "gemini:g1".to_string(),
+      vec![cookie_spec(".google.com", "keep")],
+    );
+    remote.direct_chats.push(DirectChatRecord {
+      provider_id: ProviderId::from_stored("gemini"),
+      account_uuid: "g1".to_string(),
+      thread_url: None,
+      messages: Vec::new(),
+    });
+    assert_eq!(preserve_remote_dormant_records(&mut payload, &remote), 1);
+    assert_eq!(payload.accounts.len(), 2);
+    assert_eq!(payload.accounts[1].alias, "g-alias");
+    assert_eq!(payload.account_cookies["gemini:g1"][0].value, "keep");
+    assert_eq!(payload.direct_chats.len(), 1);
+    // 再跑一次不重复并入。
+    assert_eq!(preserve_remote_dormant_records(&mut payload, &remote), 0);
+    assert_eq!(payload.accounts.len(), 2);
+  }
+
+  #[test]
+  fn muse_meta_subset_and_stale_guards() {
+    assert!(cookie_domain_is_meta(".meta.com"));
+    assert!(cookie_domain_is_meta("auth.meta.com"));
+    assert!(cookie_domain_is_meta(".meta.ai"));
+    assert!(!cookie_domain_is_meta(".muse.ai"));
+    assert!(!cookie_domain_is_meta("notmeta.com"));
+    let subset = vec![cookie_spec(".muse.ai", "v")];
+    assert!(!has_muse_meta_cookie(&subset));
+    let hosts = vec![
+      "muse.ai".to_string(),
+      "meta.com".to_string(),
+      "auth.meta.com".to_string(),
+      "facebook.com".to_string(),
+    ];
+    // 子集不含 Meta Cookie：清 muse.ai，保护 Meta 系。
+    assert_eq!(
+      muse_cookie_clear_hosts(hosts.clone(), &subset),
+      vec!["muse.ai".to_string()]
+    );
+    // 含 Meta Cookie：全清。
+    let full = vec![cookie_spec(".meta.com", "v")];
+    assert_eq!(muse_cookie_clear_hosts(hosts.clone(), &full), hosts);
+    // 陈旧守卫：同戳 + Meta 子集更全才接受，旧戳永不接受。
+    use AuthState::{Authenticated as A, LoggedOut as L, Unknown as U};
+    assert!(sync_accept_incoming_cookie(A, A, 100, 101, false));
+    assert!(!sync_accept_incoming_cookie(A, A, 100, 99, true));
+    assert!(sync_accept_incoming_cookie(A, A, 100, 100, true));
+    assert!(!sync_accept_incoming_cookie(A, A, 100, 100, false));
+    assert!(sync_accept_incoming_cookie(A, A, 0, 0, false));
+    assert!(!sync_accept_incoming_cookie(A, L, 100, 200, true));
+    assert!(sync_accept_incoming_cookie(U, A, 100, 1, false));
+    assert!(!sync_accept_incoming_cookie(U, L, 100, 200, false));
+    assert!(!sync_accept_incoming_alias(false, false, true, 100, 99));
+    assert!(sync_accept_incoming_alias(false, false, false, 100, 99));
+    assert!(!sync_accept_incoming_avatar(false, true, 100, 99));
+    assert!(sync_accept_incoming_avatar(false, false, 100, 99));
   }
 }

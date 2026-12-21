@@ -198,7 +198,7 @@ struct TunnelObs {
 
 /// 上游指纹前缀（与代理池节点指纹同源），绝不记代理 URL / 凭据。
 fn upstream_fp(upstream: &url::Url) -> String {
-  crate::proxy_pool::manual_fingerprint(upstream.as_str())[..8].to_string()
+  crate::proxy_pool::manual_fingerprint(upstream.as_str()).chars().take(8).collect()
 }
 
 fn log_upstream_changed(acct: &Option<String>, old: &url::Url, new: &url::Url) {

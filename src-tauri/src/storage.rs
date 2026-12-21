@@ -101,6 +101,41 @@ impl Default for WebDavConfig {
   }
 }
 
+impl WebDavConfig {
+  /// 应用一次同步状态更新，返回是否真的变了（上游 v0.9.10
+  /// 状态无变化不落盘）：没变时调用方应跳过 save_store_atomic
+  /// 和快照广播——自动同步每轮重复写同一句失败状态，既烧
+  /// 磁盘/序列化 CPU，又会推进 STORE_SAVE_GENERATION 把
+  /// watcher 误触发成又一轮推送。success 才刷新
+  /// last_sync_at_ms（与既有 update_webdav_sync_meta 语义一致，
+  /// 成功时间变了本身就是变化）；远端戳只进不退。
+  pub fn apply_sync_meta(
+    &mut self,
+    status: &str,
+    success: bool,
+    remote_exported_at_ms: Option<u64>,
+    now: u64,
+  ) -> bool {
+    let remote_changed = remote_exported_at_ms.is_some_and(|ts| ts > self.last_remote_exported_at_ms);
+    let changed = (success && self.last_sync_at_ms != now)
+      || remote_changed
+      || self.last_sync_status != status;
+    if !changed {
+      return false;
+    }
+    if success {
+      self.last_sync_at_ms = now;
+    }
+    if let Some(ts) = remote_exported_at_ms {
+      if ts > self.last_remote_exported_at_ms {
+        self.last_remote_exported_at_ms = ts;
+      }
+    }
+    self.last_sync_status = status.to_string();
+    true
+  }
+}
+
 pub fn default_global_shortcut() -> String {
   #[cfg(target_os = "macos")]
   {
@@ -517,17 +552,21 @@ pub struct AccountRecord {
   pub cookie_session_only: bool,
   #[serde(default)]
   pub lightweight_chat: bool,
-  /// Gemini 网页实验偏好（仅单聊舞台；None=旧版/未设置，默认关）。
-  /// 与 lightweight_chat 正交：后者对 Gemini 恒真表示协议能力，
-  /// 群聊/直聊协议门控只看后者，网页模式绝不改它。
+  /// 已移除平台（Gemini 网页实验）的历史偏好：功能已删，字段
+  /// 原样保留供回滚，任何活跃路径都不读它。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub gemini_web_experiment: Option<bool>,
-  /// 网页实验偏好 LWW 时间戳：旧版包字段缺失（None）不覆盖本地。
+  /// 历史偏好 LWW 时间戳：同步合并时新戳覆盖、缺失不覆盖。
   #[serde(default)]
   pub gemini_web_experiment_updated_at_ms: u64,
   /// 最近一次确认登录态（探针变为已登录/导入 Cookie）的时间，同步合并时门控 Cookie 写入。
   #[serde(default)]
   pub auth_updated_at_ms: u64,
+  /// 未知/未来字段原样保留：休眠（已移除/未知平台）账号记录
+  /// 加载→落盘→同步组包→合并全程不丢字段，回滚版本能读回。
+  /// 已知字段由上面具名字段承载，不进这里（加载时剔除防重复）。
+  #[serde(flatten)]
+  pub preserved_extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1072,7 +1111,7 @@ fn parse_key_or_legacy_muse(val: &Value) -> Option<AccountKey> {
     .and_then(|v| v.as_str())?;
   let uuid = normalize_uuid(raw_uuid)?;
   let provider_id = match obj.get("providerId").or_else(|| obj.get("provider_id")) {
-    Some(v) => ProviderId::parse(v.as_str()?)?,
+    Some(v) => ProviderId::from_stored(v.as_str()?)?,
     None => ProviderId::muse(),
   };
   Some(AccountKey { provider_id, uuid })
@@ -1117,13 +1156,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       let provider_id = match item_obj.get("providerId").or_else(|| item_obj.get("provider_id")) {
         Some(v) => {
           let s = v.as_str().ok_or_else(|| "providerId 非法".to_string())?;
-          if s.trim().to_ascii_lowercase().starts_with("custom-") {
-            dirty = true;
-            continue;
-          }
-          match ProviderId::parse(s) {
+          match ProviderId::from_stored(s) {
+            // 未知/已移除平台（含 custom-*）保留为休眠记录：
+            // 不进活跃路径，但加载/落盘/同步都不删，可回滚。
             Some(pid) => pid,
-            // 未知服务（含已下线的平台）只跳过该账号，不让整份配置加载失败。
             None => {
               dirty = true;
               continue;
@@ -1133,17 +1169,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         None if is_legacy => ProviderId::muse(),
         None => return Err("新版配置账号缺少 providerId".to_string()),
       };
-      if !provider_id.is_builtin() {
-        dirty = true;
-        continue;
-      }
       let alias = item_obj
         .get("alias")
         .or_else(|| item_obj.get("name"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("账号 {}", &uuid[..8]));
+        .unwrap_or_else(|| format!("账号 {}", uuid.chars().take(8).collect::<String>()));
       let created_at_ms = item_obj
         .get("createdAtMs")
         .or_else(|| item_obj.get("created_at_ms"))
@@ -1218,20 +1250,18 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("cookie_session_only"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let lightweight_chat = provider_id.is_gemini()
+      // 休眠记录的 lightweight 保持历史恒真（回滚语义），活跃
+      // 平台照存的值。
+      let lightweight_chat = provider_id.is_dormant()
         || item_obj
           .get("lightweightChat")
           .or_else(|| item_obj.get("lightweight_chat"))
           .and_then(|v| v.as_bool())
           .unwrap_or(false);
-      let gemini_web_experiment = if provider_id.is_gemini() {
-        item_obj
-          .get("geminiWebExperiment")
-          .or_else(|| item_obj.get("gemini_web_experiment"))
-          .and_then(|v| v.as_bool())
-      } else {
-        None
-      };
+      let gemini_web_experiment = item_obj
+        .get("geminiWebExperiment")
+        .or_else(|| item_obj.get("gemini_web_experiment"))
+        .and_then(|v| v.as_bool());
       let gemini_web_experiment_updated_at_ms = if gemini_web_experiment.is_some() {
         item_obj
           .get("geminiWebExperimentUpdatedAtMs")
@@ -1343,6 +1373,35 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         now_ms(),
       );
 
+      // 未知字段原样保留（已知键含 snake 别名都剔除，防与具名
+      // 字段序列化重复）；休眠/未来平台的专有字段靠它回滚。
+      const KNOWN_ACCOUNT_KEYS: &[&str] = &[
+        "providerId", "provider_id", "uuid", "id", "alias", "name",
+        "createdAtMs", "created_at_ms", "autoAlias", "auto_alias",
+        "proxyUrl", "proxy_url", "proxyPoolId", "proxy_pool_id",
+        "proxyPoolNodeId", "proxy_pool_node_id", "proxyNodeFingerprint",
+        "proxy_node_fingerprint", "proxyAssignmentShared",
+        "proxy_assignment_shared", "proxyAssignmentPinned",
+        "proxy_assignment_pinned", "proxyAssignedAtMs", "proxy_assigned_at_ms",
+        "proxyHomeNodeId", "proxy_home_node_id", "proxyHomeNodeFingerprint",
+        "proxy_home_node_fingerprint", "proxyHomeShared", "proxy_home_shared",
+        "proxyHomeAssignedAtMs", "proxy_home_assigned_at_ms",
+        "proxyPairingBlocks", "proxy_pairing_blocks", "timezone", "timeZone",
+        "avatarUrl", "avatar_url", "customAvatarUrl", "custom_avatar_url",
+        "quotaText", "quota_text", "quotaPercent", "quota_percent",
+        "quotaDetail", "quota_detail", "authState", "auth_state",
+        "cookieExpiresAtMs", "cookie_expires_at_ms", "cookieSessionOnly",
+        "cookie_session_only", "lightweightChat", "lightweight_chat",
+        "geminiWebExperiment", "gemini_web_experiment",
+        "geminiWebExperimentUpdatedAtMs", "gemini_web_experiment_updated_at_ms",
+        "authUpdatedAtMs", "auth_updated_at_ms",
+      ];
+      let preserved_extra: serde_json::Map<String, Value> = item_obj
+        .iter()
+        .filter(|(k, _)| !KNOWN_ACCOUNT_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
       accounts.push(AccountRecord {
         provider_id,
         uuid,
@@ -1374,6 +1433,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         gemini_web_experiment,
         gemini_web_experiment_updated_at_ms,
         auth_updated_at_ms,
+        preserved_extra,
       });
     }
   }
@@ -1384,9 +1444,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     .or_else(|| obj.get("lastOpened"))
     .or_else(|| obj.get("last_opened"))
     .filter(|v| !v.is_null());
-  let last_committed = last_committed_raw
-    .and_then(parse_key_or_legacy_muse)
-    .filter(|k| k.provider_id.is_builtin());
+  // 休眠平台的 lastCommitted 原样保留（启动时因无 spec 不打开，
+  // 回滚后可恢复）；只有解析不出的坏键才丢。
+  let last_committed = last_committed_raw.and_then(parse_key_or_legacy_muse);
   if last_committed_raw.is_some() && last_committed.is_none() {
     dirty = true;
   }
@@ -1398,7 +1458,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     .and_then(|v| v.as_array())
   {
     for v in arr {
-      if let Some(key) = parse_key_or_legacy_muse(v).filter(|k| k.provider_id.is_builtin()) {
+      if let Some(key) = parse_key_or_legacy_muse(v) {
         if !pending_cleanup.contains(&key) {
           pending_cleanup.push(key);
         }
@@ -2226,12 +2286,15 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     .and_then(|v| serde_json::from_value::<Vec<DirectChatRecord>>(v.clone()).ok())
     .unwrap_or_default();
   direct_chats.retain(|chat| {
-    // provider_id 缺失是旧版已下线平台单聊的标记；其账号加载时已被丢弃，故此类会话一并丢弃。
+    // provider_id 缺失是旧版已下线平台单聊的标记：原样保留供
+    // 回滚，当前版本不渲染、不发送。
     let Some(target_pid) = chat.provider_id.clone() else {
-      dirty = true;
-      return false;
+      return true;
     };
-    let keep = if target_pid.is_external() {
+    let keep = if target_pid.is_dormant() {
+      // 休眠账号单聊保留（账号记录缺失也保留，与同步合并一致）。
+      true
+    } else if target_pid.is_external() {
       external_agents.iter().any(|e| {
         e.account_key()
           == AccountKey {
@@ -2347,6 +2410,14 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
     fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
   }
   let bytes = serde_json::to_vec_pretty(store).map_err(|e| format!("序列化配置失败: {e}"))?;
+  // 状态无变化不落盘（上游 v0.9.10 治理）：序列化结果与磁盘
+  // 现有内容逐字节相同就跳过写盘+fsync，也不推进
+  // STORE_SAVE_GENERATION——否则无变化的保存会被 WebDAV
+  // watcher 当成本地变更，再触发一轮自动推送组包/加密。
+  // 读不到现有文件（首写/被删）照常写。
+  if fs::read(path).is_ok_and(|existing| existing == bytes) {
+    return Ok(());
+  }
   let tmp_name = format!(
     ".accounts.json.tmp.{}",
     Uuid::new_v4().simple()
@@ -2443,9 +2514,10 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 #[cfg(test)]
 mod tests {
   use super::{
-    enforce_group_media_budget, migrate_from_value, migrate_max_warm_desktop_views, now_ms,
-    sanitize_group_media, sanitize_group_tombstones, AppSettings, GroupChatRecord,
-    GroupDeletionTombstone, GroupMediaAttachment,
+    enforce_group_media_budget, fs, migrate_from_value, migrate_max_warm_desktop_views, now_ms,
+    sanitize_group_media, sanitize_group_tombstones, save_store_atomic, AccountsStoreFile,
+    AppSettings, GroupChatRecord, GroupDeletionTombstone, GroupMediaAttachment, Uuid,
+    WebDavConfig,
   };
   use serde_json::json;
 
@@ -2520,7 +2592,7 @@ mod tests {
   }
 
   #[test]
-  fn migrate_custom_providers_settings_and_drops_orphans() {
+  fn migrate_custom_providers_settings_and_keeps_dormant_accounts() {
     let raw = json!({
       "version": 2,
       "customProviders": [
@@ -2560,9 +2632,15 @@ mod tests {
 
     let (store, dirty) = migrate_from_value(raw).expect("legacy custom provider store should migrate cleanly");
     assert!(dirty);
-    assert!(store.last_committed.is_none());
-    assert_eq!(store.accounts.len(), 1);
+    // 未知/custom 平台账号保留为休眠记录，不删除；lastCommitted 同样保留。
+    assert_eq!(store.accounts.len(), 3);
     assert_eq!(store.accounts[0].alias, "m1");
+    assert!(store.accounts[1].provider_id.is_dormant());
+    assert!(store.accounts[2].provider_id.is_dormant());
+    assert_eq!(
+      store.last_committed.as_ref().map(|k| k.provider_id.as_str()),
+      Some("custom-abcd1234")
+    );
     assert!(!store.settings.minimize_to_tray);
     assert_eq!(store.settings.global_shortcut, "Alt+Space");
     assert!(!store.settings.account_hotkeys_enabled);
@@ -2869,21 +2947,25 @@ mod tests {
     });
 
     let (store, _) = migrate_from_value(raw).expect("migrate lightweight direct chats");
-    // 已下线平台的账号在加载时被丢弃，只剩 Hark 与 Muse。
-    assert_eq!(store.accounts.len(), 2);
+    // 已下线/已移除平台账号作为休眠记录原样保留可回滚，不丢弃。
+    assert_eq!(store.accounts.len(), 3);
+    assert!(store.accounts[0].provider_id.is_dormant());
     assert!(store.accounts[0].lightweight_chat);
     assert!(store.accounts[1].lightweight_chat);
-    // 旧版单聊：无 provider 的已下线平台会话、归属不存在账号的会话被丢弃，只剩 Hark 会话。
-    // 旧键 cueDirectChats 仍被读取（其中也存 Muse/Hark 会话），新保存改写 directChats。
-    assert_eq!(store.direct_chats.len(), 1);
+    assert!(store.accounts[2].lightweight_chat);
+    // 旧版单聊：无 provider 的已下线平台会话原样保留；归属不存在
+    // 活跃账号的会话仍丢弃。旧键 cueDirectChats 仍被读取（其中
+    // 也存 Muse/Hark 会话），新保存改写 directChats。
+    assert_eq!(store.direct_chats.len(), 2);
+    assert_eq!(store.direct_chats[0].provider_id, None);
     assert_eq!(
-      store.direct_chats[0].provider_id,
+      store.direct_chats[1].provider_id,
       Some(crate::providers::ProviderId::hark())
     );
   }
 
   #[test]
-  fn migrate_gemini_web_experiment_defaults_off_and_roundtrips() {
+  fn migrate_removed_provider_record_and_unknown_fields_roundtrip() {
     let raw = json!({
       "version": 2,
       "accounts": [
@@ -2907,7 +2989,8 @@ mod tests {
           "alias": "m1",
           "authState": "authenticated",
           "geminiWebExperiment": true,
-          "geminiWebExperimentUpdatedAtMs": 999
+          "geminiWebExperimentUpdatedAtMs": 999,
+          "futurePlatformField": {"nested": [1, 2]}
         }
       ]
     });
@@ -2920,12 +3003,19 @@ mod tests {
     assert_eq!(store.accounts[1].gemini_web_experiment, Some(true));
     assert_eq!(store.accounts[1].gemini_web_experiment_updated_at_ms, 12345);
     assert!(store.accounts[1].lightweight_chat);
-    // 非 Gemini 账号的字段被剥掉，不串台。
-    assert_eq!(store.accounts[2].gemini_web_experiment, None);
+    // 历史字段一律原样保留（功能已删、无活跃路径读它），不剥离。
+    assert_eq!(store.accounts[2].gemini_web_experiment, Some(true));
+    assert!(store.accounts[0].provider_id.is_dormant());
+    assert!(store.accounts[1].provider_id.is_dormant());
     let reserialized = serde_json::to_value(&store).expect("serialize store");
     let (roundtrip, _) = migrate_from_value(reserialized).expect("roundtrip");
     assert_eq!(roundtrip.accounts[1].gemini_web_experiment, Some(true));
     assert_eq!(roundtrip.accounts[1].gemini_web_experiment_updated_at_ms, 12345);
+    // 未知字段经 preserved_extra 往返不丢。
+    assert_eq!(
+      roundtrip.accounts[2].preserved_extra.get("futurePlatformField"),
+      Some(&json!({"nested": [1, 2]}))
+    );
   }
 
   #[test]
@@ -3191,5 +3281,38 @@ mod tests {
     .unwrap();
     assert_eq!(store.accounts[0].proxy_pairing_blocks.len(), 1);
     assert!(store.accounts[1].proxy_pairing_blocks.is_empty());
+  }
+
+  #[test]
+  fn webdav_apply_sync_meta_reports_unchanged() {
+    let mut cfg = WebDavConfig::default();
+    // 同一句失败状态重复写：无变化，调用方据此跳过落盘/广播。
+    assert!(cfg.apply_sync_meta("自动推送失败：x", false, None, 1000));
+    assert!(!cfg.apply_sync_meta("自动推送失败：x", false, None, 2000));
+    assert_eq!(cfg.last_sync_at_ms, 0);
+    // 成功刷新时间；同毫秒同状态再写无变化。
+    assert!(cfg.apply_sync_meta("已自动推送到 WebDAV", true, Some(500), 3000));
+    assert!(!cfg.apply_sync_meta("已自动推送到 WebDAV", true, Some(500), 3000));
+    // 远端戳只进不退：更旧的戳不算变化、也不回退。
+    assert!(!cfg.apply_sync_meta("已自动推送到 WebDAV", true, Some(400), 3000));
+    assert_eq!(cfg.last_remote_exported_at_ms, 500);
+    assert!(cfg.apply_sync_meta("已自动推送到 WebDAV", true, Some(600), 3000));
+  }
+
+  #[test]
+  fn save_store_atomic_skips_identical_bytes() {
+    let dir = std::env::temp_dir().join(format!("maam-store-test-{}", Uuid::new_v4().simple()));
+    let path = dir.join("accounts.json");
+    let store = AccountsStoreFile::default();
+    save_store_atomic(&path, &store).expect("first save");
+    let first = fs::read(&path).expect("read back");
+    // 内容不变的再保存不重写（字节一致且不报错）；改了才写新内容。
+    save_store_atomic(&path, &store).expect("identical save");
+    assert_eq!(fs::read(&path).expect("read back"), first);
+    let mut changed = store.clone();
+    changed.settings.webdav.last_sync_status = "changed".to_string();
+    save_store_atomic(&path, &changed).expect("changed save");
+    assert_ne!(fs::read(&path).expect("read back"), first);
+    let _ = fs::remove_dir_all(&dir);
   }
 }

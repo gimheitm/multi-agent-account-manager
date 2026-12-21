@@ -199,6 +199,9 @@ fn account_node_key(a: &AccountRecord, fingerprint: &str) -> NodeKey {
 fn node_loads(accounts: &[AccountRecord]) -> HashMap<NodeKey, usize> {
   let mut loads = HashMap::new();
   for a in accounts {
+    if a.provider_id.is_dormant() {
+      continue;
+    }
     if let Some(fp) = &a.proxy_node_fingerprint {
       *loads.entry(account_node_key(a, fp)).or_insert(0) += 1;
     }
@@ -248,7 +251,7 @@ pub fn exclusive_occupancy(
 ) -> HashMap<NodeKey, usize> {
   let mut map = HashMap::new();
   for (idx, a) in accounts.iter().enumerate() {
-    if a.proxy_assignment_shared {
+    if a.proxy_assignment_shared || a.provider_id.is_dormant() {
       continue;
     }
     let (Some(pool_id), Some(fp)) = (&a.proxy_pool_id, &a.proxy_node_fingerprint) else {
@@ -300,7 +303,9 @@ fn home_pool_node(
 }
 
 fn is_bound_account(a: &AccountRecord, nodes_by_pool: &HashMap<String, Vec<PoolNode>>) -> bool {
-  a.proxy_pool_id
+  // 休眠（已移除/未知平台）账号不参与分配/占用，分配字段原样保留供回滚。
+  !a.provider_id.is_dormant()
+    && a.proxy_pool_id
     .as_deref()
     .is_some_and(|pid| nodes_by_pool.contains_key(pid))
 }
@@ -493,6 +498,9 @@ pub fn rebalance_deferring_group(
   //    报错）；当前节点按 id 优先、指纹次之，老家指纹为主。普通保存
   //    只要节点指纹还在就不会误清；删节点/换凭据则清失效老家。
   for a in accounts.iter_mut() {
+    if a.provider_id.is_dormant() {
+      continue;
+    }
     let Some(pool_id) = a.proxy_pool_id.clone() else {
       clear_assignment(a);
       clear_home_node(a);
@@ -551,6 +559,9 @@ pub fn rebalance_deferring_group(
   // 2) 已知坏释放（排他与临时共用都释放；同轮 failover/待分配）。
   if release_bad {
     for a in accounts.iter_mut() {
+      if a.provider_id.is_dormant() {
+        continue;
+      }
       if let Some(fp) = a.proxy_node_fingerprint.clone() {
         if health_state(health, a.provider_id.as_str(), &fp, now_ms) == HealthState::Cooldown {
           // 只有确认不可用才记老家；自动临时节点再坏时保留原老家。
@@ -565,7 +576,7 @@ pub fn rebalance_deferring_group(
   //      不能把刚确认的坏配对留着；手工强选已转墓碑，不在此列）。
   //      群聊回合进行中不硬切。钉住号记老家，避开过期后可认领回去。
   for (idx, a) in accounts.iter_mut().enumerate() {
-    if group_busy_indices.contains(&idx) {
+    if a.provider_id.is_dormant() || group_busy_indices.contains(&idx) {
       continue;
     }
     if let Some(fp) = a.proxy_node_fingerprint.clone() {
@@ -580,7 +591,7 @@ pub fn rebalance_deferring_group(
   //    小者胜——双机同输入得同结果。败者待分配（同轮可补其它空闲）。
   let mut by_key: HashMap<NodeKey, Vec<usize>> = HashMap::new();
   for (idx, a) in accounts.iter().enumerate() {
-    if a.proxy_assignment_shared {
+    if a.proxy_assignment_shared || a.provider_id.is_dormant() {
       continue;
     }
     let (Some(pool_id), Some(fp)) = (&a.proxy_pool_id, &a.proxy_node_fingerprint) else {
@@ -619,7 +630,7 @@ pub fn rebalance_deferring_group(
     let occupied = exclusive_occupancy(accounts, pools);
     let mut shared_by_key: HashMap<NodeKey, Vec<usize>> = HashMap::new();
     for (idx, a) in accounts.iter().enumerate() {
-      if a.proxy_assignment_shared {
+      if a.proxy_assignment_shared && !a.provider_id.is_dormant() {
         if let Some(fp) = &a.proxy_node_fingerprint {
           let key = account_node_key(a, fp);
           if !occupied.contains_key(&key) {
@@ -1537,6 +1548,7 @@ mod tests {
       gemini_web_experiment: None,
       gemini_web_experiment_updated_at_ms: 0,
       auth_updated_at_ms: 0,
+      preserved_extra: Default::default(),
     }
   }
 
