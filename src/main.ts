@@ -2804,7 +2804,7 @@ async function setModal(next: ModalMode): Promise<void> {
     }
   } else if (next.kind === "group-knowledge") {
     document.querySelector<HTMLTextAreaElement>("#modal-group-context-input")?.focus();
-  } else if (next.kind === "settings") {
+  } else if (next.kind === "settings" && snapshot?.platform !== "windows") {
     document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus({ preventScroll: true });
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
@@ -12525,6 +12525,8 @@ async function bootstrap(): Promise<void> {
   document.addEventListener(
     "pointerdown",
     (ev) => {
+      // v0.9.11：document 已有焦点时不请后端，避免焦点抖动。
+      if (document.hasFocus()) return;
       const target = ev.target as HTMLElement | null;
       const editable = target?.closest<HTMLElement>(
         "input, textarea, [contenteditable]"
@@ -12535,7 +12537,7 @@ async function bootstrap(): Promise<void> {
       lastEditableFocusInvokeMs = now;
       void invoke("focus_manager_webview")
         .then(() => {
-          if (document.activeElement !== editable && editable.isConnected) {
+          if (document.hasFocus() && document.activeElement !== editable && editable.isConnected) {
             editable.focus({ preventScroll: true });
           }
         })

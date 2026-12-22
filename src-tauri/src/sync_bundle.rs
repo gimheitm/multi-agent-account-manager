@@ -941,22 +941,36 @@ pub(crate) fn muse_cookie_clear_hosts(
 /// 数据保持旧行为），同戳但远端带 Meta Cookie 的子集更全，
 /// 也接受——这正是子域子集补齐的场景。远端已登出永不覆盖
 /// 本地已登录（登出不传播的既有语义）。
-#[allow(dead_code)]
 pub(crate) fn sync_accept_incoming_cookie(
   existing_auth: AuthState,
   incoming_auth: AuthState,
   existing_auth_updated_at_ms: u64,
   incoming_auth_updated_at_ms: u64,
   incoming_has_meta_cookie: bool,
+  blocked_by_active_login: bool,
 ) -> bool {
-  if existing_auth == AuthState::Authenticated {
-    incoming_auth == AuthState::Authenticated
-      && (incoming_auth_updated_at_ms > existing_auth_updated_at_ms
+  // 上游 v0.9.11 登录后同步覆盖守卫：本地正在登录的账号不被
+  // 旧包盖；远端未确认登录（Unknown/LoggedOut）永不接受；
+  // 本地已登出只接受登录戳严格更新的远端（登出时打戳，
+  // 旧包不能复活）；本地 Unknown 接受不旧于本地的已登录远端。
+  if blocked_by_active_login || incoming_auth != AuthState::Authenticated {
+    return false;
+  }
+  match existing_auth {
+    AuthState::Authenticated => {
+      incoming_auth_updated_at_ms > existing_auth_updated_at_ms
         || (incoming_auth_updated_at_ms == 0 && existing_auth_updated_at_ms == 0)
         || (incoming_has_meta_cookie
-          && incoming_auth_updated_at_ms == existing_auth_updated_at_ms))
-  } else {
-    incoming_auth != AuthState::LoggedOut
+          && incoming_auth_updated_at_ms == existing_auth_updated_at_ms)
+    }
+    AuthState::LoggedOut => {
+      incoming_auth_updated_at_ms > existing_auth_updated_at_ms
+        || (incoming_auth_updated_at_ms == 0 && existing_auth_updated_at_ms == 0)
+    }
+    AuthState::Unknown => {
+      incoming_auth_updated_at_ms >= existing_auth_updated_at_ms
+        || existing_auth_updated_at_ms == 0
+    }
   }
 }
 
@@ -2787,14 +2801,23 @@ mod tests {
     assert_eq!(muse_cookie_clear_hosts(hosts.clone(), &full), hosts);
     // 陈旧守卫：同戳 + Meta 子集更全才接受，旧戳永不接受。
     use AuthState::{Authenticated as A, LoggedOut as L, Unknown as U};
-    assert!(sync_accept_incoming_cookie(A, A, 100, 101, false));
-    assert!(!sync_accept_incoming_cookie(A, A, 100, 99, true));
-    assert!(sync_accept_incoming_cookie(A, A, 100, 100, true));
-    assert!(!sync_accept_incoming_cookie(A, A, 100, 100, false));
-    assert!(sync_accept_incoming_cookie(A, A, 0, 0, false));
-    assert!(!sync_accept_incoming_cookie(A, L, 100, 200, true));
-    assert!(sync_accept_incoming_cookie(U, A, 100, 1, false));
-    assert!(!sync_accept_incoming_cookie(U, L, 100, 200, false));
+    assert!(sync_accept_incoming_cookie(A, A, 100, 101, false, false));
+    assert!(!sync_accept_incoming_cookie(A, A, 100, 99, true, false));
+    assert!(sync_accept_incoming_cookie(A, A, 100, 100, true, false));
+    assert!(!sync_accept_incoming_cookie(A, A, 100, 100, false, false));
+    assert!(sync_accept_incoming_cookie(A, A, 0, 0, false, false));
+    assert!(!sync_accept_incoming_cookie(A, L, 100, 200, true, false));
+    // v0.9.11：本地 Unknown 不再接受更旧的远端；已登出须严格更新。
+    assert!(!sync_accept_incoming_cookie(U, A, 100, 1, false, false));
+    assert!(sync_accept_incoming_cookie(U, A, 100, 100, false, false));
+    assert!(sync_accept_incoming_cookie(U, A, 0, 1, false, false));
+    assert!(!sync_accept_incoming_cookie(U, U, 0, 999, false, false));
+    assert!(!sync_accept_incoming_cookie(U, L, 100, 200, false, false));
+    assert!(!sync_accept_incoming_cookie(L, A, 100, 100, false, false));
+    assert!(sync_accept_incoming_cookie(L, A, 100, 101, false, false));
+    assert!(sync_accept_incoming_cookie(L, A, 0, 0, false, false));
+    // 正在登录守卫压过一切。
+    assert!(!sync_accept_incoming_cookie(U, A, 0, 999, false, true));
     assert!(!sync_accept_incoming_alias(false, false, true, 100, 99));
     assert!(sync_accept_incoming_alias(false, false, false, 100, 99));
     assert!(!sync_accept_incoming_avatar(false, true, 100, 99));

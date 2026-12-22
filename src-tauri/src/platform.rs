@@ -1187,26 +1187,40 @@ pub fn raise_desktop_webview_to_front(webview: &tauri::Webview) {
   let _ = webview;
 }
 
-/// 上游 v0.9.10：Windows 上 tauri 的 set_focus 只激活宿主窗口，
-/// WebView2 内部键盘焦点未必跟上（点输入框打不了字）。先把 Win32
-/// 焦点给父窗口再 MoveFocus 进 WebView2；焦点已在本 webview 内
-/// （父窗口或其子窗口）时直接返回，不抢正在输入的元素。
+/// 上游 v0.9.10+v0.9.11：Windows 上 tauri 的 set_focus 只激活宿主
+/// 窗口，WebView2 内部键盘焦点未必跟上（点输入框打不了字），用
+/// MoveFocus 把焦点送进 WebView2。v0.9.11 焦点抖动修复：只在根
+/// 窗口是前台且活动窗口时才 MoveFocus，后台布局/弹窗不再抢焦点；
+/// 不再 SetFocus 父窗口；焦点已在本 webview 内时直接返回，
+/// 不抢正在输入的元素。
 #[cfg(windows)]
 pub fn focus_windows_webview(webview: &tauri::Webview) {
   let _ = webview.with_webview(|platform_wv| unsafe {
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-    use windows::Win32::UI::WindowsAndMessaging::IsChild;
+    use windows::Win32::UI::WindowsAndMessaging::{
+      GetAncestor, GetForegroundWindow, GetGUIThreadInfo, IsChild, GA_ROOT, GUITHREADINFO,
+    };
 
     let controller = platform_wv.controller();
     let mut hwnd = HWND::default();
-    if controller.ParentWindow(&mut hwnd).is_ok() && !hwnd.is_invalid() {
-      let cur = GetFocus();
-      if !cur.is_invalid() && (cur == hwnd || IsChild(hwnd, cur).as_bool()) {
-        return;
-      }
-      let _ = SetFocus(Some(hwnd));
+    if controller.ParentWindow(&mut hwnd).is_err() || hwnd.is_invalid() {
+      return;
+    }
+    let root = GetAncestor(hwnd, GA_ROOT);
+    if root.is_invalid() || GetForegroundWindow() != root {
+      return;
+    }
+    let mut gui = GUITHREADINFO {
+      cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+      ..Default::default()
+    };
+    if GetGUIThreadInfo(0, &mut gui).is_err() || gui.hwndActive != root {
+      return;
+    }
+    let cur = gui.hwndFocus;
+    if !cur.is_invalid() && (cur == hwnd || IsChild(hwnd, cur).as_bool()) {
+      return;
     }
     let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
   });

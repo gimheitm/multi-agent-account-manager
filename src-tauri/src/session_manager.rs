@@ -12774,6 +12774,9 @@ impl SessionManager {
         self.hide_foreground_slot(app, next_seq, &mut locked).await;
       }
 
+      if locked.store.accounts[idx].auth_state != AuthState::LoggedOut {
+        locked.store.accounts[idx].auth_updated_at_ms = now_ms();
+      }
       locked.store.accounts[idx].auth_state = AuthState::LoggedOut;
       locked.store.accounts[idx].quota_detail = None;
       locked.store.accounts[idx].quota_text = None;
@@ -13637,6 +13640,7 @@ impl SessionManager {
       String,
       PathBuf,
       Vec<platform::ImportedCookieSpec>,
+      u64,
     )> = Vec::new();
     // 本次合并里代理状态真变了的已有账号：合并锁内关掉旧 warm（旧 WebView 还在用旧代理），
     // 结尾若是活动账号再 reload 重开。
@@ -13644,17 +13648,9 @@ impl SessionManager {
     // 同步关掉过非活动页（含再平衡换节点关的）：结尾补一次预热链。
     let mut sync_closed_nonactive = false;
 
-    // 远端各账号的登录态时间，Cookie 合并门控用（旧包无此字段为 0）。
-    let incoming_auth_updated: HashMap<String, u64> = payload
-      .accounts
-      .iter()
-      .map(|a| {
-        (
-          format!("{}:{}", a.provider_id.as_str(), a.uuid.to_ascii_lowercase()),
-          a.auth_updated_at_ms,
-        )
-      })
-      .collect();
+    // v0.9.11：合并阶段统一判定接受的 Cookie（账号键 -> 远端
+    // 登录戳），写入队列与写前复查都只认这张表，不再各判各的。
+    let mut accepted_cookie_ts: HashMap<AccountKey, u64> = HashMap::new();
     {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -13686,17 +13682,6 @@ impl SessionManager {
         locked.store.proxy_pools = pools;
         locked.store.deleted_proxy_pool_tombstones = tombs;
       }
-      let local_auth_updated: HashMap<String, u64> = locked
-        .store
-        .accounts
-        .iter()
-        .map(|a| {
-          (
-            format!("{}:{}", a.provider_id.as_str(), a.uuid.to_ascii_lowercase()),
-            a.auth_updated_at_ms,
-          )
-        })
-        .collect();
       for mut incoming in payload.accounts {
         let Some(norm_uuid) = normalize_uuid(&incoming.uuid) else {
           continue;
@@ -13749,6 +13734,47 @@ impl SessionManager {
           .as_deref()
           .and_then(|t| platform::parse_account_timezone(t).ok().flatten());
 
+        // v0.9.11 正在登录守卫：活动账号未确认登录、页面刚开
+        // （<120s）或已捕获身份线索时，旧包/无戳包不许盖 Cookie，
+        // 防 WebDAV 自动拉取把登录进行中的页面踢掉。只压 Cookie
+        // 接受，元数据合并照常，记录永不跳过/删除。
+        #[cfg(desktop)]
+        let blocked_by_active_login = {
+          let acc_key = AccountKey {
+            provider_id: incoming.provider_id.clone(),
+            uuid: incoming.uuid.clone(),
+          };
+          let guard_ms = if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.account_key == acc_key)
+          {
+            locked.warm_pool.get(&acc_key).and_then(|entry| {
+              if entry.captured_identity_hint.is_some()
+                || now_ms().saturating_sub(entry.last_used_ms) < 120_000
+              {
+                Some(entry.last_used_ms)
+              } else {
+                None
+              }
+            })
+          } else {
+            None
+          };
+          guard_ms.is_some_and(|login_ts| {
+            locked
+              .store
+              .accounts
+              .iter()
+              .find(|a| a.provider_id == incoming.provider_id && a.uuid == incoming.uuid)
+              .is_some_and(|existing| existing.auth_state != AuthState::Authenticated)
+              && (incoming.auth_updated_at_ms == 0
+                || incoming.auth_updated_at_ms < login_ts)
+          })
+        };
+        #[cfg(not(desktop))]
+        let blocked_by_active_login = false;
+
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
@@ -13767,14 +13793,25 @@ impl SessionManager {
                   || d.ends_with(".meta.ai")
               })
             });
-          let accept_cookie = if existing.auth_state == AuthState::Authenticated {
-            incoming.auth_updated_at_ms > existing.auth_updated_at_ms
-              || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0)
-              || (has_incoming_meta_cookie
-                && incoming.auth_updated_at_ms == existing.auth_updated_at_ms)
-          } else {
-            incoming.auth_state != AuthState::LoggedOut
-          };
+          // 休眠记录永不接受 Cookie 写入（数据原样保留可回滚）。
+          let accept_cookie = !existing.provider_id.is_dormant()
+            && crate::sync_bundle::sync_accept_incoming_cookie(
+              existing.auth_state,
+              incoming.auth_state,
+              existing.auth_updated_at_ms,
+              incoming.auth_updated_at_ms,
+              has_incoming_meta_cookie,
+              blocked_by_active_login,
+            );
+          if accept_cookie {
+            accepted_cookie_ts.insert(
+              AccountKey {
+                provider_id: existing.provider_id.clone(),
+                uuid: existing.uuid.clone(),
+              },
+              incoming.auth_updated_at_ms,
+            );
+          }
           if !incoming.alias.trim().is_empty()
             && (accept_cookie
               || existing.auto_alias
@@ -13874,7 +13911,9 @@ impl SessionManager {
               existing.preserved_extra.insert(k, v);
             }
           }
-          if incoming.auth_updated_at_ms > existing.auth_updated_at_ms {
+          if !existing.provider_id.is_dormant()
+            && incoming.auth_updated_at_ms > existing.auth_updated_at_ms
+          {
             existing.auth_updated_at_ms = incoming.auth_updated_at_ms;
           }
           updated_accounts += 1;
@@ -13923,6 +13962,15 @@ impl SessionManager {
           if rec.alias.trim().is_empty() {
             rec.alias = format!("账号 {}", locked.store.accounts.len() + 1);
             rec.auto_alias = true;
+          }
+          if !rec.provider_id.is_dormant() {
+            accepted_cookie_ts.insert(
+              AccountKey {
+                provider_id: rec.provider_id.clone(),
+                uuid: rec.uuid.clone(),
+              },
+              rec.auth_updated_at_ms,
+            );
           }
           locked.store.accounts.push(rec);
           added_accounts += 1;
@@ -14087,40 +14135,13 @@ impl SessionManager {
         let Some(specs) = payload.account_cookies.get(&key_str) else {
           continue;
         };
-        // 本地已登录且登录态不旧于远端时不覆盖 Cookie，防旧包盖掉新登录态；
-        // 两边都无时间戳（旧版本数据）时保持旧行为接受写入。
-        let remote_auth = incoming_auth_updated
-          .get(&format!(
-            "{}:{}",
-            acc.provider_id.as_str(),
-            acc.uuid.to_ascii_lowercase()
-          ))
-          .copied()
-          .unwrap_or(0);
-        let local_auth = local_auth_updated
-          .get(&format!(
-            "{}:{}",
-            acc.provider_id.as_str(),
-            acc.uuid.to_ascii_lowercase()
-          ))
-          .copied()
-          .unwrap_or(0);
-        // 同戳但带 meta.com/meta.ai Cookie 的 Muse 包不算陈旧（上游
-        // v0.9.8）：子域 Cookie 补齐后时间戳可能与本地相同，拒写会让
-        // 对端永远拿不到 meta 登录态。
-        let has_meta_cookie = acc.provider_id.is_muse()
-          && specs.iter().any(|c| {
-            let d = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
-            d == "meta.com"
-              || d.ends_with(".meta.com")
-              || d == "meta.ai"
-              || d.ends_with(".meta.ai")
-          });
-        let accept_cookie = acc.auth_state != AuthState::Authenticated
-          || remote_auth > local_auth
-          || (remote_auth == 0 && local_auth == 0)
-          || (has_meta_cookie && remote_auth == local_auth);
-        if !accept_cookie {
+        // 只写合并阶段统一判定接受的（v0.9.11 守卫矩阵 +
+        // 正在登录守卫 + 休眠排除都在那一处）。
+        let acc_key = AccountKey {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+        };
+        if !accepted_cookie_ts.contains_key(&acc_key) {
           continue;
         }
         if specs.is_empty() {
@@ -14137,12 +14158,14 @@ impl SessionManager {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         };
+        let incoming_ts = accepted_cookie_ts.get(&acc_key).copied().unwrap_or(0);
         pending_cookie_writes.push((
           key,
           spec,
           acc.proxy_url.clone().unwrap_or_default(),
           app_data_dir.join("profiles").join(&acc.uuid),
           merged_specs,
+          incoming_ts,
         ));
       }
 
@@ -14199,7 +14222,24 @@ impl SessionManager {
     let mut first_cookie_err: Option<String> = None;
     let mut refreshed_keys: Vec<AccountKey> = Vec::new();
 
-    for (key, spec, proxy_raw, profile_dir, specs) in pending_cookie_writes {
+    for (key, spec, proxy_raw, profile_dir, specs, incoming_ts) in pending_cookie_writes {
+      // v0.9.11 写前复查：合并接受后、逐个写 Cookie 前本地刚
+      // 完成登录的，跳过旧包写入。用严格 >（合并时已把本地戳
+      // 抬到 incoming，同戳 meta 补齐不能被误杀；新登录戳是
+      // now，必然 > incoming）。
+      {
+        let locked = self.inner.lock().await;
+        let local_newer = locked.store.accounts.iter().any(|a| {
+          a.provider_id == key.provider_id
+            && a.uuid == key.uuid
+            && a.auth_state == AuthState::Authenticated
+            && a.auth_updated_at_ms > 0
+            && a.auth_updated_at_ms > incoming_ts
+        });
+        if local_newer {
+          continue;
+        }
+      }
       let Ok(url) = Url::parse(&spec.info.entry_url) else {
         skipped_cookie_accounts += 1;
         continue;
@@ -18849,6 +18889,7 @@ impl SessionManager {
       let mut has_confirmed_auth = false;
       let mut meta_center_probed = false;
       let mut next_delay_ms: Option<u64> = None;
+      let mut last_delay_ms: u64 = 6500;
       // 页面状态观测（只 Muse 真正落盘）：状态跳变与探针失败 streak。
       let mut obs_prev_state: Option<&'static str> = None;
       let mut obs_probe_fail_streak: u64 = 0;
@@ -18856,6 +18897,7 @@ impl SessionManager {
       let mut pairing_signal: Option<String> = None;
       loop {
         if let Some(delay_ms) = next_delay_ms.take() {
+          last_delay_ms = delay_ms;
           if consecutive_logged_out == 1 || consecutive_page_error == 1 {
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
           } else {
@@ -18879,7 +18921,10 @@ impl SessionManager {
           };
           if background_platform {
             tokio::select! {
-              _ = tokio::time::sleep(std::time::Duration::from_millis(23500)) => {},
+              // 12s 空闲档时少补，背景轮次仍约 30s（#77 目标）。
+              _ = tokio::time::sleep(std::time::Duration::from_millis(
+                30000u64.saturating_sub(last_delay_ms).min(23500),
+              )) => {},
               _ = probe_notify.notified() => {},
             }
           }
@@ -19118,7 +19163,14 @@ impl SessionManager {
                 .await;
             });
           }
-          next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
+          // v0.9.11 空闲降频：连续已登录 >=6 轮后 12s 一轮。
+          next_delay_ms = Some(if consecutive_auth_ticks >= 6 {
+            12000
+          } else if tick_count < 6 {
+            950
+          } else {
+            6500
+          });
         } else if probe.logged_out {
           consecutive_auth_ticks = 0;
           meta_center_probed = false;
@@ -19147,7 +19199,9 @@ impl SessionManager {
             has_confirmed_auth = false;
             next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
           } else {
-            next_delay_ms = Some(300);
+            // v0.9.11：登出确认复探 300ms -> 1500ms，瞬时
+            // logged-out 闪烁有时间恢复，少误判登出。
+            next_delay_ms = Some(1500);
           }
         } else if !probe.page_error.is_empty() {
           consecutive_auth_ticks = 0;
@@ -19855,6 +19909,10 @@ impl SessionManager {
     }
 
     if store_changed {
+      // v0.9.11：登出转换打戳，旧同步包不能复活已登出账号。
+      if target.auth_state != AuthState::LoggedOut {
+        target.auth_updated_at_ms = now_ms();
+      }
       target.auth_state = AuthState::LoggedOut;
       if revert_placeholder {
         target.alias = "待登录账号".to_string();
