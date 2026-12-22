@@ -14,6 +14,7 @@ import type {
   ExternalAgentKind,
   ExternalAgentRecord,
   ExportSyncBundleResponse,
+  ExternalBrowserOpenResult,
   GroupChatMessage,
   GroupChatRecord,
   GroupMemberRole,
@@ -30,6 +31,7 @@ import type {
   ProviderInfo,
   ProxyPool,
   ProxyPoolNodeView,
+  ProxyShareKind,
   ProxyTestResult,
   QuotaDetail,
   ScanQrResult,
@@ -324,7 +326,94 @@ function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord
         ? "钉住·主号"
         : "自动·主号";
   const label = node.backup ? `备用·${kind}` : kind;
-  return `${peers.length > 0 ? `${label} · 与 ${peers.map((a) => a.alias).join("、")} 共用` : label}${homeSuffix}`;
+  // 分配/共用起始：共用取组内 shared 成员 proxyAssignedAtMs
+  // 最小值，独占取本号分配时间；缺失不显示。
+  const startedAtMs =
+    peers.length > 0
+      ? Math.min(
+          ...[acc, ...peers]
+            .filter((a) => a.proxyAssignmentShared && (a.proxyAssignedAtMs ?? 0) > 0)
+            .map((a) => a.proxyAssignedAtMs as number),
+          Number.POSITIVE_INFINITY
+        )
+      : acc.proxyAssignedAtMs ?? 0;
+  const startedSuffix =
+    Number.isFinite(startedAtMs) && startedAtMs > 0
+      ? ` · 自 ${formatLocalDateTime(startedAtMs)}`
+      : "";
+  return `${peers.length > 0 ? `${label} · 与 ${peers.map((a) => a.alias).join("、")} 共用` : label}${startedSuffix}${homeSuffix}`;
+}
+
+interface ProxyShareGroupView {
+  providerId: ProviderId;
+  fingerprint: string;
+  nodeLabel: string;
+  members: AccountRecord[];
+  kind: ProxyShareKind;
+}
+
+/// 当前同平台共用组（与后端历史采集同口径）：跨平台同节点不成
+/// 组、不标注；模板会话节点不成组。
+function proxyShareGroups(state: ManagerSnapshot): ProxyShareGroupView[] {
+  const nodeInfo = new Map<string, { label: string; templated: boolean }>();
+  for (const node of state.proxyPoolNodes ?? []) {
+    const slot = nodeInfo.get(node.fingerprint);
+    if (slot) slot.templated = slot.templated || Boolean(node.templated);
+    else nodeInfo.set(node.fingerprint, { label: node.label, templated: Boolean(node.templated) });
+  }
+  const grouped = new Map<string, AccountRecord[]>();
+  for (const acc of state.accounts) {
+    if (!acc.proxyPoolId || !acc.proxyNodeFingerprint) continue;
+    if (isDormantProviderId(state, acc.providerId)) continue;
+    if (nodeInfo.get(acc.proxyNodeFingerprint)?.templated) continue;
+    const key = `${acc.providerId}\0${acc.proxyNodeFingerprint}`;
+    const list = grouped.get(key) ?? [];
+    list.push(acc);
+    grouped.set(key, list);
+  }
+  const out: ProxyShareGroupView[] = [];
+  for (const members of grouped.values()) {
+    if (members.length < 2) continue;
+    const kind: ProxyShareKind = members.some(
+      (a) => a.proxyAssignmentShared && !a.proxyAssignmentPinned
+    )
+      ? "temporary"
+      : members.some((a) => a.proxyAssignmentShared && a.proxyAssignmentPinned) ||
+          members.every((a) => a.proxyAssignmentPinned)
+        ? "pinned"
+        : "temporary";
+    out.push({
+      providerId: members[0].providerId,
+      fingerprint: members[0].proxyNodeFingerprint as string,
+      nodeLabel: nodeInfo.get(members[0].proxyNodeFingerprint as string)?.label ?? "代理节点",
+      members,
+      kind,
+    });
+  }
+  return out;
+}
+
+/// 账号所在共用组（同平台才算）；不在组里回 undefined。
+function accountShareGroup(
+  state: ManagerSnapshot,
+  acc: AccountRecord
+): ProxyShareGroupView | undefined {
+  if (!acc.proxyPoolId || !acc.proxyNodeFingerprint) return undefined;
+  return proxyShareGroups(state).find(
+    (g) =>
+      g.providerId === acc.providerId &&
+      g.fingerprint === acc.proxyNodeFingerprint &&
+      g.members.some((m) => m.uuid === acc.uuid)
+  );
+}
+
+/// 分配状态 span 的种类 class：临时共用醒目、钉住共用次之。
+function accountShareStatusClass(state: ManagerSnapshot, acc: AccountRecord): string {
+  const group = accountShareGroup(state, acc);
+  if (!group) return "";
+  if (acc.proxyAssignmentShared && !acc.proxyAssignmentPinned) return "is-temp-shared";
+  if (acc.proxyAssignmentShared && acc.proxyAssignmentPinned) return "is-pinned-shared";
+  return group.kind === "temporary" ? "is-temp-shared-main" : "is-pinned-shared-main";
 }
 
 type ProxyAssignmentPendingForce = {
@@ -409,6 +498,8 @@ type ModalMode =
       account: AccountRecord;
       saving?: boolean;
       error?: string;
+      /** 旧实例配置已过期：弹窗切到 stale 视图选先不重启/重启。 */
+      stale?: { message: string; browserName: string };
     }
   | {
       kind: "proxy-pool";
@@ -535,6 +626,7 @@ type ModalMode =
       fileImportPassDraft: string;
       fileImportBusy?: boolean;
       importSummary?: SyncImportSummary | null;
+      importWarning?: string | null;
       copyHint?: string;
       error?: string;
     }
@@ -3512,6 +3604,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ? `<div class="sync-summary-box">同步成功：新增 ${summary.addedAccounts} 个账号，更新 ${summary.updatedAccounts} 个账号，写入 ${summary.importedCookieAccounts} 个登录态${summary.mergedGroups > 0 ? `，合并 ${summary.mergedGroups} 个群聊` : ""}${summary.skippedCookieAccounts > 0 ? `（${summary.skippedCookieAccounts} 个 Cookie 写入跳过）` : ""}</div>`
               : ""
           }
+          ${modal.importWarning ? `<div class="sync-warning-box" role="alert">${escapeHtml(modal.importWarning)}</div>` : ""}
           ${modal.copyHint ? `<div class="modal-hint">${escapeHtml(modal.copyHint)}</div>` : ""}
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
           <div class="modal-footer">
@@ -4360,12 +4453,39 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ? poolAccounts.filter((a) => a.proxyPoolId === savedPool.id)
       : [];
     const tabBoundAccounts = boundAccounts.filter((a) => a.providerId === activePlatform);
+    // 共用汇总与历史（只算同平台；跨平台同节点不记录不标注）。
+    const shareGroups = proxyShareGroups(state);
+    const tempGroups = shareGroups.filter((g) => g.kind === "temporary");
+    const pinnedGroups = shareGroups.filter((g) => g.kind === "pinned");
+    const tempSharedCount = tempGroups.reduce((n, g) => n + g.members.length, 0);
+    const pinnedSharedCount = pinnedGroups.reduce((n, g) => n + g.members.length, 0);
+    const shareSummaryHtml = `<div class="pool-share-summary"><span class="pool-share-summary-temp">临时共用 ${tempSharedCount} 号 · ${tempGroups.length} 组</span><span class="pool-share-summary-pinned">钉住共用 ${pinnedSharedCount} 号 · ${pinnedGroups.length} 组</span></div>`;
+    const shareHistory = [...(state.proxyShareHistory ?? [])]
+      .sort((a, b) => b.startedAtMs - a.startedAtMs || b.endedAtMs - a.endedAtMs)
+      .slice(0, 20);
+    const shareHistoryHtml = `<div class="pool-share-history">
+          <div class="pool-share-history-title">最近共用历史（同平台）</div>
+          ${
+            shareHistory.length === 0
+              ? `<div class="modal-hint">暂无共用记录；出现临时/钉住共用后这里会留档。</div>`
+              : `<div class="pool-share-history-list">${shareHistory
+                  .map(
+                    (h) => `<div class="pool-share-history-row">
+                      <span class="pool-share-history-kind ${h.kind === "temporary" ? "is-temp" : "is-pinned"}">${h.kind === "temporary" ? "临时" : "钉住"}</span>
+                      <span class="pool-share-history-main" title="${escapeHtml(`${providerMap.get(h.providerId) ?? h.providerId} · ${h.members.map((m) => m.alias).join("、")} · ${h.nodeLabel}`)}">${escapeHtml(providerMap.get(h.providerId) ?? h.providerId)} · ${escapeHtml(h.members.map((m) => m.alias).join("、"))} · ${escapeHtml(h.nodeLabel)}</span>
+                      <span class="pool-share-history-time">${escapeHtml(formatLocalDateTime(h.startedAtMs))} → ${h.endedAtMs > 0 ? escapeHtml(formatLocalDateTime(h.endedAtMs)) : "进行中"}</span>
+                    </div>`
+                  )
+                  .join("")}</div>`
+          }
+        </div>`;
     const assignmentHtml = savedPool
       ? `<div class="pool-assignment-panel pool-assignment-main">
           <div class="pool-label-row">
             <span class="modal-desc">实际分配（同平台排他；不同平台互不影响）</span>
             <button id="pool-recheck-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>重新探测并分配</button>
           </div>
+          ${shareSummaryHtml}
           ${
             ppModal.pendingForce
               ? proxyAssignmentPendingForceHtml(ppModal.pendingForce, saving)
@@ -4380,7 +4500,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       (acc) => `<div class="pool-assignment-row" data-assignment-provider="${escapeHtml(acc.providerId)}" data-assignment-uuid="${escapeHtml(acc.uuid)}">
                         <span class="pool-acc-tag">${escapeHtml(providerMap.get(acc.providerId) ?? acc.providerId)}</span>
                         <span class="pool-assignment-name" title="${escapeHtml(acc.alias)}">${escapeHtml(acc.alias)}</span>
-                        <span class="pool-assignment-status" title="${escapeHtml(accountProxySummary(state, acc))}">${escapeHtml(accountProxyAssignmentStatus(state, acc))}</span>
+                        <span class="pool-assignment-status ${accountShareStatusClass(state, acc)}" title="${escapeHtml(accountProxySummary(state, acc))}">${escapeHtml(accountProxyAssignmentStatus(state, acc))}</span>
                         <select class="modal-input pool-assignment-select" data-assignment-node ${saving || savedNodes.length === 0 ? "disabled" : ""}>
                           ${proxyAssignmentNodeOptionsHtml(state, acc, savedNodes, acc.proxyPoolNodeId)}
                         </select>
@@ -4392,11 +4512,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     .join("")
             }
           </div>
+          ${shareHistoryHtml}
           <div class="modal-hint">钉住 = 收池原节点、手工改派或手工共用，不参与自动拆分/均衡；点「自动」退回池分配。节点坏了都会切换；钉住号会记住原节点，确认恢复且空闲后优先回去并恢复钉住，被占用不挤占。自动分配先主节点排他、共用到 2 号/节点，再挤才启用健康备用；主节点恢复后备用自动号空闲时迁回，全坏才报错，永不直连。</div>
         </div>`
       : `<div class="pool-assignment-panel pool-assignment-main pool-assignment-empty">
           <div class="modal-desc">实际分配</div>
+          ${shareSummaryHtml}
           <div class="modal-hint">保存池并绑定账号后，这里会显示每号的节点、健康与同平台共用状态。</div>
+          ${shareHistoryHtml}
         </div>`;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
@@ -4541,6 +4664,22 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "external-browser") {
     const saving = Boolean(modal.saving);
+    if (modal.stale) {
+      return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">外部浏览器配置已更新</div>
+          <div class="modal-desc">${escapeHtml(modal.stale.message)}</div>
+          <div class="modal-desc">先不重启：保留旧浏览器（已置前），叠号内页不动。重启：优雅关闭旧浏览器后按新配置重开并重新注入登录。</div>
+          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>先不重启</button>
+            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? "重启中..." : "重启外部浏览器"}</button>
+          </div>
+        </div>
+      </div>
+    `;
+    }
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
@@ -4642,6 +4781,12 @@ function renderAccountRowHtml(
   const timezoneBadgeHtml = acc.timezone
     ? `<span class="proxy-pill tz-pill" title="时区：${escapeHtml(acc.timezone)}">${escapeHtml(shortTimezone)}</span>`
     : "";
+  // 临时共用小标记（只标同平台被挤去共用的号；主号/钉住不标，
+  // 跨平台同节点不标），全文在 title。
+  const tempSharedBadgeHtml =
+    accountShareStatusClass(state, acc) === "is-temp-shared"
+      ? `<span class="proxy-badge temp-shared-pill" title="${escapeHtml(accountProxySummary(state, acc))}">临时共用</span>`
+      : "";
   const alertBadgeHtml = switching
     ? `<span class="loading-status-badge">加载中…</span>`
     : isLoggedOut
@@ -4756,6 +4901,7 @@ function renderAccountRowHtml(
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(acc.alias)}">${escapeHtml(acc.alias)}</span>
             ${proxyBadgeHtml}
+            ${tempSharedBadgeHtml}
             ${(acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="已开启原生轻量单聊">轻量</span>` : ""}
             ${shortcutHint}
             ${timezoneBadgeHtml}
@@ -9389,8 +9535,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.error = undefined;
     cur.webdavHint = undefined;
     cur.importSummary = null;
+    cur.importWarning = null;
     render();
     try {
+      // 全选传 null 走全量合并流程；子集后端 payload 级合并保留远端。
+      const allSelected =
+        (snapshot?.accounts.length ?? 0) > 0 &&
+        cur.selectedAccountKeys.length >= (snapshot?.accounts.length ?? 0);
       const res = await invoke<WebDavPushResult>("push_webdav_sync", {
         url: cur.webdavUrlDraft.trim(),
         username: cur.webdavUserDraft.trim(),
@@ -9398,11 +9549,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         filename: cur.webdavFilenameDraft.trim() || null,
         passphrase: cur.webdavSyncPassDraft,
         includeProxy: cur.includeProxy,
-        accountKeys: cur.selectedAccountKeys,
+        accountKeys: allSelected ? null : cur.selectedAccountKeys,
       });
       if (modal === cur) {
         const kb = Math.max(1, Math.round(res.sizeBytes / 1024));
-        cur.webdavHint = `已加密上传 ${res.accountCount} 个账号（含 ${res.cookieAccountCount} 个登录态，约 ${kb} KB）至 WebDAV`;
+        cur.webdavHint = res.mergedRemote
+          ? `已加密上传选中的 ${res.accountCount} 个账号（含 ${res.cookieAccountCount} 个登录态，约 ${kb} KB）至 WebDAV；远端文件共 ${res.totalAccountCount ?? res.accountCount} 个账号，未选内容已保留`
+          : `已加密上传 ${res.accountCount} 个账号（含 ${res.cookieAccountCount} 个登录态，约 ${kb} KB）至 WebDAV`;
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -9421,6 +9574,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.error = undefined;
     cur.webdavHint = undefined;
     cur.importSummary = null;
+    cur.importWarning = null;
     render();
     try {
       const res = await invoke<ImportSyncBundleResponse>("pull_webdav_sync", {
@@ -9435,6 +9589,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
+        cur.importWarning = res.warning ?? null;
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -12313,17 +12468,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       currentModal.saving = true;
       render();
       try {
-        const message = await invoke<string>("open_account_external_browser", {
-          providerId: currentModal.account.providerId,
-          uuid: currentModal.account.uuid,
-        });
+        const result = await invoke<ExternalBrowserOpenResult>(
+          "open_account_external_browser",
+          {
+            providerId: currentModal.account.providerId,
+            uuid: currentModal.account.uuid,
+            restart: Boolean(currentModal.stale),
+          }
+        );
         currentModal.saving = false;
-        if (modal === currentModal) {
-          await setModal({ kind: "none" });
-        }
-        if (snapshot) {
-          snapshot = { ...snapshot, notice: message };
-          rerenderPreservingScroll();
+        if (result.status === "stale") {
+          // 旧配置仍在生效：弹窗切 stale 视图选先不重启/重启，
+          // 此时后端没关内页、旧浏览器已置前。
+          if (modal === currentModal) {
+            currentModal.stale = {
+              message: result.message,
+              browserName: result.browserName,
+            };
+            render();
+          }
+        } else {
+          if (modal === currentModal) {
+            await setModal({ kind: "none" });
+          }
+          if (snapshot) {
+            snapshot = { ...snapshot, notice: result.message };
+            rerenderPreservingScroll();
+          }
         }
       } catch (err) {
         currentModal.saving = false;

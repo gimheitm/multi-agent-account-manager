@@ -1,9 +1,9 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
-  chat_message_activity_ms, group_chat_activity_ms, now_ms, sanitize_group_media,
-  sanitize_group_tombstones, AccountRecord, AuthState, DirectChatRecord, ExternalAgentRecord,
-  GroupChatMessage, GroupChatRecord, GroupDeletionTombstone, GroupReplyStatus, ProxyPool,
-  ProxyPoolTombstone,
+  chat_message_activity_ms, group_chat_activity_ms, merge_proxy_share_history, now_ms,
+  sanitize_group_media, sanitize_group_tombstones, AccountRecord, AuthState, DirectChatRecord,
+  ExternalAgentRecord, GroupChatMessage, GroupChatRecord, GroupDeletionTombstone,
+  GroupReplyStatus, ProxyPool, ProxyPoolTombstone, ProxyShareHistoryEntry,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -61,6 +61,10 @@ pub struct SyncBundlePayload {
   pub proxy_pools: Vec<ProxyPool>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub deleted_proxy_pool_tombstones: Vec<ProxyPoolTombstone>,
+  /// 同平台共用历史：仅“包含代理”时带；子集包只带成员全在选中
+  /// 集内的条目。旧版包无此字段默认空，旧版读新包忽略它。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub proxy_share_history: Vec<ProxyShareHistoryEntry>,
 }
 
 /// 同步包内嵌 data URL 媒体总量上限：加密包 16MiB 上限下明文约 12MB，
@@ -94,6 +98,19 @@ pub fn sync_payload_fingerprint(payload: &SyncBundlePayload) -> String {
     specs.sort_by(|a, b| (&a.domain, &a.path, &a.name).cmp(&(&b.domain, &b.path, &b.name)));
   }
   normalized.proxy_pools.sort_by(|a, b| a.id.cmp(&b.id));
+  for entry in &mut normalized.proxy_share_history {
+    entry
+      .members
+      .sort_by(|a, b| a.uuid.cmp(&b.uuid).then_with(|| a.alias.cmp(&b.alias)));
+  }
+  normalized.proxy_share_history.sort_by(|a, b| {
+    a.started_at_ms
+      .cmp(&b.started_at_ms)
+      .then_with(|| a.provider_id.as_str().cmp(b.provider_id.as_str()))
+      .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+      .then_with(|| a.kind.cmp(&b.kind))
+      .then_with(|| a.ended_at_ms.cmp(&b.ended_at_ms))
+  });
   normalized.deleted_proxy_pool_tombstones.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
   let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
   let digest = Sha256::digest(&bytes);
@@ -820,6 +837,135 @@ pub(crate) fn record_cold_cookie_read(
   }
   cache.insert(key.to_string(), specs.clone(), now);
   payload.account_cookies.insert(key.to_string(), specs);
+}
+
+
+fn account_key_lower(acc: &AccountRecord) -> String {
+  format!(
+    "{}:{}",
+    acc.provider_id.as_str().to_ascii_lowercase(),
+    acc.uuid.to_ascii_lowercase()
+  )
+}
+
+/// 子集推送的 payload 级合并：以远端 payload 为基底，本地子集只
+/// upsert 选中账号与其 Cookie，绝不触碰远端群聊/单聊/external/
+/// 墓碑。空 Cookie 不抹远端（本地读不到不等于登出），已登出才清。
+/// include_proxy=false 时选中账号保留远端代理字段、远端池与共用
+/// 历史不清零；true 时选中账号代理字段以子集为准、池按 id 并集
+/// （子集版替换同 id，远端独有池保留，被子集池复活的墓碑摘掉）、
+/// 共用历史并集合并。exported_at_ms 刷新且保证比远端新。
+pub(crate) fn merge_subset_into_remote(
+  remote: SyncBundlePayload,
+  subset: SyncBundlePayload,
+  include_proxy: bool,
+  now: u64,
+) -> SyncBundlePayload {
+  let mut base = remote;
+  let remote_exported = base.exported_at_ms;
+  base.schema_version = base.schema_version.max(subset.schema_version);
+  base.source_platform = subset.source_platform.clone();
+  base.exported_at_ms = now.max(remote_exported.saturating_add(1));
+
+  let selected: Vec<(String, bool)> = subset
+    .accounts
+    .iter()
+    .map(|a| (account_key_lower(a), a.auth_state == AuthState::LoggedOut))
+    .collect();
+
+  for mut acc in subset.accounts {
+    let key = account_key_lower(&acc);
+    if let Some(existing) = base
+      .accounts
+      .iter_mut()
+      .find(|a| account_key_lower(a) == key)
+    {
+      if !include_proxy {
+        // 子集组包时已把代理字段清零；合并时从远端原样恢复，
+        // 一次不带代理的子集推送不能把远端代理配置抹掉。
+        acc.proxy_url = existing.proxy_url.clone();
+        acc.proxy_pool_id = existing.proxy_pool_id.clone();
+        acc.proxy_pool_node_id = existing.proxy_pool_node_id.clone();
+        acc.proxy_node_fingerprint = existing.proxy_node_fingerprint.clone();
+        acc.proxy_assignment_shared = existing.proxy_assignment_shared;
+        acc.proxy_assignment_pinned = existing.proxy_assignment_pinned;
+        acc.proxy_assigned_at_ms = existing.proxy_assigned_at_ms;
+        acc.proxy_home_node_id = existing.proxy_home_node_id.clone();
+        acc.proxy_home_node_fingerprint = existing.proxy_home_node_fingerprint.clone();
+        acc.proxy_home_shared = existing.proxy_home_shared;
+        acc.proxy_home_assigned_at_ms = existing.proxy_home_assigned_at_ms;
+        acc.proxy_pairing_blocks = existing.proxy_pairing_blocks.clone();
+      }
+      *existing = acc;
+    } else {
+      if !include_proxy {
+        acc.proxy_url = None;
+        acc.proxy_pool_id = None;
+        acc.proxy_pool_node_id = None;
+        acc.proxy_node_fingerprint = None;
+        acc.proxy_assignment_shared = false;
+        acc.proxy_assignment_pinned = false;
+        acc.proxy_assigned_at_ms = 0;
+        crate::proxy_pool::clear_home_node(&mut acc);
+        acc.proxy_pairing_blocks = Vec::new();
+      }
+      base.accounts.push(acc);
+    }
+  }
+
+  // Cookie 只动选中账号：子集有非空 specs 才替换；空/缺失保留
+  // 远端，已登出才清远端（对齐 fill_missing 的 LoggedOut 规则）。
+  // 键大小写不敏感匹配，写入统一用账号键格式。
+  for (key, logged_out) in &selected {
+    let subset_specs = subset
+      .account_cookies
+      .iter()
+      .find(|(k, _)| k.to_ascii_lowercase() == *key)
+      .map(|(_, v)| v.clone());
+    let remote_key = base
+      .account_cookies
+      .keys()
+      .find(|k| k.to_ascii_lowercase() == *key)
+      .cloned();
+    match subset_specs {
+      Some(specs) if !specs.is_empty() && !logged_out => {
+        if let Some(rk) = remote_key {
+          if rk != *key {
+            base.account_cookies.remove(&rk);
+          }
+        }
+        base.account_cookies.insert(key.clone(), specs);
+      }
+      _ if *logged_out => {
+        if let Some(rk) = remote_key {
+          base.account_cookies.remove(&rk);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  if include_proxy {
+    for pool in subset.proxy_pools {
+      if pool.id.trim().is_empty() {
+        continue;
+      }
+      base
+        .deleted_proxy_pool_tombstones
+        .retain(|t| t.pool_id != pool.id);
+      if let Some(existing) = base.proxy_pools.iter_mut().find(|p| p.id == pool.id) {
+        *existing = pool;
+      } else {
+        base.proxy_pools.push(pool);
+      }
+    }
+    base.proxy_share_history = merge_proxy_share_history(
+      std::mem::take(&mut base.proxy_share_history),
+      subset.proxy_share_history,
+      now,
+    );
+  }
+  base
 }
 
 /// 推送组包的休眠记录兜底：远端包里有、本地 payload 里没有的
@@ -1750,9 +1896,16 @@ pub struct WebDavTestResult {
 #[serde(rename_all = "camelCase")]
 pub struct WebDavPushResult {
   pub remote_url: String,
+  /// 本次选中的账号数（子集推送时不是文件里的总数）。
   pub account_count: usize,
   pub cookie_account_count: usize,
   pub size_bytes: usize,
+  /// 合并后远端文件里的账号总数。
+  #[serde(default)]
+  pub total_account_count: usize,
+  /// true = 子集推送且远端已有数据被保留合并（未选内容未被覆盖）。
+  #[serde(default)]
+  pub merged_remote: bool,
 }
 
 fn is_local_or_private_host(host: &str) -> bool {
@@ -2151,6 +2304,7 @@ mod tests {
       deleted_group_tombstones: Vec::new(),
       proxy_pools: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
@@ -2191,6 +2345,7 @@ mod tests {
       deleted_group_tombstones: Vec::new(),
       proxy_pools: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
     };
     let mut later = base.clone();
     later.exported_at_ms = 999;
@@ -2481,6 +2636,7 @@ mod tests {
       deleted_group_tombstones: Vec::new(),
       proxy_pools: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
     };
     base.group_chats[0].messages =
       vec![test_msg("m1", 100, GroupReplyStatus::Queued, "", 100)];
@@ -2545,6 +2701,7 @@ mod tests {
       deleted_group_tombstones: Vec::new(),
       proxy_pools: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
     };
     trim_sync_payload_data_media(&mut payload);
     assert_eq!(payload.group_chats[0].messages[1].media.len(), 1);
@@ -2632,6 +2789,7 @@ mod tests {
       deleted_group_tombstones: Vec::new(),
       proxy_pools: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
     }
   }
 
@@ -2822,5 +2980,129 @@ mod tests {
     assert!(sync_accept_incoming_alias(false, false, false, 100, 99));
     assert!(!sync_accept_incoming_avatar(false, true, 100, 99));
     assert!(sync_accept_incoming_avatar(false, false, 100, 99));
+  }
+  #[test]
+  fn merge_subset_preserves_remote_only_and_tombstones() {
+    // 远端有 a1/a2、群、墓碑、池；子集只选 a1（改名+新 Cookie）。
+    let mut remote = payload_with_accounts(&[
+      ("muse", "a1", AuthState::Authenticated),
+      ("muse", "a2", AuthState::Authenticated),
+    ]);
+    remote.exported_at_ms = 1_000;
+    remote.accounts[0].alias = "旧名".to_string();
+    remote.accounts[1].alias = "另一台的号".to_string();
+    remote.account_cookies.insert(
+      "muse:a1".to_string(),
+      vec![cookie_spec(".muse.ai", "old")],
+    );
+    remote.account_cookies.insert(
+      "muse:a2".to_string(),
+      vec![cookie_spec(".muse.ai", "keep")],
+    );
+    remote.group_chats = vec![test_group("g1", 100)];
+    remote.deleted_group_tombstones = vec![GroupDeletionTombstone {
+      id: "g-deleted".to_string(),
+      deleted_at_ms: 900,
+    }];
+    remote.proxy_pools = vec![ProxyPool {
+      id: "pool-remote".to_string(),
+      name: "远端池".to_string(),
+      proxies: vec!["http://127.0.0.1:8001".to_string()],
+      backup_proxies: Vec::new(),
+      timezone: None,
+      updated_at_ms: 900,
+    }];
+    remote.deleted_proxy_pool_tombstones = vec![ProxyPoolTombstone {
+      pool_id: "pool-gone".to_string(),
+      deleted_at_ms: 900,
+    }];
+
+    let mut subset =
+      payload_with_accounts(&[("muse", "a1", AuthState::Authenticated)]);
+    subset.accounts[0].alias = "新名".to_string();
+    subset.account_cookies.insert(
+      "muse:a1".to_string(),
+      vec![cookie_spec(".muse.ai", "new")],
+    );
+    // 子集包自带的裁剪群/空墓碑绝不能盖远端。
+    subset.group_chats = Vec::new();
+
+    let merged = merge_subset_into_remote(remote, subset, false, 2_000);
+    assert_eq!(merged.accounts.len(), 2);
+    assert_eq!(merged.accounts[0].alias, "新名");
+    assert_eq!(merged.accounts[1].alias, "另一台的号");
+    assert_eq!(merged.account_cookies["muse:a1"][0].value, "new");
+    assert_eq!(merged.account_cookies["muse:a2"][0].value, "keep");
+    assert_eq!(merged.group_chats.len(), 1);
+    assert_eq!(merged.deleted_group_tombstones.len(), 1);
+    assert_eq!(merged.deleted_group_tombstones[0].id, "g-deleted");
+    // include_proxy=false：远端池/删池墓碑不清零。
+    assert_eq!(merged.proxy_pools.len(), 1);
+    assert_eq!(merged.deleted_proxy_pool_tombstones.len(), 1);
+    assert_eq!(merged.exported_at_ms, 2_000);
+  }
+
+  #[test]
+  fn merge_subset_empty_cookie_keeps_remote_logged_out_clears() {
+    let mut remote =
+      payload_with_accounts(&[("muse", "a1", AuthState::Authenticated)]);
+    remote.account_cookies.insert(
+      "muse:a1".to_string(),
+      vec![cookie_spec(".muse.ai", "keep")],
+    );
+    // 本地读不到 Cookie（空）：不抹远端。
+    let subset =
+      payload_with_accounts(&[("muse", "a1", AuthState::Authenticated)]);
+    let merged = merge_subset_into_remote(remote.clone(), subset, false, 2_000);
+    assert_eq!(merged.account_cookies["muse:a1"][0].value, "keep");
+    // 已登出：清远端 Cookie。
+    let subset_out =
+      payload_with_accounts(&[("muse", "a1", AuthState::LoggedOut)]);
+    let merged = merge_subset_into_remote(remote, subset_out, false, 2_000);
+    assert!(!merged.account_cookies.contains_key("muse:a1"));
+  }
+
+  #[test]
+  fn merge_subset_proxy_fields_gated_by_include_proxy() {
+    let mut remote =
+      payload_with_accounts(&[("muse", "a1", AuthState::Authenticated)]);
+    remote.accounts[0].proxy_pool_id = Some("pool-remote".to_string());
+    remote.accounts[0].proxy_node_fingerprint = Some("f".repeat(64));
+    remote.proxy_pools = vec![ProxyPool {
+      id: "pool-remote".to_string(),
+      name: "远端池".to_string(),
+      proxies: vec!["http://127.0.0.1:8001".to_string()],
+      backup_proxies: Vec::new(),
+      timezone: None,
+      updated_at_ms: 900,
+    }];
+    // include_proxy=false 的子集账号代理字段已被组包清零，
+    // 合并后必须恢复远端值，池保留。
+    let subset =
+      payload_with_accounts(&[("muse", "a1", AuthState::Authenticated)]);
+    let merged = merge_subset_into_remote(remote.clone(), subset, false, 2_000);
+    assert_eq!(
+      merged.accounts[0].proxy_pool_id.as_deref(),
+      Some("pool-remote")
+    );
+    assert_eq!(merged.proxy_pools.len(), 1);
+    // include_proxy=true：子集代理字段与池更新，远端独有池并集保留。
+    let mut subset =
+      payload_with_accounts(&[("muse", "a1", AuthState::Authenticated)]);
+    subset.accounts[0].proxy_pool_id = Some("pool-local".to_string());
+    subset.proxy_pools = vec![ProxyPool {
+      id: "pool-local".to_string(),
+      name: "本地池".to_string(),
+      proxies: vec!["http://127.0.0.1:8002".to_string()],
+      backup_proxies: Vec::new(),
+      timezone: None,
+      updated_at_ms: 1_500,
+    }];
+    let merged = merge_subset_into_remote(remote, subset, true, 2_000);
+    assert_eq!(
+      merged.accounts[0].proxy_pool_id.as_deref(),
+      Some("pool-local")
+    );
+    assert_eq!(merged.proxy_pools.len(), 2);
   }
 }

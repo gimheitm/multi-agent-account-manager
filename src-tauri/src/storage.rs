@@ -81,6 +81,11 @@ pub struct WebDavConfig {
   pub last_remote_exported_at_ms: u64,
   #[serde(default)]
   pub last_sync_status: String,
+  /// 子集推送在远端文件里保留了本机未导入的数据（未选账号/群聊等）。
+  /// 下一次全量/自动推送前必须先把这份远端合并进本机再推，否则全量
+  /// 组包会把保留下来的另一台数据盖掉。拉取/全量推送成功后清除。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub last_push_preserved_remote: bool,
 }
 
 impl Default for WebDavConfig {
@@ -97,6 +102,7 @@ impl Default for WebDavConfig {
       last_sync_at_ms: 0,
       last_remote_exported_at_ms: 0,
       last_sync_status: String::new(),
+      last_push_preserved_remote: false,
     }
   }
 }
@@ -383,6 +389,192 @@ pub struct ProxyPoolTombstone {
   pub pool_id: String,
   #[serde(default)]
   pub deleted_at_ms: u64,
+}
+
+/// 共用种类：临时 = 自动共用（有空闲健康节点会拆回排他）；
+/// 钉住 = 手工共用/原出口钉住造成的共用（不自动拆）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyShareKind {
+  Temporary,
+  Pinned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyShareMember {
+  pub uuid: String,
+  #[serde(default)]
+  pub alias: String,
+}
+
+/// 一段同平台共用历史：组键 = 平台 + 节点指纹，成员/种类变化
+/// 关旧开新。ended_at_ms = 0 表示仍在共用。node_label 只存脱敏
+/// 标签（scheme://host:port），绝不存账密。跨平台同节点不记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyShareHistoryEntry {
+  pub provider_id: ProviderId,
+  pub fingerprint: String,
+  #[serde(default)]
+  pub node_label: String,
+  #[serde(default)]
+  pub members: Vec<ProxyShareMember>,
+  pub kind: ProxyShareKind,
+  #[serde(default)]
+  pub started_at_ms: u64,
+  #[serde(default)]
+  pub ended_at_ms: u64,
+}
+
+pub const MAX_PROXY_SHARE_HISTORY: usize = 200;
+
+fn proxy_share_identity(
+  e: &ProxyShareHistoryEntry,
+) -> (String, String, ProxyShareKind, u64, Vec<String>) {
+  // 仍在共用的条目不带起始戳进身份：两台机器各自种子记录同一组
+  // 时起始戳可能不同，合并只留最早一条；已结束的带起始戳，区分
+  // 同组的不同时段。同一时段一端已关一端未关时起始戳相同，靠
+  // 下面的同起始合并取 ended 较大者收敛。
+  let started = if e.ended_at_ms == 0 { 0 } else { e.started_at_ms };
+  (
+    e.provider_id.as_str().to_string(),
+    e.fingerprint.clone(),
+    e.kind,
+    started,
+    e.members.iter().map(|m| m.uuid.clone()).collect(),
+  )
+}
+
+/// 清洗共用历史：只认内置平台 + 64 位 hex 指纹 + 至少 2 名成员；
+/// 成员按 uuid 去重排序；脱敏标签含账密痕迹（@）一律换成占位；
+/// 同身份去重（ended 取新、started 取早）；封顶保留全部进行中
+/// 条目 + 最近结束的，最终按起始时间升序。
+pub fn sanitize_proxy_share_history(
+  entries: Vec<ProxyShareHistoryEntry>,
+  now: u64,
+) -> Vec<ProxyShareHistoryEntry> {
+  let mut by_id: BTreeMap<
+    (String, String, ProxyShareKind, u64, Vec<String>),
+    ProxyShareHistoryEntry,
+  > = BTreeMap::new();
+  for mut e in entries {
+    let Some(provider) = ProviderId::from_stored(e.provider_id.as_str()) else {
+      continue;
+    };
+    if !provider.is_builtin() {
+      continue;
+    }
+    e.provider_id = provider;
+    e.fingerprint = e.fingerprint.trim().to_ascii_lowercase();
+    if e.fingerprint.len() != 64
+      || !e.fingerprint.chars().all(|c| c.is_ascii_hexdigit())
+      || e.started_at_ms == 0
+    {
+      continue;
+    }
+    // 明显超前的时钟不许长期压住对端记录。
+    if now > 0 && e.started_at_ms > now.saturating_add(24 * 60 * 60 * 1000) {
+      e.started_at_ms = now;
+    }
+    if e.ended_at_ms != 0 && e.ended_at_ms < e.started_at_ms {
+      e.ended_at_ms = e.started_at_ms;
+    }
+    e.node_label = e.node_label.trim().chars().take(120).collect();
+    if e.node_label.is_empty()
+      || e.node_label.contains('@')
+      || e.node_label.chars().any(|c| c.is_control())
+    {
+      e.node_label = "代理节点".to_string();
+    }
+    let mut members: BTreeMap<String, String> = BTreeMap::new();
+    for m in e.members {
+      let uuid = m.uuid.trim().to_ascii_lowercase();
+      if uuid.is_empty()
+        || uuid.len() > 64
+        || !uuid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+      {
+        continue;
+      }
+      let alias: String = m.alias.trim().chars().take(64).collect();
+      let slot = members.entry(uuid).or_default();
+      if slot.is_empty() && !alias.is_empty() {
+        *slot = alias;
+      }
+    }
+    if members.len() < 2 {
+      continue;
+    }
+    e.members = members
+      .into_iter()
+      .map(|(uuid, alias)| ProxyShareMember { uuid, alias })
+      .collect();
+    // 同组同起始：一端已关一端未关也合并（ended 取新）。先找
+    // 已有同起始条目，再退到身份键（进行中条目跨机种子去重）。
+    let same_start_key = by_id
+      .keys()
+      .find(|k| {
+        k.0 == e.provider_id.as_str()
+          && k.1 == e.fingerprint
+          && k.2 == e.kind
+          && k.4 == e.members.iter().map(|m| m.uuid.clone()).collect::<Vec<_>>()
+          && by_id[*k].started_at_ms == e.started_at_ms
+      })
+      .cloned();
+    let key = same_start_key.unwrap_or_else(|| proxy_share_identity(&e));
+    match by_id.get_mut(&key) {
+      Some(old) => {
+        old.started_at_ms = old.started_at_ms.min(e.started_at_ms);
+        old.ended_at_ms = old.ended_at_ms.max(e.ended_at_ms);
+        if old.node_label == "代理节点" && e.node_label != "代理节点" {
+          old.node_label = e.node_label;
+        }
+        for m in e.members {
+          if let Some(slot) = old.members.iter_mut().find(|x| x.uuid == m.uuid) {
+            if slot.alias.is_empty() && !m.alias.is_empty() {
+              slot.alias = m.alias;
+            }
+          }
+        }
+      }
+      None => {
+        by_id.insert(key, e);
+      }
+    }
+  }
+  let mut out: Vec<_> = by_id.into_values().collect();
+  if out.len() > MAX_PROXY_SHARE_HISTORY {
+    // 进行中条目优先保留（关旧开新靠它们对账），其余按结束/
+    // 起始时间留最近的。
+    out.sort_by(|a, b| {
+      (b.ended_at_ms == 0)
+        .cmp(&(a.ended_at_ms == 0))
+        .then_with(|| {
+          b.ended_at_ms
+            .max(b.started_at_ms)
+            .cmp(&a.ended_at_ms.max(a.started_at_ms))
+        })
+        .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+    });
+    out.truncate(MAX_PROXY_SHARE_HISTORY);
+  }
+  out.sort_by(|a, b| {
+    a.started_at_ms
+      .cmp(&b.started_at_ms)
+      .then_with(|| a.provider_id.as_str().cmp(b.provider_id.as_str()))
+      .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+      .then_with(|| a.kind.cmp(&b.kind))
+  });
+  out
+}
+
+/// 同步合并：并集后走同一套清洗/去重（ended 取新）。
+pub fn merge_proxy_share_history(
+  local: Vec<ProxyShareHistoryEntry>,
+  incoming: Vec<ProxyShareHistoryEntry>,
+  now: u64,
+) -> Vec<ProxyShareHistoryEntry> {
+  sanitize_proxy_share_history(local.into_iter().chain(incoming).collect(), now)
 }
 
 
@@ -894,6 +1086,9 @@ pub struct AccountsStoreFile {
   pub proxy_node_health: Vec<ProxyNodeHealth>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub deleted_proxy_pool_tombstones: Vec<ProxyPoolTombstone>,
+  /// 同平台共用历史（顶层字段，旧版读新文件忽略未知字段）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub proxy_share_history: Vec<ProxyShareHistoryEntry>,
   #[serde(default)]
   pub settings: AppSettings,
 }
@@ -912,6 +1107,7 @@ impl Default for AccountsStoreFile {
       proxy_pools: Vec::new(),
       proxy_node_health: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
       settings: AppSettings::default(),
     }
   }
@@ -1618,6 +1814,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_u64())
       {
         settings.webdav.last_remote_exported_at_ms = v;
+      }
+      if let Some(v) = get_bool("lastPushPreservedRemote", "last_push_preserved_remote") {
+        settings.webdav.last_push_preserved_remote = v;
       }
       if let Some(v) = webdav_obj
         .get("lastSyncStatus")
@@ -2385,6 +2584,17 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     .iter()
     .filter_map(|i| serde_json::from_value::<ProxyPoolTombstone>(i.clone()).ok())
     .collect::<Vec<_>>();
+  // 共用历史逐元素容错 + 清洗封顶；清洗改动了内容就标 dirty 回写。
+  let raw_share_history: Vec<ProxyShareHistoryEntry> =
+    parse_list("proxyShareHistory")
+      .iter()
+      .filter_map(|i| serde_json::from_value::<ProxyShareHistoryEntry>(i.clone()).ok())
+      .collect();
+  let proxy_share_history =
+    sanitize_proxy_share_history(raw_share_history.clone(), now_ms());
+  if proxy_share_history != raw_share_history {
+    dirty = true;
+  }
 
   Ok((
     AccountsStoreFile {
@@ -2399,6 +2609,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       proxy_pools,
       proxy_node_health,
       deleted_proxy_pool_tombstones,
+      proxy_share_history,
       settings,
     },
     dirty,

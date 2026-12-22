@@ -18,7 +18,7 @@ use crate::storage::{
   AccountRecord, AccountsStoreFile, AppSettings, AuthState, ConflictItem, DirectChatRecord,
   DirectApprovalRequest, ExternalAgentKind, ExternalAgentRecord, GroupChatRecord, GroupMediaAttachment,
   GroupMemberRole, GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode, ProxyNodeHealth,
-  ProxyPool, ProxyPoolTombstone, QuotaDetail,
+  ProxyPool, ProxyPoolTombstone, ProxyShareHistoryEntry, QuotaDetail,
 };
 use serde::Serialize;
 #[cfg(desktop)]
@@ -5308,6 +5308,9 @@ pub struct ManagerSnapshot {
   pub proxy_node_health: Vec<ProxyNodeHealth>,
   #[serde(default)]
   pub proxy_pool_nodes: Vec<ProxyPoolNodeView>,
+  /// 同平台共用历史（最近在后，封顶 200 条）。
+  #[serde(default)]
+  pub proxy_share_history: Vec<ProxyShareHistoryEntry>,
   pub account_errors: Vec<AccountPageError>,
   pub hark_browser_waiting_uuid: Option<String>,
   pub official_relay_url: Option<String>,
@@ -6108,6 +6111,19 @@ pub struct ExportProtocolCaptureResponse {
 pub struct ImportSyncBundleResponse {
   pub snapshot: ManagerSnapshot,
   pub summary: crate::sync_bundle::SyncImportSummary,
+  /// 手动拉取时远端比本机已知的还旧的提示（不阻断合并）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub warning: Option<String>,
+}
+
+/// 外部浏览器打开结果：status = opened / already_running / stale。
+/// stale 时前端弹窗让用户选先不重启或重启（同一命令带 restart）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalBrowserOpenResult {
+  pub status: String,
+  pub message: String,
+  pub browser_name: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6603,9 +6619,25 @@ impl SessionManager {
     if !loaded.store.proxy_pools.is_empty() {
       let pools = loaded.store.proxy_pools.clone();
       let health = loaded.store.proxy_node_health.clone();
-      if crate::proxy_pool::rebalance(&mut loaded.store.accounts, &pools, &health, now_ms(), true)
-        .changed
-      {
+      let share_before =
+        crate::proxy_pool::proxy_share_groups(&loaded.store.accounts, &pools);
+      let report = crate::proxy_pool::rebalance(
+        &mut loaded.store.accounts,
+        &pools,
+        &health,
+        now_ms(),
+        true,
+      );
+      // 启动对账：已有共用组种子记录、启动再平衡拆掉的组关旧。
+      let share_after =
+        crate::proxy_pool::proxy_share_groups(&loaded.store.accounts, &pools);
+      let history_changed = crate::proxy_pool::reconcile_proxy_share_history(
+        &mut loaded.store.proxy_share_history,
+        &share_before,
+        &share_after,
+        now_ms(),
+      );
+      if report.changed || history_changed {
         let _ = save_store_atomic(&store_path, &loaded.store);
       }
     }
@@ -6863,6 +6895,7 @@ impl SessionManager {
           backup: n.backup,
         })
         .collect(),
+      proxy_share_history: locked.store.proxy_share_history.clone(),
       account_errors,
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
@@ -7156,6 +7189,9 @@ impl SessionManager {
     // 快照进来，手工变化和再平衡变化一起进收尾。
     let before = before_override.unwrap_or_else(|| Self::proxy_fingerprint_snapshot(locked));
     let pools = locked.store.proxy_pools.clone();
+    // 共用历史采集：再平衡前共用组快照（手工动作在进入前已改
+    // 分配的，靠进行中条目对账关旧，见 reconcile 说明）。
+    let share_before = crate::proxy_pool::proxy_share_groups(&locked.store.accounts, &pools);
     let health = locked.store.proxy_node_health.clone();
     let mut busy_keys: HashSet<AccountKey> = locked
       .active_slot
@@ -7214,12 +7250,19 @@ impl SessionManager {
       };
       matches!(before.get(&key), Some(prev) if prev != &a.proxy_node_fingerprint)
     });
-    if !report.changed && !fingerprint_changed && !always_save {
+    let share_after = crate::proxy_pool::proxy_share_groups(&locked.store.accounts, &pools);
+    let history_changed = crate::proxy_pool::reconcile_proxy_share_history(
+      &mut locked.store.proxy_share_history,
+      &share_before,
+      &share_after,
+      now_ms(),
+    );
+    if !report.changed && !fingerprint_changed && !history_changed && !always_save {
       return Ok(false);
     }
     save_store_atomic(&locked.store_path, &locked.store)?;
     Self::apply_proxy_fingerprint_changes_locked(app, locked, &before);
-    Ok(report.changed || fingerprint_changed)
+    Ok(report.changed || fingerprint_changed || history_changed)
   }
 
   /// 探测（全部或仅冷却到期/未知/过期）后排他再平衡；变化推快照。
@@ -8880,6 +8923,10 @@ impl SessionManager {
       // 保存前快照：新绑定钉回原节点这类变化在探测后 rebalance
       // 进入时已是新值，不传进来桥路由/热页收尾会漏掉。
       let before = Self::proxy_fingerprint_snapshot(&locked);
+      let share_before = crate::proxy_pool::proxy_share_groups(
+        &locked.store.accounts,
+        &locked.store.proxy_pools,
+      );
       let backup = locked.store.clone();
       let resolved_id = pool_id
         .map(str::trim)
@@ -8979,6 +9026,18 @@ impl SessionManager {
           );
         }
       }
+      // 解绑/改绑造成的共用组变化先对账落盘；探测后 rebalance
+      // 再对账一次收敛到最终分配。
+      let share_after = crate::proxy_pool::proxy_share_groups(
+        &locked.store.accounts,
+        &locked.store.proxy_pools,
+      );
+      crate::proxy_pool::reconcile_proxy_share_history(
+        &mut locked.store.proxy_share_history,
+        &share_before,
+        &share_after,
+        now_ms(),
+      );
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store = backup;
         return Err(err);
@@ -9009,6 +9068,10 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let mut locked = self.inner.lock().await;
     let backup = locked.store.clone();
+    let share_before = crate::proxy_pool::proxy_share_groups(
+      &locked.store.accounts,
+      &locked.store.proxy_pools,
+    );
     locked.store.proxy_pools.retain(|p| p.id != pool_id);
     locked
       .store
@@ -9037,6 +9100,17 @@ impl SessionManager {
         });
       }
     }
+    // 删池解绑：相关共用组关旧，历史随同一次落盘。
+    let share_after = crate::proxy_pool::proxy_share_groups(
+      &locked.store.accounts,
+      &locked.store.proxy_pools,
+    );
+    crate::proxy_pool::reconcile_proxy_share_history(
+      &mut locked.store.proxy_share_history,
+      &share_before,
+      &share_after,
+      now_ms(),
+    );
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store = backup;
       return Err(err);
@@ -9366,15 +9440,21 @@ impl SessionManager {
   /// Muse 相关走账号节点，其余走检测到的系统代理/CVR 规则，无系统
   /// 代理时直连）。Cookie 值只在内存里经 CDP 注入，不进日志/文件/
   /// 错误消息。不回写、不同步 profile。
+  ///
+  /// 旧实例认回带启动指纹比对：一致回 already_running、配置已
+  /// 更新回 stale（前端弹窗选先不重启/重启）。探活在读 Cookie/
+  /// 关内页之前，stale 取消时内页原样保留。restart=true 时后端
+  /// 先优雅关闭旧实例再正常启动重注 Cookie。
   pub async fn open_account_external_browser(
     &self,
     app: &AppHandle,
     raw_provider: &str,
     raw_uuid: &str,
-  ) -> Result<String, String> {
+    restart: bool,
+  ) -> Result<ExternalBrowserOpenResult, String> {
     #[cfg(not(windows))]
     {
-      let _ = (app, raw_provider, raw_uuid);
+      let _ = (app, raw_provider, raw_uuid, restart);
       Err("外部浏览器仅支持 Windows".to_string())
     }
     #[cfg(windows)]
@@ -9389,12 +9469,11 @@ impl SessionManager {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
       };
-      if Self::external_browser_running_for_key(&key) {
-        return Ok("该账号的外部浏览器已经开着".to_string());
-      }
       let spec = resolve_provider(&provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
-      let (account, app_data_dir, proxy) = {
+      // 先确认账号存在并拿到 app_data_dir，探活认回旧实例；
+      // 已经开着/配置过期直接回，不读 Cookie、不关内页。
+      let app_data_dir = {
         let locked = self.inner.lock().await;
         if !locked.conflicts.is_empty() {
           return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
@@ -9402,6 +9481,30 @@ impl SessionManager {
         if locked.store.pending_cleanup.contains(&key) {
           return Err("账号资料正在清理".to_string());
         }
+        if !locked
+          .store
+          .accounts
+          .iter()
+          .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        {
+          return Err("未找到可用的账号".to_string());
+        }
+        locked.app_data_dir.clone()
+      };
+      if !restart {
+        if let Some(outcome) =
+          crate::external_browser::probe_existing(crate::external_browser::ProbeRequest {
+            account_key: format!("{}:{}", key.provider_id.as_str(), key.uuid),
+            uuid: uuid.clone(),
+            app_data_dir: app_data_dir.clone(),
+          })
+          .await
+        {
+          return Ok(Self::external_browser_result(outcome));
+        }
+      }
+      let (account, proxy) = {
+        let locked = self.inner.lock().await;
         if locked.in_flight_group_members.get(&key).copied().unwrap_or(0) > 0 {
           return Err("该账号群聊回合进行中，等它结束再开外部浏览器".to_string());
         }
@@ -9421,7 +9524,7 @@ impl SessionManager {
           })?;
         // 独立代理带账密/SOCKS 时再过一层本机桥，凭据不进命令行/PAC。
         let proxy = crate::proxy_bridge::resolve_local_http_proxy(&effective)?;
-        (account, locked.app_data_dir.clone(), proxy)
+        (account, proxy)
       };
 
       // 关页面之前现读：有现成页就读现成页（会话最新），冷账号走
@@ -9465,26 +9568,45 @@ impl SessionManager {
         app_data_dir,
         proxy,
         cookies,
+        restart,
       })
       .await?;
-      if outcome.already_running {
-        return Ok(format!(
-          "该账号的外部浏览器（{}）已经开着",
-          outcome.browser_name
-        ));
-      }
-      let mut message = format!(
-        "外部浏览器已打开（{}），Muse 走账号节点",
+      Ok(Self::external_browser_result(outcome))
+    }
+  }
+
+  fn external_browser_result(
+    outcome: crate::external_browser::LaunchOutcome,
+  ) -> ExternalBrowserOpenResult {
+    use crate::external_browser::LaunchStatus;
+    let message = match outcome.status {
+      LaunchStatus::AlreadyRunning => format!(
+        "该账号的外部浏览器（{}）已经开着",
         outcome.browser_name
-      );
-      if outcome.system_proxy_used {
-        message.push_str("，其余网站走系统代理（CVR 规则）");
-      } else if outcome.system_proxy_unsupported {
-        message.push_str("；系统代理是 PAC 形式无法套用，其余网站直连");
-      } else {
-        message.push_str("，其余网站直连");
+      ),
+      LaunchStatus::Stale => format!(
+        "该账号的外部浏览器（{}）已经开着，但分流名单/启动参数已更新，旧配置继续生效；需完全关闭重开才拾取新配置",
+        outcome.browser_name
+      ),
+      LaunchStatus::Opened => {
+        let mut message = format!(
+          "外部浏览器已打开（{}），Muse 走账号节点",
+          outcome.browser_name
+        );
+        if outcome.system_proxy_used {
+          message.push_str("，其余网站走系统代理（CVR 规则）");
+        } else if outcome.system_proxy_unsupported {
+          message.push_str("；系统代理是 PAC 形式无法套用，其余网站直连");
+        } else {
+          message.push_str("，其余网站直连");
+        }
+        message
       }
-      Ok(message)
+    };
+    ExternalBrowserOpenResult {
+      status: outcome.status.as_str().to_string(),
+      message,
+      browser_name: outcome.browser_name,
     }
   }
 
@@ -13436,7 +13558,7 @@ impl SessionManager {
     account_keys: Option<&[String]>,
     allow_cold: bool,
   ) -> Result<(crate::sync_bundle::SyncBundlePayload, usize), String> {
-    let (accounts, group_chats, external_agents, direct_chats, deleted_group_tombstones, proxy_pools, deleted_proxy_pool_tombstones) = {
+    let (accounts, group_chats, external_agents, direct_chats, deleted_group_tombstones, proxy_pools, deleted_proxy_pool_tombstones, proxy_share_history) = {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("存在 UUID 归属冲突，请先处理冲突后再导出".to_string());
@@ -13581,6 +13703,29 @@ impl SessionManager {
       } else {
         (locked.store.proxy_pools.clone(), locked.store.deleted_proxy_pool_tombstones.clone())
       };
+      // 共用历史随代理开关走；子集包只带成员全在选中集内的条目，
+      // 不把未选账号的别名/共用关系带出去。
+      let proxy_share_history = if !include_proxy {
+        Vec::new()
+      } else if subset {
+        let kept_keys = accounts
+          .iter()
+          .map(|a| (a.provider_id.clone(), a.uuid.to_ascii_lowercase()))
+          .collect::<HashSet<(ProviderId, String)>>();
+        locked
+          .store
+          .proxy_share_history
+          .iter()
+          .filter(|e| {
+            e.members.iter().all(|m| {
+              kept_keys.contains(&(e.provider_id.clone(), m.uuid.to_ascii_lowercase()))
+            })
+          })
+          .cloned()
+          .collect()
+      } else {
+        locked.store.proxy_share_history.clone()
+      };
       (
         accounts,
         group_chats,
@@ -13589,6 +13734,7 @@ impl SessionManager {
         deleted_group_tombstones,
         proxy_pools,
         deleted_proxy_pool_tombstones,
+        proxy_share_history,
       )
     };
 
@@ -13619,6 +13765,7 @@ impl SessionManager {
       deleted_group_tombstones,
       proxy_pools,
       deleted_proxy_pool_tombstones,
+      proxy_share_history,
     };
     crate::sync_bundle::trim_sync_payload_data_media(&mut payload);
     Ok((payload, cookie_account_count))
@@ -13681,6 +13828,12 @@ impl SessionManager {
         crate::proxy_pool::merge_proxy_pools(&mut pools, &mut tombs, incoming_pools, payload.deleted_proxy_pool_tombstones);
         locked.store.proxy_pools = pools;
         locked.store.deleted_proxy_pool_tombstones = tombs;
+        // 共用历史并集合并（ended 取新、指纹排序归一在清洗里）。
+        locked.store.proxy_share_history = crate::storage::merge_proxy_share_history(
+          std::mem::take(&mut locked.store.proxy_share_history),
+          payload.proxy_share_history,
+          now_ms(),
+        );
       }
       for mut incoming in payload.accounts {
         let Some(norm_uuid) = normalize_uuid(&incoming.uuid) else {
@@ -14375,6 +14528,7 @@ impl SessionManager {
         merged_groups,
         merged_external_agents,
       },
+      warning: None,
     })
   }
 
@@ -14647,6 +14801,24 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
   }
 
+  /// 设置/清除“子集推送在远端保留了本机未导入数据”标记。
+  async fn set_webdav_preserved_remote(&self, app: &AppHandle, preserved: bool) {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if locked.store.settings.webdav.last_push_preserved_remote == preserved {
+        return;
+      }
+      let previous = locked.store.settings.webdav.clone();
+      locked.store.settings.webdav.last_push_preserved_remote = preserved;
+      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+        locked.store.settings.webdav = previous;
+        return;
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
   fn mark_webdav_synced_generation(&self) {
     self.webdav_synced_generation.store(
       crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst),
@@ -14690,28 +14862,73 @@ impl SessionManager {
     let _guard = self.webdav_sync_lock.lock().await;
     let _ = crate::sync_bundle::normalize_webdav_target(&url, filename.as_deref())?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
-    // 推送前先看远端：有更新的包先合并再推；远端读不到/解不开（非 404）中止，
-    // 绝不盲目覆盖另一台的新数据。手动选了账号子集时跳过前置合并（子集推送语义）。
+    // 全选即全量：前端全选传 null，后端再按选中集==全部判定兜底，
+    // 全量走先合并远端再推的流程，绝不按子集语义跳过合并。
+    let account_keys = match account_keys {
+      Some(keys) => {
+        let selected: HashSet<String> = keys
+          .iter()
+          .map(|k| k.trim().to_ascii_lowercase())
+          .collect();
+        let local_keys: Vec<String> = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .accounts
+            .iter()
+            .filter(|a| {
+              a.provider_id.is_dormant()
+                || !locked
+                  .store
+                  .pending_cleanup
+                  .iter()
+                  .any(|p| p.provider_id == a.provider_id && p.uuid == a.uuid)
+            })
+            .map(|a| {
+              format!(
+                "{}:{}",
+                a.provider_id.as_str().to_ascii_lowercase(),
+                a.uuid.to_ascii_lowercase()
+              )
+            })
+            .collect()
+        };
+        if !local_keys.is_empty() && local_keys.iter().all(|k| selected.contains(k)) {
+          None
+        } else {
+          Some(keys)
+        }
+      }
+      None => None,
+    };
+    let is_subset = account_keys.is_some();
+    // 推送前先看远端（全量与子集都看）：远端读不到/解不开
+    // （非 404）中止，绝不盲目覆盖另一台的新数据。404 放行首推。
     let mut remote_payload: Option<crate::sync_bundle::SyncBundlePayload> = None;
-    if account_keys.is_none() {
-      match crate::sync_bundle::download_webdav_bundle(
-        app,
-        &url,
-        &username,
-        &password,
-        filename.as_deref(),
-      )
-      .await
-      {
-        Ok(encrypted) => {
-          let remote = crate::sync_bundle::decrypt_sync_bundle_async(
-            encrypted,
-            passphrase.clone(),
-          )
-          .await
-          .map_err(|e| format!("远端同步包无法解密，已中止推送以免覆盖：{e}"))?;
+    match crate::sync_bundle::download_webdav_bundle(
+      app,
+      &url,
+      &username,
+      &password,
+      filename.as_deref(),
+    )
+    .await
+    {
+      Ok(encrypted) => {
+        let remote = crate::sync_bundle::decrypt_sync_bundle_async(
+          encrypted,
+          passphrase.clone(),
+        )
+        .await
+        .map_err(|e| format!("远端同步包无法解密，已中止推送以免覆盖：{e}"))?;
+        if !is_subset {
           let cfg = self.webdav_config_snapshot().await;
-          if remote.exported_at_ms > cfg.last_remote_exported_at_ms {
+          // 远端更新先合并再推；子集推送保留的未导入数据同理，
+          // 下一次全量推前先合并进本机，否则全量组包会盖掉它。
+          if remote.exported_at_ms > cfg.last_remote_exported_at_ms
+            || (cfg.last_push_preserved_remote
+              && remote.exported_at_ms == cfg.last_remote_exported_at_ms)
+          {
             let remote_ts = remote.exported_at_ms;
             self
               .apply_sync_bundle(app, remote.clone(), include_proxy)
@@ -14719,37 +14936,86 @@ impl SessionManager {
             self
               .update_webdav_sync_meta(app, "推送前已合并远端更新", false, Some(remote_ts))
               .await;
+            self.set_webdav_preserved_remote(app, false).await;
           }
-          remote_payload = Some(remote);
         }
-        Err(err) if err.contains("尚无备份") => {}
-        Err(err) => {
-          return Err(format!("推送前检查远端失败，已中止以免覆盖：{err}"));
-        }
+        remote_payload = Some(remote);
+      }
+      Err(err) if err.contains("尚无备份") => {}
+      Err(err) => {
+        return Err(format!("推送前检查远端失败，已中止以免覆盖：{err}"));
       }
     }
-    let (mut payload, mut cookie_account_count) = self
+    let (built_payload, built_cookie_count) = self
       .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref(), true)
       .await?;
-    if let Some(remote) = &remote_payload {
-      // 全量推送永不删除休眠数据：远端独有休眠记录原样并回，
-      // 缺失 Cookie 用远端兜底（本地读不到不等于要删云端登录态）。
-      crate::sync_bundle::preserve_remote_dormant_records(&mut payload, remote);
-      if let Ok(mut cache) = self.sync_cookie_cache.lock() {
-        crate::sync_bundle::fill_missing_account_cookies(
-          &mut payload,
-          &mut cache,
-          &remote.account_cookies,
-          std::time::Instant::now(),
-        );
+    let selected_count = built_payload.accounts.len();
+    let selected_keys: HashSet<String> = built_payload
+      .accounts
+      .iter()
+      .map(|a| {
+        format!(
+          "{}:{}",
+          a.provider_id.as_str().to_ascii_lowercase(),
+          a.uuid.to_ascii_lowercase()
+        )
+      })
+      .collect();
+    let (payload, cookie_account_count, merged_remote, preserved_remote) = if is_subset {
+      match remote_payload {
+        Some(remote) => {
+          // 子集 payload 级合并：远端为基底，只 upsert 选中账号
+          // 与其 Cookie，未选账号/群聊/单聊/墓碑原样保留。
+          let merged = crate::sync_bundle::merge_subset_into_remote(
+            remote,
+            built_payload,
+            include_proxy,
+            now_ms(),
+          );
+          let cookie_count = merged
+            .account_cookies
+            .iter()
+            .filter(|(k, v)| {
+              selected_keys.contains(&k.to_ascii_lowercase()) && !v.is_empty()
+            })
+            .count();
+          (merged, cookie_count, true, true)
+        }
+        None => (built_payload, built_cookie_count, false, false),
       }
-      cookie_account_count = payload
-        .account_cookies
-        .values()
-        .filter(|l| !l.is_empty())
-        .count();
-    }
-    let account_count = payload.accounts.len();
+    } else {
+      let mut payload = built_payload;
+      let mut cookie_count = built_cookie_count;
+      if let Some(remote) = &remote_payload {
+        // 全量推送永不删除休眠数据：远端独有休眠记录原样并回，
+        // 缺失 Cookie 用远端兜底（本地读不到不等于要删云端登录态）。
+        crate::sync_bundle::preserve_remote_dormant_records(&mut payload, remote);
+        if !include_proxy {
+          // 不含代理的全量推不带本地历史，但也不能抹掉远端历史。
+          payload.proxy_share_history = remote.proxy_share_history.clone();
+        }
+        if let Ok(mut cache) = self.sync_cookie_cache.lock() {
+          crate::sync_bundle::fill_missing_account_cookies(
+            &mut payload,
+            &mut cache,
+            &remote.account_cookies,
+            std::time::Instant::now(),
+          );
+        }
+        cookie_count = payload
+          .account_cookies
+          .values()
+          .filter(|l| !l.is_empty())
+          .count();
+      }
+      (payload, cookie_count, false, false)
+    };
+    let total_account_count = payload.accounts.len();
+    let account_count = if is_subset {
+      selected_count
+    } else {
+      total_account_count
+    };
     let fingerprint =
       crate::sync_bundle::sync_payload_fingerprint_async(payload.clone()).await;
     let exported_at_ms = payload.exported_at_ms;
@@ -14768,21 +15034,25 @@ impl SessionManager {
     let _ = self
       .persist_webdav_config(app, &url, &username, &password, filename.as_deref())
       .await;
-    if account_keys.is_none() {
-      if let Ok(mut fp) = self.webdav_last_pushed_fingerprint.lock() {
-        *fp = fingerprint;
-      }
-      self
-        .update_webdav_sync_meta(app, "已推送到 WebDAV", true, Some(exported_at_ms))
-        .await;
-      self.mark_webdav_synced_generation();
-      self.reset_webdav_auto_push_backoff();
+    // 子集成功也更新指纹/远端戳/代次：自动拉取不会把刚合并的
+    // 文件当新更新整包导回来，watcher 也不会回环推送。保留了
+    // 未导入数据的，标记留给下一次全量/自动推送前合并。
+    if let Ok(mut fp) = self.webdav_last_pushed_fingerprint.lock() {
+      *fp = fingerprint;
     }
+    self
+      .update_webdav_sync_meta(app, "已推送到 WebDAV", true, Some(exported_at_ms))
+      .await;
+    self.set_webdav_preserved_remote(app, preserved_remote).await;
+    self.mark_webdav_synced_generation();
+    self.reset_webdav_auto_push_backoff();
     Ok(crate::sync_bundle::WebDavPushResult {
       remote_url,
       account_count,
       cookie_account_count,
       size_bytes,
+      total_account_count,
+      merged_remote,
     })
   }
 
@@ -14799,6 +15069,7 @@ impl SessionManager {
     let _guard = self.webdav_sync_lock.lock().await;
     let _ = crate::sync_bundle::normalize_webdav_target(&url, filename.as_deref())?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    let cfg = self.webdav_config_snapshot().await;
     let encrypted = crate::sync_bundle::download_webdav_bundle(
       app,
       &url,
@@ -14810,13 +15081,36 @@ impl SessionManager {
     let payload =
       crate::sync_bundle::decrypt_sync_bundle_async(encrypted, passphrase).await?;
     let remote_ts = payload.exported_at_ms;
+    // 远端比本机已知的还旧：提示但不阻断，增量合并照常（不删
+    // 本机数据）；多半是另一台还没推、推错文件或时钟不一致。
+    let warning = if cfg.last_remote_exported_at_ms > 0
+      && remote_ts < cfg.last_remote_exported_at_ms
+    {
+      let diff_ms = cfg.last_remote_exported_at_ms - remote_ts;
+      let diff_text = if diff_ms >= 86_400_000 {
+        format!("约 {} 天", diff_ms / 86_400_000)
+      } else if diff_ms >= 3_600_000 {
+        format!("约 {} 小时", diff_ms / 3_600_000)
+      } else if diff_ms >= 60_000 {
+        format!("约 {} 分钟", diff_ms / 60_000)
+      } else {
+        "不到 1 分钟".to_string()
+      };
+      Some(format!(
+        "远端同步包比本机已知的版本旧（{diff_text}），已照常增量合并、不会删除本机数据；如果另一台刚推送过，请确认两边是同一 WebDAV 文件与同步口令。"
+      ))
+    } else {
+      None
+    };
     let _ = self
       .persist_webdav_config(app, &url, &username, &password, filename.as_deref())
       .await;
-    let res = self.apply_sync_bundle(app, payload, include_proxy).await?;
+    let mut res = self.apply_sync_bundle(app, payload, include_proxy).await?;
+    res.warning = warning;
     self
       .update_webdav_sync_meta(app, "已从 WebDAV 拉取合并", true, Some(remote_ts))
       .await;
+    self.set_webdav_preserved_remote(app, false).await;
     self.mark_webdav_synced_generation();
     self.reset_webdav_auto_push_backoff();
     Ok(res)
@@ -14950,6 +15244,7 @@ impl SessionManager {
         self
           .update_webdav_sync_meta(app, "已自动拉取合并", true, Some(remote_ts))
           .await;
+        self.set_webdav_preserved_remote(app, false).await;
         self.mark_webdav_synced_generation();
         self.reset_webdav_auto_push_backoff();
       }
@@ -15033,7 +15328,10 @@ impl SessionManager {
             return;
           }
         };
-        if remote.exported_at_ms > cfg.last_remote_exported_at_ms {
+        if remote.exported_at_ms > cfg.last_remote_exported_at_ms
+          || (cfg.last_push_preserved_remote
+            && remote.exported_at_ms == cfg.last_remote_exported_at_ms)
+        {
           let remote_ts = remote.exported_at_ms;
           if let Err(err) = self
             .apply_sync_bundle(app, remote.clone(), cfg.auto_include_proxy)
@@ -15053,6 +15351,7 @@ impl SessionManager {
           self
             .update_webdav_sync_meta(app, "推送前已合并远端更新", false, Some(remote_ts))
             .await;
+          self.set_webdav_preserved_remote(app, false).await;
           if let Ok(mut fp) = self.webdav_last_pushed_fingerprint.lock() {
             fp.clear();
           }
@@ -15094,6 +15393,9 @@ impl SessionManager {
     if let Some(remote) = &remote_payload {
       // 远端独有休眠记录原样并回，自动推送永不删除休眠数据。
       crate::sync_bundle::preserve_remote_dormant_records(&mut payload, remote);
+      if !cfg.auto_include_proxy {
+        payload.proxy_share_history = remote.proxy_share_history.clone();
+      }
     }
     let fill_report = {
       let mut cache = self
@@ -15181,6 +15483,7 @@ impl SessionManager {
         self
           .update_webdav_sync_meta(app, "已自动推送到 WebDAV", true, Some(exported_at_ms))
           .await;
+        self.set_webdav_preserved_remote(app, false).await;
         self.mark_webdav_synced_generation();
       }
       Err(err) => {
@@ -26304,6 +26607,7 @@ mod tests {
       proxy_pools: Vec::new(),
       proxy_node_health: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
@@ -26544,6 +26848,7 @@ mod tests {
       proxy_pools: Vec::new(),
       proxy_node_health: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
@@ -26796,6 +27101,7 @@ mod tests {
       proxy_pools: Vec::new(),
       proxy_node_health: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
@@ -28133,6 +28439,7 @@ mod tests {
       proxy_pools: Vec::new(),
       proxy_node_health: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };
@@ -28277,6 +28584,7 @@ mod tests {
       proxy_pools: Vec::new(),
       proxy_node_health: Vec::new(),
       deleted_proxy_pool_tombstones: Vec::new(),
+      proxy_share_history: Vec::new(),
       deleted_group_tombstones: Vec::new(),
       settings: AppSettings::default(),
     };

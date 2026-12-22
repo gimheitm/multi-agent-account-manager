@@ -153,6 +153,24 @@ export interface ExistingProxyMigrationPreview {
   rows: ExistingProxyMigrationRow[];
 }
 
+export type ProxyShareKind = "temporary" | "pinned";
+
+export interface ProxyShareMember {
+  uuid: string;
+  alias: string;
+}
+
+/** 同平台共用历史一段；endedAtMs=0 表示仍在共用。跨平台不记录。 */
+export interface ProxyShareHistoryEntry {
+  providerId: ProviderId;
+  fingerprint: string;
+  nodeLabel: string;
+  members: ProxyShareMember[];
+  kind: ProxyShareKind;
+  startedAtMs: number;
+  endedAtMs: number;
+}
+
 export interface ProxyPairingBlock {
   fingerprint: string;
   blockedUntilMs: number;
@@ -404,6 +422,7 @@ export interface ManagerSnapshot {
   proxyPools?: ProxyPool[];
   proxyNodeHealth?: ProxyNodeHealth[];
   proxyPoolNodes?: ProxyPoolNodeView[];
+  proxyShareHistory?: ProxyShareHistoryEntry[];
   accountErrors?: AccountPageError[];
   harkBrowserWaitingUuid?: string | null;
   officialRelayUrl?: string | null;
@@ -469,6 +488,14 @@ export interface SyncImportSummary {
 export interface ImportSyncBundleResponse {
   snapshot: ManagerSnapshot;
   summary: SyncImportSummary;
+  /** 手动拉取时远端比本机已知的还旧的提示（不阻断合并）。 */
+  warning?: string | null;
+}
+
+export interface ExternalBrowserOpenResult {
+  status: "opened" | "already_running" | "stale";
+  message: string;
+  browserName: string;
 }
 
 export interface LanSyncShareInfo {
@@ -498,7 +525,12 @@ export interface WebDavTestResult {
 
 export interface WebDavPushResult {
   remoteUrl: string;
+  /** 本次选中的账号数（子集推送时不是文件里的总数）。 */
   accountCount: number;
   cookieAccountCount: number;
   sizeBytes: number;
+  /** 合并后远端文件里的账号总数。 */
+  totalAccountCount?: number;
+  /** 子集推送且远端已有数据被保留合并。 */
+  mergedRemote?: boolean;
 }

@@ -27,8 +27,9 @@
 //! 不同域名同 IP、多节点同出口 IP 无法靠指纹识别，不承诺出口唯一。
 
 use crate::storage::{
-  proxy_pairing_blocked, upsert_proxy_pairing_block, AccountRecord, ProxyNodeHealth,
-  ProxyPairingBlock, ProxyPool, ProxyPoolTombstone,
+  proxy_pairing_blocked, sanitize_proxy_share_history, upsert_proxy_pairing_block, AccountRecord,
+  ProxyNodeHealth, ProxyPairingBlock, ProxyPool, ProxyPoolTombstone, ProxyShareHistoryEntry,
+  ProxyShareKind, ProxyShareMember,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -1443,6 +1444,196 @@ pub fn apply_existing_proxy_migration(
   Ok(pool)
 }
 
+
+/// 当前同平台共用组（历史采集与 UI 汇总同源口径）：组键 = 平台 +
+/// 节点指纹，只算绑池账号；跨平台同节点互不影响、不成组；模板
+/// 会话节点按号隔离、不成组。started_hint_ms = 组内共用成员
+/// proxy_assigned_at_ms 的最小值（无共用成员时取全体最小值，
+/// 都缺失为 0），只作种子记录的起始参考。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyShareGroup {
+  pub provider_id: crate::providers::ProviderId,
+  pub fingerprint: String,
+  pub node_label: String,
+  pub members: Vec<ProxyShareMember>,
+  pub kind: ProxyShareKind,
+  pub started_hint_ms: u64,
+}
+
+impl ProxyShareGroup {
+  fn matches_entry(&self, e: &ProxyShareHistoryEntry) -> bool {
+    e.provider_id == self.provider_id
+      && e.fingerprint == self.fingerprint
+      && e.kind == self.kind
+      && e.members.iter().map(|m| &m.uuid).collect::<Vec<_>>()
+        == self.members.iter().map(|m| &m.uuid).collect::<Vec<_>>()
+  }
+}
+
+pub fn proxy_share_groups(
+  accounts: &[AccountRecord],
+  pools: &[ProxyPool],
+) -> Vec<ProxyShareGroup> {
+  // 指纹 -> (脱敏标签, 是否模板)。同指纹多池出现时标签一致
+  // （只含 scheme/host/port）；任一处是模板就按模板算。
+  let mut node_info: HashMap<String, (String, bool)> = HashMap::new();
+  for pool in pools {
+    for node in pool_nodes(pool) {
+      let slot = node_info
+        .entry(node.fingerprint)
+        .or_insert_with(|| (node.label.clone(), node.templated));
+      slot.1 = slot.1 || node.templated;
+    }
+  }
+  let mut grouped: std::collections::BTreeMap<
+    (String, String),
+    Vec<&AccountRecord>,
+  > = std::collections::BTreeMap::new();
+  for acc in accounts {
+    if acc.provider_id.is_dormant() || acc.proxy_pool_id.is_none() {
+      continue;
+    }
+    let Some(fp) = acc.proxy_node_fingerprint.as_deref() else {
+      continue;
+    };
+    if node_info.get(fp).is_some_and(|(_, templated)| *templated) {
+      continue;
+    }
+    grouped
+      .entry((acc.provider_id.as_str().to_string(), fp.to_string()))
+      .or_default()
+      .push(acc);
+  }
+  let mut out = Vec::new();
+  for ((_, fingerprint), members) in grouped {
+    if members.len() < 2 {
+      continue;
+    }
+    // 种类：有临时共用成员就是临时组；否则有钉住共用成员或全体
+    // 钉住是钉住组；多个自动主号挤在一起（再平衡前的瞬态）算临时。
+    let kind = if members
+      .iter()
+      .any(|a| a.proxy_assignment_shared && !a.proxy_assignment_pinned)
+    {
+      ProxyShareKind::Temporary
+    } else if members
+      .iter()
+      .any(|a| a.proxy_assignment_shared && a.proxy_assignment_pinned)
+      || members.iter().all(|a| a.proxy_assignment_pinned)
+    {
+      ProxyShareKind::Pinned
+    } else {
+      ProxyShareKind::Temporary
+    };
+    let started_hint_ms = members
+      .iter()
+      .filter(|a| a.proxy_assignment_shared && a.proxy_assigned_at_ms > 0)
+      .map(|a| a.proxy_assigned_at_ms)
+      .min()
+      .or_else(|| {
+        members
+          .iter()
+          .map(|a| a.proxy_assigned_at_ms)
+          .filter(|t| *t > 0)
+          .min()
+      })
+      .unwrap_or(0);
+    let mut member_list: Vec<ProxyShareMember> = members
+      .iter()
+      .map(|a| ProxyShareMember {
+        uuid: a.uuid.to_ascii_lowercase(),
+        alias: a.alias.clone(),
+      })
+      .collect();
+    member_list.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+    member_list.dedup_by(|a, b| a.uuid == b.uuid);
+    if member_list.len() < 2 {
+      continue;
+    }
+    out.push(ProxyShareGroup {
+      provider_id: members[0].provider_id.clone(),
+      node_label: node_info
+        .get(&fingerprint)
+        .map(|(label, _)| label.clone())
+        .unwrap_or_else(|| "代理节点".to_string()),
+      fingerprint,
+      members: member_list,
+      kind,
+      started_hint_ms,
+    });
+  }
+  out
+}
+
+/// 共用历史对账：before = 变更前共用组，after = 变更后共用组。
+/// 进行中条目与 after 某组完全一致（组键+成员+种类）就续着
+/// （只刷新别名/标签）；对不上就关旧（ended=now）；after 里没有
+/// 进行中条目的组开新。开新起始：该组变更前已存在（种子/导入/
+/// 手工动作在再平衡前已改分配）用 started_hint，纯新组用 now。
+/// 返回历史是否变化。调用方负责在同一把锁内落盘。
+pub fn reconcile_proxy_share_history(
+  history: &mut Vec<ProxyShareHistoryEntry>,
+  before: &[ProxyShareGroup],
+  after: &[ProxyShareGroup],
+  now_ms: u64,
+) -> bool {
+  let original = history.clone();
+  for entry in history.iter_mut() {
+    if entry.ended_at_ms != 0 {
+      continue;
+    }
+    match after.iter().find(|g| g.matches_entry(entry)) {
+      Some(group) => {
+        entry.members = group.members.clone();
+        if group.node_label != "代理节点" {
+          entry.node_label = group.node_label.clone();
+        }
+      }
+      None => {
+        entry.ended_at_ms = now_ms.max(entry.started_at_ms);
+      }
+    }
+  }
+  for group in after {
+    let has_open = history
+      .iter()
+      .any(|e| e.ended_at_ms == 0 && group.matches_entry(e));
+    if has_open {
+      continue;
+    }
+    let existed_before = before.iter().any(|g| {
+      g.provider_id == group.provider_id
+        && g.fingerprint == group.fingerprint
+        && g.kind == group.kind
+        && g.members.iter().map(|m| &m.uuid).collect::<Vec<_>>()
+          == group.members.iter().map(|m| &m.uuid).collect::<Vec<_>>()
+    });
+    let mut started = if existed_before && group.started_hint_ms > 0 {
+      group.started_hint_ms.min(now_ms)
+    } else {
+      now_ms
+    };
+    // 同组刚在同一毫秒关旧又开新：起始错开 1ms，免得清洗去重
+    // 把两段并成一段。
+    if history.iter().any(|e| {
+      e.ended_at_ms != 0 && e.started_at_ms == started && group.matches_entry(e)
+    }) {
+      started = started.saturating_add(1);
+    }
+    history.push(ProxyShareHistoryEntry {
+      provider_id: group.provider_id.clone(),
+      fingerprint: group.fingerprint.clone(),
+      node_label: group.node_label.clone(),
+      members: group.members.clone(),
+      kind: group.kind,
+      started_at_ms: started,
+      ended_at_ms: 0,
+    });
+  }
+  *history = sanitize_proxy_share_history(std::mem::take(history), now_ms);
+  *history != original
+}
+
 /// 池同步合并：墓碑先行（deleted_at >= updated_at 才删，删后重建更新的
 /// 池可活），同 id 按 updated_at LWW，平局按序列化内容确定性取大，
 /// 双机同输入同结果。返回是否改变本地。
@@ -2492,5 +2683,55 @@ mod tests {
     assert_eq!(clear_pairing_blocks(&mut accounts[0], 6_000), 1);
     assert!(accounts[0].proxy_pairing_blocks.iter().all(|b| b.manual_override));
     assert!(pin_original_proxy(&mut accounts, &pools, 0, N1, 6_000));
+  }
+  #[test]
+  fn share_history_reconcile_open_close_and_cross_platform() {
+    let pools = vec![pool("p", &[N1, N2])];
+    // 跨平台同节点不成组；同平台两号共用成临时组。
+    let mut accounts = vec![
+      account("a1", "p"),
+      account("a2", "p"),
+      account_as(ProviderId::hark(), "b1", "p"),
+    ];
+    place(&mut accounts[0], N1, false, false);
+    place(&mut accounts[1], N1, true, false);
+    place(&mut accounts[2], N1, false, false);
+    let groups = proxy_share_groups(&accounts, &pools);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].kind, ProxyShareKind::Temporary);
+    assert_eq!(groups[0].members.len(), 2);
+    assert!(!groups[0].node_label.contains('@'));
+    // 种子：变更前已存在，用共用成员 assigned_at（place 写 1000）。
+    let mut history = Vec::new();
+    assert!(reconcile_proxy_share_history(&mut history, &groups, &groups, 5_000));
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].started_at_ms, 1_000);
+    assert_eq!(history[0].ended_at_ms, 0);
+    // 无变化再对账不重复开条。
+    assert!(!reconcile_proxy_share_history(&mut history, &groups, &groups, 6_000));
+    assert_eq!(history.len(), 1);
+    // 拆回排他：关旧。
+    place(&mut accounts[1], N2, false, false);
+    let after = proxy_share_groups(&accounts, &pools);
+    assert!(after.is_empty());
+    assert!(reconcile_proxy_share_history(&mut history, &groups, &after, 7_000));
+    assert_eq!(history[0].ended_at_ms, 7_000);
+    // 手工钉住共用：新开钉住组，起始为 now（变更前不存在）。
+    place(&mut accounts[1], N1, true, true);
+    let pinned = proxy_share_groups(&accounts, &pools);
+    assert_eq!(pinned[0].kind, ProxyShareKind::Pinned);
+    assert!(reconcile_proxy_share_history(&mut history, &after, &pinned, 8_000));
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].kind, ProxyShareKind::Pinned);
+    assert_eq!(history[1].started_at_ms, 8_000);
+    // 成员变化关旧开新。
+    accounts.push(account("a3", "p"));
+    place(&mut accounts[3], N1, true, true);
+    let bigger = proxy_share_groups(&accounts, &pools);
+    assert!(reconcile_proxy_share_history(&mut history, &pinned, &bigger, 9_000));
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[1].ended_at_ms, 9_000);
+    assert_eq!(history[2].members.len(), 3);
+    assert_eq!(history[2].ended_at_ms, 0);
   }
 }

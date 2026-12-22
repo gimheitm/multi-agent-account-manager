@@ -1382,6 +1382,25 @@ body,
   color: var(--primary);
 }
 
+.temp-shared-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+:root[data-theme="dark"] .temp-shared-pill {
+  color: #fbbf24;
+}
+
 .lightweight-pill {
   display: inline-flex;
   align-items: center;
@@ -5491,6 +5510,17 @@ body,
   gap: 6px;
 }
 
+.sync-warning-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 12px;
+  line-height: 1.5;
+  margin-bottom: 8px;
+}
+
 .sync-summary-box {
   padding: 8px 10px;
   border-radius: 8px;
@@ -5774,6 +5804,121 @@ body,
   min-width: 0;
   color: var(--text-sub);
   overflow-wrap: anywhere;
+}
+
+.pool-assignment-status.is-temp-shared {
+  color: #b45309;
+  font-weight: 650;
+}
+
+.pool-assignment-status.is-temp-shared-main {
+  color: #d97706;
+}
+
+.pool-assignment-status.is-pinned-shared {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.pool-assignment-status.is-pinned-shared-main {
+  color: var(--primary);
+}
+
+:root[data-theme="dark"] .pool-assignment-status.is-temp-shared {
+  color: #fbbf24;
+}
+
+:root[data-theme="dark"] .pool-assignment-status.is-temp-shared-main {
+  color: #f59e0b;
+}
+
+.pool-share-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  margin: 2px 0 6px;
+}
+
+.pool-share-summary-temp {
+  color: #b45309;
+  font-weight: 650;
+}
+
+:root[data-theme="dark"] .pool-share-summary-temp {
+  color: #fbbf24;
+}
+
+.pool-share-summary-pinned {
+  color: var(--text-sub);
+}
+
+.pool-share-history {
+  margin-top: 8px;
+}
+
+.pool-share-history-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-sub);
+  margin-bottom: 4px;
+}
+
+.pool-share-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.pool-share-history-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--list-bg);
+}
+
+.pool-share-history-kind {
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.pool-share-history-kind.is-temp {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+}
+
+:root[data-theme="dark"] .pool-share-history-kind.is-temp {
+  color: #fbbf24;
+}
+
+.pool-share-history-kind.is-pinned {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border: 1px solid var(--border-strong);
+}
+
+.pool-share-history-main {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-main);
+}
+
+.pool-share-history-time {
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .pool-assignment-select {
@@ -7435,7 +7580,7 @@ body.wx-col-resizing * {
 
 .desktop-shell .proxy-pool-modal .pool-assignment-row {
   display: grid;
-  grid-template-columns: 36px 64px minmax(64px, 1fr) 164px 40px 40px 40px;
+  grid-template-columns: 32px 56px minmax(110px, 1fr) 140px 38px 38px 38px;
   align-items: center;
   flex-wrap: nowrap;
   gap: 6px;
@@ -7458,9 +7603,21 @@ body.wx-col-resizing * {
   flex: none;
 }
 
+/* 共用行状态列允许换行（两行起），「与谁共用」与起始时间不截断。 */
+.desktop-shell .proxy-pool-modal .pool-assignment-status.is-temp-shared,
+.desktop-shell .proxy-pool-modal .pool-assignment-status.is-temp-shared-main,
+.desktop-shell .proxy-pool-modal .pool-assignment-status.is-pinned-shared,
+.desktop-shell .proxy-pool-modal .pool-assignment-status.is-pinned-shared-main {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
 .desktop-shell .proxy-pool-modal .pool-assignment-select {
-  width: 164px;
-  max-width: 164px;
+  width: 140px;
+  max-width: 140px;
   height: 30px;
   padding: 3px 6px;
 }

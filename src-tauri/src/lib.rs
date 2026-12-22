@@ -22,7 +22,8 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
+  ExternalBrowserOpenResult, ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult,
+  SessionManager, APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
@@ -521,12 +522,13 @@ async fn open_account_external_browser(
   webview: tauri::Webview,
   provider_id: String,
   uuid: String,
-) -> Result<String, String> {
+  restart: Option<bool>,
+) -> Result<ExternalBrowserOpenResult, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以打开外部浏览器".to_string());
   }
   mgr
-    .open_account_external_browser(&app, &provider_id, &uuid)
+    .open_account_external_browser(&app, &provider_id, &uuid, restart.unwrap_or(false))
     .await
 }
 

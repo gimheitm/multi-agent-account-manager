@@ -36,19 +36,49 @@ pub struct LaunchRequest {
   pub app_data_dir: PathBuf,
   pub proxy: url::Url,
   pub cookies: Vec<ImportedCookieSpec>,
+  /// true = 用户已确认重启：先优雅关闭旧实例再正常启动重注 Cookie。
+  pub restart: bool,
+}
+
+/// 只探活不启动的请求：session 层在读 Cookie/关内页之前先问，
+/// 已经开着/配置已过期时直接回结构化结果，不动内页。
+pub struct ProbeRequest {
+  pub account_key: String,
+  pub uuid: String,
+  pub app_data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStatus {
+  Opened,
+  AlreadyRunning,
+  /// 旧实例还在跑，但启动指纹与当前配置不一致（分流名单/启动
+  /// 参数/版本/系统代理模式已更新），旧配置继续生效，需完全
+  /// 关闭重开才拾取新配置。
+  Stale,
+}
+
+impl LaunchStatus {
+  pub fn as_str(&self) -> &'static str {
+    match self {
+      LaunchStatus::Opened => "opened",
+      LaunchStatus::AlreadyRunning => "already_running",
+      LaunchStatus::Stale => "stale",
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
 pub struct LaunchOutcome {
-  pub already_running: bool,
+  pub status: LaunchStatus,
   pub browser_name: String,
   pub system_proxy_used: bool,
   pub system_proxy_unsupported: bool,
 }
 
-fn already_running_outcome(browser_name: &str) -> LaunchOutcome {
+fn running_outcome(status: LaunchStatus, browser_name: &str) -> LaunchOutcome {
   LaunchOutcome {
-    already_running: true,
+    status,
     browser_name: browser_name.to_string(),
     system_proxy_used: false,
     system_proxy_unsupported: false,
@@ -337,6 +367,100 @@ fn build_launch_args(profile_dir: &Path, pac_url: &str) -> Vec<String> {
   ]
 }
 
+
+/// 启动指纹文件名：写在 profile 根目录，认回旧实例时比对。
+pub const LAUNCH_FINGERPRINT_FILE: &str = "maam-launch-fingerprint.json";
+
+fn system_proxy_mode(system_proxy: &SystemProxy) -> &'static str {
+  // 只记模式不记 authority：系统代理端口变化不该误报 stale，
+  // 账号代理桥端口更是每次启动都变，绝不进指纹。
+  match system_proxy {
+    SystemProxy::Proxy(_) => "proxy",
+    SystemProxy::None => "none",
+    SystemProxy::Unsupported => "unsupported",
+  }
+}
+
+/// 归一化启动参数：剔除随 profile 路径/PAC 内容变化的两项
+/// （PAC 内容已由分流名单+系统代理模式覆盖，authority 故意排除）。
+fn normalize_launch_args(args: &[String]) -> Vec<String> {
+  args
+    .iter()
+    .filter(|a| {
+      !a.starts_with("--user-data-dir=")
+        && !a.starts_with("--proxy-pac-url=")
+        && a.as_str() != "--user-data-dir"
+        && a.as_str() != "--proxy-pac-url"
+    })
+    .cloned()
+    .collect()
+}
+
+/// 启动指纹纯函数：SHA-256(v1 + 分流名单 + 归一化启动参数 +
+/// 应用版本 + 系统代理模式)。名单/参数/版本/模式任一变化都翻，
+/// profile 路径与代理 authority 变化不翻。
+fn launch_fingerprint(
+  domains: &[&str],
+  args: &[String],
+  version: &str,
+  system_proxy_mode: &str,
+) -> String {
+  use sha2::{Digest, Sha256};
+  let mut hasher = Sha256::new();
+  hasher.update(b"v1\0");
+  hasher.update(domains.join("\n").as_bytes());
+  hasher.update(b"\0");
+  hasher.update(normalize_launch_args(args).join("\n").as_bytes());
+  hasher.update(b"\0");
+  hasher.update(version.as_bytes());
+  hasher.update(b"\0");
+  hasher.update(system_proxy_mode.as_bytes());
+  format!("{:x}", hasher.finalize())
+}
+
+fn current_launch_fingerprint(system_proxy: &SystemProxy) -> String {
+  // profile 路径与 PAC URL 在归一化时被剔除，用占位值即可，
+  // 保证指纹与账号/profile/桥端口无关。
+  let args = build_launch_args(Path::new("profile"), "pac");
+  launch_fingerprint(
+    PROXY_DOMAINS,
+    &args,
+    env!("CARGO_PKG_VERSION"),
+    system_proxy_mode(system_proxy),
+  )
+}
+
+/// 读 profile 里的启动指纹；文件缺失/解析失败/字段为空都回 None，
+/// 调用方一律判 stale（旧版本拉起的实例没有这个文件）。
+fn read_launch_fingerprint(profile_dir: &Path) -> Option<String> {
+  let text = std::fs::read_to_string(profile_dir.join(LAUNCH_FINGERPRINT_FILE)).ok()?;
+  let value: Value = serde_json::from_str(&text).ok()?;
+  let fp = value.get("fingerprint")?.as_str()?.trim();
+  if fp.is_empty() {
+    None
+  } else {
+    Some(fp.to_string())
+  }
+}
+
+/// 原子写指纹文件：同目录临时文件 + rename，半写文件不会被读到。
+fn write_launch_fingerprint(profile_dir: &Path, fingerprint: &str) -> Result<(), String> {
+  let body = json!({ "version": 1, "fingerprint": fingerprint }).to_string();
+  let tmp = profile_dir.join(format!(
+    ".maam-launch-fingerprint.tmp.{}",
+    std::process::id()
+  ));
+  std::fs::write(&tmp, body).map_err(|e| format!("写启动指纹失败: {e}"))?;
+  std::fs::rename(&tmp, profile_dir.join(LAUNCH_FINGERPRINT_FILE)).map_err(|e| {
+    let _ = std::fs::remove_file(&tmp);
+    format!("写启动指纹失败: {e}")
+  })
+}
+
+fn fingerprint_is_stale(stored: Option<&str>, current: &str) -> bool {
+  stored != Some(current)
+}
+
 /// DevToolsActivePort 两行：端口号、/devtools/browser/<id> 路径。
 fn parse_devtools_active_port(text: &str) -> Option<(u16, String)> {
   let mut lines = text.lines();
@@ -532,6 +656,18 @@ pub async fn launch(_request: LaunchRequest) -> Result<LaunchOutcome, String> {
   Err("外部浏览器仅支持 Windows".to_string())
 }
 
+/// 探活认回旧实例：Some = 已经开着或配置过期（已尽量置前），
+/// None = 没在跑、可以正常启动。不读 Cookie、不关任何页面。
+#[cfg(windows)]
+pub async fn probe_existing(request: ProbeRequest) -> Option<LaunchOutcome> {
+  imp::probe_existing(request).await
+}
+
+#[cfg(not(windows))]
+pub async fn probe_existing(_request: ProbeRequest) -> Option<LaunchOutcome> {
+  None
+}
+
 #[cfg(windows)]
 mod imp {
   use super::*;
@@ -570,6 +706,16 @@ mod imp {
   struct Running {
     child: Child,
     browser_name: String,
+    /// 拉起时的启动指纹：认回时与当前配置比对，不一致判 stale。
+    fingerprint: String,
+    profile_dir: PathBuf,
+  }
+
+  #[derive(Clone)]
+  struct RunningInfo {
+    browser_name: String,
+    fingerprint: String,
+    profile_dir: PathBuf,
   }
 
   // account_key -> 本次叠号运行内拉起的浏览器。std Child 在 drop/进程退出时
@@ -586,26 +732,30 @@ mod imp {
     LAUNCHING.get_or_init(|| Mutex::new(HashSet::new()))
   }
 
-  /// 在跑则回浏览器名；进程已退出顺手清注册表。锁只在同步段里拿，绝不跨 await。
-  fn running_browser_name(account_key: &str) -> Option<String> {
+  /// 在跑则回注册信息；进程已退出顺手清注册表。锁只在同步段里拿，绝不跨 await。
+  fn running_info(account_key: &str) -> Option<RunningInfo> {
     let mut map = running_map().lock().unwrap_or_else(|e| e.into_inner());
-    let alive_name = match map.get_mut(account_key) {
+    let alive = match map.get_mut(account_key) {
       Some(r) => match r.child.try_wait() {
-        Ok(None) => Some(r.browser_name.clone()),
+        Ok(None) => Some(RunningInfo {
+          browser_name: r.browser_name.clone(),
+          fingerprint: r.fingerprint.clone(),
+          profile_dir: r.profile_dir.clone(),
+        }),
         _ => None,
       },
       None => return None,
     };
-    if alive_name.is_none() {
+    if alive.is_none() {
       map.remove(account_key);
     }
-    alive_name
+    alive
   }
 
   pub fn is_running(account_key: &str) -> bool {
     // 只查本进程注册表（同步接口不做网络探活）；叠号重启前拉起的旧浏览器
     // 这里报 false，launch 时会探 DevToolsActivePort 认回，不会双启动。
-    running_browser_name(account_key).is_some()
+    running_info(account_key).is_some()
   }
 
   struct LaunchGuard(String);
@@ -825,6 +975,44 @@ mod imp {
     }
   }
 
+  impl Cdp {
+    /// Browser.close 优雅关闭：浏览器关掉后 WS 直接断开、未必回
+    /// 响应，所以发送后短等响应/断开都算已发出，退出与否由调用
+    /// 方轮询确认。发送本身失败才报错。
+    async fn call_browser_close(&mut self) -> Result<(), String> {
+      self.next_id += 1;
+      let id = self.next_id;
+      let request =
+        json!({ "id": id, "method": "Browser.close", "params": {} }).to_string();
+      self
+        .ws
+        .send(Message::Text(request.into()))
+        .await
+        .map_err(|e| format!("调试通道发送关闭指令失败: {e}"))?;
+      let deadline = Instant::now() + Duration::from_secs(2);
+      loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+          return Ok(());
+        }
+        match tokio::time::timeout(remaining, self.ws.next()).await {
+          // 超时没消息：指令已发出，交给轮询判退出。
+          Err(_) => return Ok(()),
+          // 断开/读错误：浏览器正在关，正常。
+          Ok(None) | Ok(Some(Err(_))) => return Ok(()),
+          Ok(Some(Ok(Message::Text(text)))) => {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+              if value.get("id").and_then(Value::as_u64) == Some(id) {
+                return Ok(());
+              }
+            }
+          }
+          Ok(Some(Ok(_))) => {}
+        }
+      }
+    }
+  }
+
   fn page_targets(get_targets_result: &Value) -> Vec<(String, String)> {
     get_targets_result
       .get("targetInfos")
@@ -845,8 +1033,9 @@ mod imp {
 
   /// 叠号重启后认回旧浏览器：DevToolsActivePort 存在且 CDP 真能连通并回
   /// getTargets 才算在跑（路径里带浏览器实例 id，旧文件撞上别的进程基本
-  /// 连不上）。尽量把 Muse 页置前——Windows 前台窗口限制下不保证成功。
-  async fn probe_existing(profile_dir: &Path) -> bool {
+  /// 连不上）。activate 时尽量把 Muse 页置前——Windows 前台窗口
+  /// 限制下不保证成功。
+  async fn probe_profile(profile_dir: &Path, activate: bool) -> bool {
     let Ok(text) = std::fs::read_to_string(profile_dir.join("DevToolsActivePort")) else {
       return false;
     };
@@ -859,6 +1048,9 @@ mod imp {
     let Ok(result) = cdp.call("Target.getTargets", json!({})).await else {
       return false;
     };
+    if !activate {
+      return true;
+    }
     let pages = page_targets(&result);
     let target = pages
       .iter()
@@ -981,34 +1173,163 @@ mod imp {
     Ok(())
   }
 
+  fn profile_dir_for(app_data_dir: &Path, kind: BrowserKind, safe_uuid: &str) -> PathBuf {
+    app_data_dir
+      .join("external-browser")
+      .join(kind.slug)
+      .join(safe_uuid)
+  }
+
+  /// 认回旧实例并比对指纹：注册表命中用内存指纹，DevToolsActivePort
+  /// 探活命中用 profile 指纹文件；缺失/不一致判 stale。一致与
+  /// stale 都尽量置前（不重启也能继续用旧浏览器）。
+  async fn recognize_existing(
+    account_key: &str,
+    app_data_dir: &Path,
+    safe_uuid: &str,
+    current_fingerprint: &str,
+  ) -> Option<LaunchOutcome> {
+    if let Some(info) = running_info(account_key) {
+      let _ = probe_profile(&info.profile_dir, true).await;
+      let status = if fingerprint_is_stale(Some(&info.fingerprint), current_fingerprint) {
+        LaunchStatus::Stale
+      } else {
+        LaunchStatus::AlreadyRunning
+      };
+      return Some(running_outcome(status, &info.browser_name));
+    }
+    // 叠号重启前拉起的旧实例：Chrome/Edge 两个 profile 都探（上次用的未必是
+    // 这次会选的，比如 Chrome 后来被卸载），探到就置前认回，绝不双启动。
+    for kind in [CHROME, EDGE] {
+      let profile_dir = profile_dir_for(app_data_dir, kind, safe_uuid);
+      if probe_profile(&profile_dir, true).await {
+        let stored = read_launch_fingerprint(&profile_dir);
+        let status = if fingerprint_is_stale(stored.as_deref(), current_fingerprint) {
+          LaunchStatus::Stale
+        } else {
+          LaunchStatus::AlreadyRunning
+        };
+        return Some(running_outcome(status, kind.name));
+      }
+    }
+    None
+  }
+
+  pub async fn probe_existing(request: ProbeRequest) -> Option<LaunchOutcome> {
+    let safe_uuid = sanitize_uuid(&request.uuid)?;
+    let system_proxy = detect_system_proxy();
+    let fingerprint = current_launch_fingerprint(&system_proxy);
+    recognize_existing(
+      &request.account_key,
+      &request.app_data_dir,
+      &safe_uuid,
+      &fingerprint,
+    )
+    .await
+  }
+
+  /// 经 CDP Browser.close 优雅关闭一个 profile 的旧实例，轮询确认
+  /// CDP 不再应答。连不上/已不在跑视为已关闭。
+  async fn close_profile_browser(profile_dir: &Path) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(profile_dir.join("DevToolsActivePort")) else {
+      return Ok(());
+    };
+    let Some((port, path)) = parse_devtools_active_port(&text) else {
+      return Ok(());
+    };
+    let Ok(mut cdp) = Cdp::connect(port, &path).await else {
+      return Ok(());
+    };
+    // 先确认真的是这个 profile 的实例在应答，再发关闭。
+    if cdp.call("Target.getTargets", json!({})).await.is_err() {
+      return Ok(());
+    }
+    cdp.call_browser_close().await?;
+    drop(cdp);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+      if !probe_profile(profile_dir, false).await {
+        return Ok(());
+      }
+      if Instant::now() >= deadline {
+        return Err(
+          "旧外部浏览器未能自动关闭，请手动完全关闭该浏览器窗口后再试".to_string(),
+        );
+      }
+      tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+  }
+
+  /// 重启前关闭旧实例：注册表命中先 CDP 优雅关闭、轮询子进程
+  /// 退出，超时兜底 kill；另一个浏览器 profile 里探活到的旧
+  /// 实例同样 CDP 关闭（无子进程句柄，关不掉就报错提示手动关，
+  /// 绝不双启动）。清注册表后调用方正常启动。
+  async fn close_existing(
+    account_key: &str,
+    app_data_dir: &Path,
+    safe_uuid: &str,
+  ) -> Result<(), String> {
+    let registered = running_map()
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(account_key);
+    let mut registered_profile: Option<PathBuf> = None;
+    if let Some(mut running) = registered {
+      registered_profile = Some(running.profile_dir.clone());
+      let _ = close_profile_browser(&running.profile_dir).await;
+      let deadline = Instant::now() + Duration::from_secs(5);
+      loop {
+        match running.child.try_wait() {
+          Ok(Some(_)) => break,
+          Ok(None) => {
+            if Instant::now() >= deadline {
+              // 注册表兜底 kill：优雅关闭没退就强杀自己拉起的进程。
+              let _ = running.child.kill();
+              let _ = running.child.wait();
+              break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+          }
+          Err(_) => break,
+        }
+      }
+    }
+    for kind in [CHROME, EDGE] {
+      let profile_dir = profile_dir_for(app_data_dir, kind, safe_uuid);
+      if registered_profile.as_deref() == Some(profile_dir.as_path()) {
+        continue;
+      }
+      if probe_profile(&profile_dir, false).await {
+        close_profile_browser(&profile_dir).await?;
+      }
+    }
+    Ok(())
+  }
+
   pub async fn launch(request: LaunchRequest) -> Result<LaunchOutcome, String> {
     let proxy_authority = validate_proxy(&request.proxy)?;
     let safe_uuid = sanitize_uuid(&request.uuid)
       .ok_or_else(|| "账号 uuid 无效，无法建立外部浏览器 profile".to_string())?;
+    let system_proxy = detect_system_proxy();
+    let fingerprint = current_launch_fingerprint(&system_proxy);
 
-    if let Some(name) = running_browser_name(&request.account_key) {
-      return Ok(already_running_outcome(&name));
-    }
     let _guard = claim_launch(&request.account_key).await?;
-    if let Some(name) = running_browser_name(&request.account_key) {
-      return Ok(already_running_outcome(&name));
+    if request.restart {
+      close_existing(&request.account_key, &request.app_data_dir, &safe_uuid).await?;
+    } else if let Some(outcome) = recognize_existing(
+      &request.account_key,
+      &request.app_data_dir,
+      &safe_uuid,
+      &fingerprint,
+    )
+    .await
+    {
+      return Ok(outcome);
     }
 
     let profile_for = |kind: BrowserKind| {
-      request
-        .app_data_dir
-        .join("external-browser")
-        .join(kind.slug)
-        .join(&safe_uuid)
+      profile_dir_for(&request.app_data_dir, kind, &safe_uuid)
     };
-
-    // 叠号重启前拉起的旧实例：Chrome/Edge 两个 profile 都探（上次用的未必是
-    // 这次会选的，比如 Chrome 后来被卸载），探到就置前认回，绝不双启动。
-    for kind in [CHROME, EDGE] {
-      if probe_existing(&profile_for(kind)).await {
-        return Ok(already_running_outcome(kind.name));
-      }
-    }
 
     let (kind, exe) = match locate(CHROME) {
       Some(path) => (CHROME, path),
@@ -1025,7 +1346,6 @@ mod imp {
     // 删旧端口文件，免得轮询读到上次实例的残留端口。
     let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
 
-    let system_proxy = detect_system_proxy();
     let system_authority = match &system_proxy {
       SystemProxy::Proxy(authority) => Some(authority.as_str()),
       _ => None,
@@ -1049,6 +1369,12 @@ mod imp {
       }
     };
 
+    // 启动成功后写指纹（原子写）；写失败不杀已打开的浏览器，
+    // 本次运行内注册表指纹仍准，下次叠号重启认回时会判 stale
+    // 提示重启，不会静默用旧配置。
+    if let Err(e) = write_launch_fingerprint(&profile_dir, &fingerprint) {
+      eprintln!("[external-browser] {e}");
+    }
     running_map()
       .lock()
       .unwrap_or_else(|e| e.into_inner())
@@ -1057,10 +1383,12 @@ mod imp {
         Running {
           child,
           browser_name: kind.name.to_string(),
+          fingerprint,
+          profile_dir,
         },
       );
     Ok(LaunchOutcome {
-      already_running: false,
+      status: LaunchStatus::Opened,
       browser_name: kind.name.to_string(),
       system_proxy_used: matches!(system_proxy, SystemProxy::Proxy(_)),
       system_proxy_unsupported: matches!(system_proxy, SystemProxy::Unsupported),
@@ -1407,5 +1735,60 @@ mod tests {
       Some(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe")
     );
     assert_eq!(parse_reg_default_value("ERROR: not found"), None);
+  }
+  #[test]
+  fn launch_fingerprint_stability_and_stale() {
+    let args_a = build_launch_args(
+      Path::new(r"C:\Users\a\profile"),
+      &pac_data_url(&build_pac_script("127.0.0.1:1111", Some("127.0.0.1:7890"))),
+    );
+    // profile 路径、账号桥端口、系统代理 authority 都变：指纹不翻。
+    let args_b = build_launch_args(
+      Path::new(r"D:\other\profile"),
+      &pac_data_url(&build_pac_script("127.0.0.1:2222", Some("127.0.0.1:9999"))),
+    );
+    let fp_a = launch_fingerprint(PROXY_DOMAINS, &args_a, "0.3.0", "proxy");
+    let fp_b = launch_fingerprint(PROXY_DOMAINS, &args_b, "0.3.0", "proxy");
+    assert_eq!(fp_a, fp_b);
+    // 名单变化翻。
+    let mut domains: Vec<&str> = PROXY_DOMAINS.to_vec();
+    domains.push("example.com");
+    assert_ne!(
+      fp_a,
+      launch_fingerprint(&domains, &args_a, "0.3.0", "proxy")
+    );
+    // 启动参数变化翻。
+    let mut args_c = args_a.clone();
+    args_c.push("--disable-gpu".to_string());
+    assert_ne!(
+      fp_a,
+      launch_fingerprint(PROXY_DOMAINS, &args_c, "0.3.0", "proxy")
+    );
+    // 版本 / 系统代理模式变化翻。
+    assert_ne!(
+      fp_a,
+      launch_fingerprint(PROXY_DOMAINS, &args_a, "0.3.1", "proxy")
+    );
+    assert_ne!(
+      fp_a,
+      launch_fingerprint(PROXY_DOMAINS, &args_a, "0.3.0", "none")
+    );
+    // 缺失/不一致判 stale，一致不判。
+    assert!(fingerprint_is_stale(None, &fp_a));
+    assert!(fingerprint_is_stale(Some("deadbeef"), &fp_a));
+    assert!(!fingerprint_is_stale(Some(&fp_a), &fp_a));
+    // 指纹文件往返；缺失与损坏都读成 None（判 stale）。
+    let dir = std::env::temp_dir().join(format!(
+      "maam-ext-fp-test-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(read_launch_fingerprint(&dir), None);
+    write_launch_fingerprint(&dir, &fp_a).unwrap();
+    assert_eq!(read_launch_fingerprint(&dir).as_deref(), Some(fp_a.as_str()));
+    std::fs::write(dir.join(LAUNCH_FINGERPRINT_FILE), "not json").unwrap();
+    assert_eq!(read_launch_fingerprint(&dir), None);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }
