@@ -6255,6 +6255,9 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     return true;
   }
   let lower = combined.to_ascii_lowercase();
+  // 上游 v0.9.12 高危词表：凭据选择/金库预批/支付结账/填充信封
+  // 类审批类型与工具名成套入表，并补 credential/vault/envelope
+  // 通用词缺口（hint 已带 tool_name/action_type，见 protocol_*）。
   let ascii_terms = [
     "delete",
     "remove",
@@ -6274,6 +6277,15 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "cardfill",
     "card_fill",
     "credit card",
+    "credential_selection_required",
+    "vault_preapproval",
+    "stripe_link_checkout_approval",
+    "payment_checkout",
+    "fill_envelope",
+    "credential",
+    "credentials",
+    "vault",
+    "envelope",
   ];
   ascii_terms
     .iter()
@@ -6320,11 +6332,11 @@ fn pick_protocol_auto_approve_decision(
       "accept",
       "confirm",
     ] {
-      if let Some(opt) = approval
-        .options
-        .iter()
-        .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
-      {
+      if let Some(opt) = approval.options.iter().find(|o| {
+        !o.destructive
+          && !is_negative_approval_text(&o.label)
+          && o.decision.trim().eq_ignore_ascii_case(target)
+      }) {
         return Some(opt.decision.clone());
       }
     }
@@ -6340,9 +6352,8 @@ fn pick_protocol_auto_approve_decision(
     }) {
       return Some(opt.decision.clone());
     }
-    if approval.options.is_empty() {
-      return Some("allow_once".to_string());
-    }
+    // 选项为空（解析不到服务端选项）绝不伪造 allow_once 直批：
+    // 返回 None 交手动/网页端处理（上游 v0.9.12）。
     return None;
   }
   if provider_id.is_hark() {
@@ -6597,7 +6608,9 @@ pub struct SessionManager {
   /// 新话题时取消。watcher 不持账号协议锁，只读轮询 history。
   group_muse_watchers:
     std::sync::Mutex<HashMap<(String, String), (String, tokio::sync::watch::Sender<bool>)>>,
-  /// WebDAV 同步全局互斥：手动/自动推拉全程持有，防本机并发互相覆盖。
+  /// WebDAV 同步全局互斥：手动/自动推拉全程持有，防本机并发
+  /// 互相覆盖。拿锁非阻塞化（v0.9.12）：手动等 3 秒超时报错，
+  /// 自动 try_lock 拿不到跳过本轮。
   webdav_sync_lock: Mutex<()>,
   /// 已推送（或已拉取合并）对应的落盘代次，watcher 只推更新的代次，防拉取回环。
   webdav_synced_generation: AtomicU64,
@@ -14848,6 +14861,33 @@ impl SessionManager {
     Ok(res)
   }
 
+  /// 手动推/拉拿 WebDAV 同步锁：最多等 3 秒，超时直接报错
+  /// （上游 v0.9.12 非阻塞化）——自动同步可能持锁跑很久
+  /// （下载+解密+合并+上传），手动操作不能无限排队装死；
+  /// 错误文案让前端能明确提示「同步进行中」而非假装在上传。
+  async fn lock_webdav_sync_manual(
+    &self,
+    action: &str,
+  ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    self
+      .lock_webdav_sync_manual_with_timeout(action, std::time::Duration::from_secs(3))
+      .await
+  }
+
+  async fn lock_webdav_sync_manual_with_timeout(
+    &self,
+    action: &str,
+    wait: std::time::Duration,
+  ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    tokio::time::timeout(wait, self.webdav_sync_lock.lock())
+      .await
+      .map_err(|_| {
+        format!(
+          "WebDAV 同步进行中（另一项手动/自动同步尚未完成），本次{action}未执行，请稍后重试"
+        )
+      })
+  }
+
   pub async fn push_webdav_sync(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -14859,9 +14899,10 @@ impl SessionManager {
     include_proxy: bool,
     account_keys: Option<Vec<String>>,
   ) -> Result<crate::sync_bundle::WebDavPushResult, String> {
-    let _guard = self.webdav_sync_lock.lock().await;
+    // 纯校验先行：参数不对立刻报错，不被同步锁超时文案掩盖。
     let _ = crate::sync_bundle::normalize_webdav_target(&url, filename.as_deref())?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    let _guard = self.lock_webdav_sync_manual("推送").await?;
     // 全选即全量：前端全选传 null，后端再按选中集==全部判定兜底，
     // 全量走先合并远端再推的流程，绝不按子集语义跳过合并。
     let account_keys = match account_keys {
@@ -15066,9 +15107,9 @@ impl SessionManager {
     passphrase: String,
     include_proxy: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
-    let _guard = self.webdav_sync_lock.lock().await;
     let _ = crate::sync_bundle::normalize_webdav_target(&url, filename.as_deref())?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    let _guard = self.lock_webdav_sync_manual("拉取").await?;
     let cfg = self.webdav_config_snapshot().await;
     let encrypted = crate::sync_bundle::download_webdav_bundle(
       app,
@@ -15181,11 +15222,15 @@ impl SessionManager {
     if !Self::webdav_auto_ready(&cfg) {
       return;
     }
+    // 非阻塞（上游 v0.9.12）：已有同步在跑就跳过本轮，不排队
+    // 堆积；跳过不记 attempt，前台触发的冷却不被白白消耗。
+    let Ok(_guard) = self.webdav_sync_lock.try_lock() else {
+      return;
+    };
     self
       .webdav_last_pull_attempt_ms
       .store(now_ms(), Ordering::SeqCst);
-    let _guard = self.webdav_sync_lock.lock().await;
-    // 拿锁后复查，避免排队期间设置已被关掉。
+    // 拿锁后复查，避免等待期间设置已被关掉。
     let cfg = self.webdav_config_snapshot().await;
     if !Self::webdav_auto_ready(&cfg) {
       return;
@@ -15267,7 +15312,11 @@ impl SessionManager {
     if !Self::webdav_auto_ready(&cfg) {
       return;
     }
-    let _guard = self.webdav_sync_lock.lock().await;
+    // 非阻塞（上游 v0.9.12）：已有同步在跑就跳过本轮，gate
+    // 状态不消耗，下一轮 watcher/定时触发再推。
+    let Ok(_guard) = self.webdav_sync_lock.try_lock() else {
+      return;
+    };
     let cfg = self.webdav_config_snapshot().await;
     if !Self::webdav_auto_ready(&cfg) {
       return;
@@ -22437,7 +22486,8 @@ impl SessionManager {
         let workflow_mode = locked.store.group_chats[g_idx].workflow_mode;
         // 引用在发送当下定版成快照：被引消息之后被 120 条上限挤掉
         // （甚至就是这次发送挤掉的）也不失联。引用已不在记录里或
-        // 正文为空时降级成普通消息并明说，不整条报错拦下发送。
+        // 正文与媒体标注皆空时降级成普通消息并明说，不整条报错拦下
+        // 发送；纯媒体回复靠标注可引用。
         let (reply_to_id, reply_quote) = match reply_to_id
           .map(|id| id.trim().to_string())
           .filter(|id| !id.is_empty())
@@ -22445,7 +22495,7 @@ impl SessionManager {
           Some(id) => match locked.store.group_chats[g_idx]
             .messages
             .iter()
-            .find(|m| m.id == id && !m.content.trim().is_empty())
+            .find(|m| m.id == id && crate::group_context::has_quotable_content(m))
             .map(crate::group_context::make_reply_quote)
           {
             Some(quote) => (Some(id), Some(quote)),
@@ -24141,26 +24191,40 @@ impl SessionManager {
           let q = Self::strip_routing_mentions(&m.content, &member_pairs);
           let snip = gc::truncate_head_tail(q.trim(), gc::MUTUAL_USER_CHAR_LIMIT);
           if snip.is_empty() {
-            None
+            // 正文清洗为空但有媒体标注（纯媒体）：标注就是这条的
+            // 全部内容，不能丢掉整条却仍记投递。
+            gc::mutual_media_annotation(m).map(|note| format!("- 提问: {note}"))
           } else if m.attachments.is_empty() {
-            Some(format!("- 提问: {snip}"))
+            match gc::mutual_media_annotation(m) {
+              Some(note) => Some(format!("- 提问: {snip}{note}")),
+              None => Some(format!("- 提问: {snip}")),
+            }
           } else {
             // 摘录只有文字，明说文件内容不在里面，不让成员假装看过。
+            let note = gc::mutual_media_annotation(m).unwrap_or_default();
             Some(format!(
-              "- 提问: {snip}（附有文件：{}；此摘录未含文件内容）",
+              "- 提问: {snip}（附有文件：{}；此摘录未含文件内容）{note}",
               crate::group_attachments::attachment_name_list(&m.attachments)
             ))
           }
         } else {
-          let clean = Self::clean_history_assistant_text(&m.content)?;
-          let snip = gc::truncate_head_tail(&clean, gc::MUTUAL_ASSISTANT_CHAR_LIMIT);
           let name = speaker_name(m);
           let label = if anonymous(&name) {
             "已知参考".to_string()
           } else {
             format!("参考（{name}）")
           };
-          Some(format!("- {label}: {snip}"))
+          match Self::clean_history_assistant_text(&m.content) {
+            Some(clean) => {
+              let snip = gc::truncate_head_tail(&clean, gc::MUTUAL_ASSISTANT_CHAR_LIMIT);
+              match gc::mutual_media_annotation(m) {
+                Some(note) => Some(format!("- {label}: {snip}{note}")),
+                None => Some(format!("- {label}: {snip}")),
+              }
+            }
+            // 纯媒体回复正文清洗为空：标注作内容，不丢条。
+            None => gc::mutual_media_annotation(m).map(|note| format!("- {label}: {note}")),
+          }
         }
       })
       .collect();
@@ -24180,15 +24244,23 @@ impl SessionManager {
     let mention_bodies: Vec<String> = mention_msgs
       .iter()
       .filter_map(|m| {
-        let clean = Self::clean_history_assistant_text(&m.content)?;
-        let text = gc::truncate_head_tail(&clean, gc::MENTION_EXCERPT_CHAR_LIMIT);
         let name = speaker_name(m);
         let label = if anonymous(&name) {
           "相关参考摘录".to_string()
         } else {
           format!("「{name}」最近的回复摘录")
         };
-        Some(format!("{label}：\n{text}"))
+        match Self::clean_history_assistant_text(&m.content) {
+          Some(clean) => {
+            let text = gc::truncate_head_tail(&clean, gc::MENTION_EXCERPT_CHAR_LIMIT);
+            match gc::mutual_media_annotation(m) {
+              Some(note) => Some(format!("{label}：\n{text}{note}")),
+              None => Some(format!("{label}：\n{text}")),
+            }
+          }
+          // 点名的是纯媒体回复：标注作摘录内容，不整条丢掉。
+          None => gc::mutual_media_annotation(m).map(|note| format!("{label}：\n{note}")),
+        }
       })
       .collect();
 
@@ -24225,6 +24297,11 @@ impl SessionManager {
             .collect::<Vec<_>>()
             .join("、")
         ));
+      }
+      // 纯媒体引用正文为空时标注就是引用内容；有正文也附在后，
+      // 明说只带标注、没看到本体。
+      if let Some(note) = gc::quote_media_annotation(q) {
+        body.push_str(&format!("\n{note}"));
       }
       body
     });
@@ -28774,6 +28851,92 @@ mod tests {
       done,
       ProtocolOutcome::Ok(ref reply) if reply.text == "审批前正文\n\n续跑正文"
     ));
+  }
+
+  #[test]
+  fn auto_approve_high_risk_wordlist_v0912_and_empty_options_never_allow() {
+    use crate::storage::DirectApprovalOption;
+    let approval = |hint: &str, options: Vec<DirectApprovalOption>| DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: "ap-x".to_string(),
+      conversation_id: None,
+      dispatch_id: None,
+      display_hint: Some(hint.to_string()),
+      message_revision: None,
+      allow_always_scope: None,
+      summary: "需要确认".to_string(),
+      options,
+    };
+    let allow_once = || {
+      vec![DirectApprovalOption {
+        label: "允许一次".to_string(),
+        decision: "allow_once".to_string(),
+        destructive: false,
+      }]
+    };
+    // v0.9.12 新增高危类型/工具名 + credential/vault/envelope
+    // 通用词：只出现在 hint 里也必须拦住自动审批。
+    for hint in [
+      "credential_selection_required",
+      "vault_preapproval",
+      "stripe_link_checkout_approval",
+      "payment_checkout",
+      "fill_envelope",
+      "credential",
+      "credentials",
+      "vault",
+      "envelope",
+    ] {
+      let req = approval(hint, allow_once());
+      assert!(is_dangerous_protocol_approval(&req), "{hint} 应判高危");
+      assert_eq!(
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &req),
+        None,
+        "{hint} 不得自动审批"
+      );
+    }
+    // 选项为空绝不伪造 allow_once 直批（Muse/Hark 都一样）。
+    let req = approval("tool_use", Vec::new());
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &req),
+      None
+    );
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::hark(), &req),
+      None
+    );
+    // 普通审批带真实 allow_once 选项仍可自动批，收窄不误伤。
+    let req = approval("tool_use", allow_once());
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &req).as_deref(),
+      Some("allow_once")
+    );
+  }
+
+  #[tokio::test]
+  async fn webdav_manual_lock_times_out_instead_of_queueing() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-webdav-lock-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    // 模拟自动同步持锁：手动拿锁超时报错且文案含「同步进行中」，
+    // 自动 try_lock 同样拿不到（跳过本轮的前提）。
+    let held = mgr.webdav_sync_lock.lock().await;
+    assert!(mgr.webdav_sync_lock.try_lock().is_err());
+    let err = mgr
+      .lock_webdav_sync_manual_with_timeout("推送", std::time::Duration::from_millis(50))
+      .await
+      .expect_err("持锁时手动拿锁应超时");
+    assert!(err.contains("同步进行中"), "{err}");
+    assert!(err.contains("未执行"), "{err}");
+    drop(held);
+    // 锁释放后手动/自动都能拿到。
+    let guard = mgr
+      .lock_webdav_sync_manual_with_timeout("拉取", std::time::Duration::from_millis(50))
+      .await
+      .expect("空闲时应拿到锁");
+    drop(guard);
+    assert!(mgr.webdav_sync_lock.try_lock().is_ok());
+    let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
   #[test]

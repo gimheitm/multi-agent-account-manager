@@ -314,6 +314,13 @@ export interface DirectUploadAttachment {
   size: number;
 }
 
+/** 媒体标注：只记 kind/mime/名字，故意没有 url——引用/互看只标注不带本体。 */
+export interface GroupMediaLabel {
+  kind: "image" | "video" | "file" | string;
+  mimeType?: string | null;
+  name?: string | null;
+}
+
 export interface GroupReplyQuote {
   sender?: AccountKey | null;
   senderName: string;
@@ -321,6 +328,8 @@ export interface GroupReplyQuote {
   text: string;
   /** 被引消息的附件名；引用只带文字，文件未随引用附上。 */
   attachmentNames?: string[];
+  /** 被引消息的媒体标注（纯图/视频回复靠它引用；永不带 media.url）。 */
+  mediaLabels?: GroupMediaLabel[];
 }
 
 /** 群附件元数据（本体只在本机 media_cache，快照/同步都只有这一份）。 */

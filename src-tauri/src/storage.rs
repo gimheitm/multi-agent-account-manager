@@ -122,10 +122,10 @@ impl WebDavConfig {
     remote_exported_at_ms: Option<u64>,
     now: u64,
   ) -> bool {
-    let remote_changed = remote_exported_at_ms.is_some_and(|ts| ts > self.last_remote_exported_at_ms);
-    let changed = (success && self.last_sync_at_ms != now)
-      || remote_changed
-      || self.last_sync_status != status;
+    let remote_changed =
+      remote_exported_at_ms.is_some_and(|ts| ts > self.last_remote_exported_at_ms);
+    let changed =
+      (success && self.last_sync_at_ms != now) || remote_changed || self.last_sync_status != status;
     if !changed {
       return false;
     }
@@ -436,7 +436,11 @@ fn proxy_share_identity(
   // 时起始戳可能不同，合并只留最早一条；已结束的带起始戳，区分
   // 同组的不同时段。同一时段一端已关一端未关时起始戳相同，靠
   // 下面的同起始合并取 ended 较大者收敛。
-  let started = if e.ended_at_ms == 0 { 0 } else { e.started_at_ms };
+  let started = if e.ended_at_ms == 0 {
+    0
+  } else {
+    e.started_at_ms
+  };
   (
     e.provider_id.as_str().to_string(),
     e.fingerprint.clone(),
@@ -577,7 +581,6 @@ pub fn merge_proxy_share_history(
   sanitize_proxy_share_history(local.into_iter().chain(incoming).collect(), now)
 }
 
-
 /// 单个账号对单个物理节点指纹的暂时避开记录。`manual_override`
 /// 为 true 时是手工强选/清除留下的墓碑（`blocked_until_ms=0`），
 /// 只用于条目级 LWW 同步，不再避开该节点。
@@ -616,7 +619,11 @@ pub fn sanitize_proxy_pairing_blocks(
     }
     if b.manual_override {
       b.blocked_until_ms = 0;
-      if b.updated_at_ms.saturating_add(PROXY_PAIRING_OVERRIDE_RETENTION_MS) <= now {
+      if b
+        .updated_at_ms
+        .saturating_add(PROXY_PAIRING_OVERRIDE_RETENTION_MS)
+        <= now
+      {
         continue;
       }
     } else {
@@ -661,9 +668,9 @@ pub fn merge_proxy_pairing_blocks(
 }
 
 pub fn proxy_pairing_blocked(blocks: &[ProxyPairingBlock], fingerprint: &str, now: u64) -> bool {
-  blocks.iter().any(|b| {
-    b.fingerprint == fingerprint && !b.manual_override && b.blocked_until_ms > now
-  })
+  blocks
+    .iter()
+    .any(|b| b.fingerprint == fingerprint && !b.manual_override && b.blocked_until_ms > now)
 }
 
 /// 写入/更新一条记录（避开或手工墓碑）并重新清洗。
@@ -901,6 +908,21 @@ pub struct DirectApprovalRequest {
   pub options: Vec<DirectApprovalOption>,
 }
 
+/// 媒体标注：只记「原消息附有什么媒体」，故意没有 url 字段——
+/// 引用/互看只标注、不带本体，结构上就杜绝把 media.url
+/// （可能是几 MB 的 data URL 或带签名的远程链接）塞进快照/提示词。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMediaLabel {
+  /// image / video / file（清洗时白名单化）。
+  #[serde(default)]
+  pub kind: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mime_type: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+}
+
 /// 引用回复在发送当下留下的快照（正文已按头尾保留裁到提示词预算）。
 /// 只存 reply_to_id 的话，被引消息一被 120 条上限挤掉——甚至可能就是
 /// 这一次发送自己挤掉的——提示词与气泡就同时失联；快照让引用自包含。
@@ -920,6 +942,11 @@ pub struct GroupReplyQuote {
   /// 为了气泡与提示词能明说「文件未随引用附上」，不假装带了）。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub attachment_names: Vec<String>,
+  /// 被引消息的媒体标注（纯图/视频回复正文为空时靠它引用；
+  /// 只标注 kind/mime/名字，永不带 media.url 本体）。
+  /// 旧版无此字段，serde default 兼容；旧版读到会忽略。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub media_labels: Vec<GroupMediaLabel>,
 }
 
 /// 群聊用户附件的元数据。本体只在本机 `media_cache/` 独立文件里
@@ -1126,8 +1153,49 @@ pub fn now_ms() -> u64 {
     .unwrap_or(0)
 }
 
-/// 清洗一条消息的群媒体：只认 image/video/file + http(s) 远程链接或图片 data URL，
+/// data URL 头部 base64 解码出前几十字节供 magic-bytes 判定；
+/// 只解头部，不为判 MIME 把几 MB 载荷全解一遍。
+fn data_url_head_bytes(payload_b64: &str) -> Vec<u8> {
+  use base64::Engine as _;
+  let head_len = payload_b64.len().min(136) / 4 * 4;
+  if head_len == 0 {
+    return Vec::new();
+  }
+  base64::engine::general_purpose::STANDARD
+    .decode(&payload_b64[..head_len])
+    .unwrap_or_default()
+}
+
+/// 远程媒体无本体可嗅探时，文件名扩展名是最后的 kind 线索
+/// （octet-stream 的真图片常被上游标成 file，名字却叫 xxx.png）。
+fn mime_from_name_extension(name: Option<&str>) -> Option<&'static str> {
+  let name = name?.trim().to_ascii_lowercase();
+  let ext = name.rsplit('.').next()?;
+  Some(match ext {
+    "png" => "image/png",
+    "jpg" | "jpeg" => "image/jpeg",
+    "gif" => "image/gif",
+    "webp" => "image/webp",
+    "bmp" => "image/bmp",
+    "avif" => "image/avif",
+    "heic" => "image/heic",
+    "mp4" => "video/mp4",
+    "mov" => "video/quicktime",
+    "m4v" => "video/x-m4v",
+    "webm" => "video/webm",
+    "m4a" => "audio/mp4",
+    "mp3" => "audio/mpeg",
+    "pdf" => "application/pdf",
+    _ => return None,
+  })
+}
+
+/// 清洗一条消息的群媒体：只认 image/video/file + http(s) 远程链接或图片/视频 data URL，
 /// 去重并套单条/单消息体积上限。落盘、加载、同步导入共用同一把尺。
+/// MIME/kind 纠正：data URL 按文件头 magic bytes 判（octet-stream
+/// 图片、写死 image/png 的真 JPEG 都在这里纠正，URL 头一并改写）；
+/// 远程链接按 mime_type 字段纠正 kind，字段缺失/占位时看文件名扩展名。
+/// svg data URL 可带脚本，无论声明还是文件头判出都不收。
 pub fn sanitize_group_media(media: Vec<GroupMediaAttachment>) -> Vec<GroupMediaAttachment> {
   let mut out: Vec<GroupMediaAttachment> = Vec::new();
   let mut data_budget = MAX_GROUP_MEDIA_DATA_BYTES_PER_MESSAGE;
@@ -1135,22 +1203,69 @@ pub fn sanitize_group_media(media: Vec<GroupMediaAttachment>) -> Vec<GroupMediaA
     if out.len() >= MAX_GROUP_MEDIA_ITEMS_PER_MESSAGE {
       break;
     }
-    let kind = att.kind.trim().to_ascii_lowercase();
+    let mut kind = att.kind.trim().to_ascii_lowercase();
     if !matches!(kind.as_str(), "image" | "video" | "file") {
       continue;
     }
-    let url = att.url.trim().to_string();
-    let is_data = url.starts_with("data:");
-    let valid = if is_data {
-      // 协议层抓图偶有 octet-stream 的 Content-Type；svg data URL 可带脚本，不收。
-      kind == "image"
-        && (url.starts_with("data:image/") || url.starts_with("data:application/octet-stream"))
-        && !url.starts_with("data:image/svg")
-        && url.len() <= MAX_GROUP_MEDIA_DATA_URL_BYTES
-    } else {
-      (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= 8192
+    let clean_opt = |value: Option<String>, limit: usize| {
+      value
+        .map(|v| v.trim().chars().take(limit).collect::<String>())
+        .filter(|v| !v.is_empty())
     };
-    if !valid || out.iter().any(|existing| existing.url == url) {
+    let name = clean_opt(att.name, 200);
+    let raw_url = att.url.trim().to_string();
+    let is_data = raw_url.starts_with("data:");
+    let (url, mime_type) = if is_data {
+      if raw_url.len() > MAX_GROUP_MEDIA_DATA_URL_BYTES {
+        continue;
+      }
+      let Some((header, payload)) = raw_url[5..].split_once(',') else {
+        continue;
+      };
+      if !header.to_ascii_lowercase().ends_with(";base64") {
+        continue;
+      }
+      let declared = crate::mime_sniff::normalize_declared_mime(Some(
+        header
+          .trim_end_matches(";base64")
+          .trim_end_matches(";BASE64"),
+      ))
+      .or_else(|| crate::mime_sniff::normalize_declared_mime(att.mime_type.as_deref()));
+      let head = data_url_head_bytes(payload.trim());
+      let resolved = crate::mime_sniff::resolve_mime(declared.as_deref(), &head);
+      // 只收图片/视频 data URL；svg（声明或嗅探）一律拒。
+      if resolved == "image/svg+xml"
+        || !(resolved.starts_with("image/") || resolved.starts_with("video/"))
+      {
+        continue;
+      }
+      kind = crate::mime_sniff::media_kind_for_mime(&resolved).to_string();
+      (
+        format!("data:{resolved};base64,{}", payload.trim()),
+        Some(resolved),
+      )
+    } else {
+      if !((raw_url.starts_with("https://") || raw_url.starts_with("http://"))
+        && raw_url.len() <= 8192)
+      {
+        continue;
+      }
+      let declared = crate::mime_sniff::normalize_declared_mime(att.mime_type.as_deref())
+        .filter(|m| m != "application/octet-stream");
+      let mime_type =
+        declared.or_else(|| mime_from_name_extension(name.as_deref()).map(str::to_string));
+      if let Some(mime) = &mime_type {
+        let by_mime = crate::mime_sniff::media_kind_for_mime(mime);
+        // mime 说是图/视频就按图/视频（octet-stream 图片当 file
+        // 的纠正点）；mime 是普通文件类型时不推翻已声明的
+        // image/video（远程链接无本体可验，声明 kind 优先）。
+        if by_mime != "file" {
+          kind = by_mime.to_string();
+        }
+      }
+      (raw_url, mime_type)
+    };
+    if out.iter().any(|existing| existing.url == url) {
       continue;
     }
     if is_data {
@@ -1159,16 +1274,11 @@ pub fn sanitize_group_media(media: Vec<GroupMediaAttachment>) -> Vec<GroupMediaA
       }
       data_budget -= url.len();
     }
-    let clean_opt = |value: Option<String>, limit: usize| {
-      value
-        .map(|v| v.trim().chars().take(limit).collect::<String>())
-        .filter(|v| !v.is_empty())
-    };
     out.push(GroupMediaAttachment {
       kind,
       url,
-      mime_type: clean_opt(att.mime_type, 100),
-      name: clean_opt(att.name, 200),
+      mime_type,
+      name,
     });
   }
   out
@@ -1267,7 +1377,9 @@ pub fn sanitize_group_tombstones(
 }
 
 pub fn normalize_uuid(raw: &str) -> Option<String> {
-  Uuid::parse_str(raw.trim()).ok().map(|u| u.hyphenated().to_string())
+  Uuid::parse_str(raw.trim())
+    .ok()
+    .map(|u| u.hyphenated().to_string())
 }
 
 pub fn detect_conflicts(accounts: &[AccountRecord]) -> Vec<ConflictItem> {
@@ -1349,7 +1461,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_str())
         .ok_or_else(|| "账号缺少 UUID".to_string())?;
       let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "账号 UUID 非法".to_string())?;
-      let provider_id = match item_obj.get("providerId").or_else(|| item_obj.get("provider_id")) {
+      let provider_id = match item_obj
+        .get("providerId")
+        .or_else(|| item_obj.get("provider_id"))
+      {
         Some(v) => {
           let s = v.as_str().ok_or_else(|| "providerId 非法".to_string())?;
           match ProviderId::from_stored(s) {
@@ -1572,25 +1687,66 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       // 未知字段原样保留（已知键含 snake 别名都剔除，防与具名
       // 字段序列化重复）；休眠/未来平台的专有字段靠它回滚。
       const KNOWN_ACCOUNT_KEYS: &[&str] = &[
-        "providerId", "provider_id", "uuid", "id", "alias", "name",
-        "createdAtMs", "created_at_ms", "autoAlias", "auto_alias",
-        "proxyUrl", "proxy_url", "proxyPoolId", "proxy_pool_id",
-        "proxyPoolNodeId", "proxy_pool_node_id", "proxyNodeFingerprint",
-        "proxy_node_fingerprint", "proxyAssignmentShared",
-        "proxy_assignment_shared", "proxyAssignmentPinned",
-        "proxy_assignment_pinned", "proxyAssignedAtMs", "proxy_assigned_at_ms",
-        "proxyHomeNodeId", "proxy_home_node_id", "proxyHomeNodeFingerprint",
-        "proxy_home_node_fingerprint", "proxyHomeShared", "proxy_home_shared",
-        "proxyHomeAssignedAtMs", "proxy_home_assigned_at_ms",
-        "proxyPairingBlocks", "proxy_pairing_blocks", "timezone", "timeZone",
-        "avatarUrl", "avatar_url", "customAvatarUrl", "custom_avatar_url",
-        "quotaText", "quota_text", "quotaPercent", "quota_percent",
-        "quotaDetail", "quota_detail", "authState", "auth_state",
-        "cookieExpiresAtMs", "cookie_expires_at_ms", "cookieSessionOnly",
-        "cookie_session_only", "lightweightChat", "lightweight_chat",
-        "geminiWebExperiment", "gemini_web_experiment",
-        "geminiWebExperimentUpdatedAtMs", "gemini_web_experiment_updated_at_ms",
-        "authUpdatedAtMs", "auth_updated_at_ms",
+        "providerId",
+        "provider_id",
+        "uuid",
+        "id",
+        "alias",
+        "name",
+        "createdAtMs",
+        "created_at_ms",
+        "autoAlias",
+        "auto_alias",
+        "proxyUrl",
+        "proxy_url",
+        "proxyPoolId",
+        "proxy_pool_id",
+        "proxyPoolNodeId",
+        "proxy_pool_node_id",
+        "proxyNodeFingerprint",
+        "proxy_node_fingerprint",
+        "proxyAssignmentShared",
+        "proxy_assignment_shared",
+        "proxyAssignmentPinned",
+        "proxy_assignment_pinned",
+        "proxyAssignedAtMs",
+        "proxy_assigned_at_ms",
+        "proxyHomeNodeId",
+        "proxy_home_node_id",
+        "proxyHomeNodeFingerprint",
+        "proxy_home_node_fingerprint",
+        "proxyHomeShared",
+        "proxy_home_shared",
+        "proxyHomeAssignedAtMs",
+        "proxy_home_assigned_at_ms",
+        "proxyPairingBlocks",
+        "proxy_pairing_blocks",
+        "timezone",
+        "timeZone",
+        "avatarUrl",
+        "avatar_url",
+        "customAvatarUrl",
+        "custom_avatar_url",
+        "quotaText",
+        "quota_text",
+        "quotaPercent",
+        "quota_percent",
+        "quotaDetail",
+        "quota_detail",
+        "authState",
+        "auth_state",
+        "cookieExpiresAtMs",
+        "cookie_expires_at_ms",
+        "cookieSessionOnly",
+        "cookie_session_only",
+        "lightweightChat",
+        "lightweight_chat",
+        "geminiWebExperiment",
+        "gemini_web_experiment",
+        "geminiWebExperimentUpdatedAtMs",
+        "gemini_web_experiment_updated_at_ms",
+        "authUpdatedAtMs",
+        "auth_updated_at_ms",
       ];
       let preserved_extra: serde_json::Map<String, Value> = item_obj
         .iter()
@@ -2178,7 +2334,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
           if attachments.len() != raw_attachments_len {
             dirty = true;
           }
-          let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none() {
+          let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none()
+          {
             dirty = true;
             error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
             GroupReplyStatus::Error
@@ -2356,8 +2513,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .filter(|s| {
               s.starts_with("https://")
                 || s.starts_with("http://")
-                || (s.starts_with("muse://session/")
-                  && s.len() > "muse://session/".len())
+                || (s.starts_with("muse://session/") && s.len() > "muse://session/".len())
                 || (s.starts_with("muse://session-reset/")
                   && s.len() > "muse://session-reset/".len())
             })
@@ -2525,14 +2681,18 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       ) {
         dirty = true;
         if msg.content.trim().is_empty() {
-          msg.error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
+          msg
+            .error
+            .get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
           msg.status = GroupReplyStatus::Error;
         } else {
           msg.status = GroupReplyStatus::Done;
         }
       } else if msg.status == GroupReplyStatus::WaitingApproval && msg.pending_approval.is_none() {
         dirty = true;
-        msg.error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
+        msg
+          .error
+          .get_or_insert_with(|| "上次授权请求状态不完整".to_string());
         msg.status = GroupReplyStatus::Error;
       }
     }
@@ -2573,7 +2733,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       }
     }
   }
-  let parse_list = |key: &str| root.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+  let parse_list = |key: &str| {
+    root
+      .get(key)
+      .and_then(|v| v.as_array())
+      .cloned()
+      .unwrap_or_default()
+  };
   let proxy_node_health = parse_list("proxyNodeHealth")
     .iter()
     .filter_map(|i| serde_json::from_value::<ProxyNodeHealth>(i.clone()).ok())
@@ -2585,13 +2751,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     .filter_map(|i| serde_json::from_value::<ProxyPoolTombstone>(i.clone()).ok())
     .collect::<Vec<_>>();
   // 共用历史逐元素容错 + 清洗封顶；清洗改动了内容就标 dirty 回写。
-  let raw_share_history: Vec<ProxyShareHistoryEntry> =
-    parse_list("proxyShareHistory")
-      .iter()
-      .filter_map(|i| serde_json::from_value::<ProxyShareHistoryEntry>(i.clone()).ok())
-      .collect();
-  let proxy_share_history =
-    sanitize_proxy_share_history(raw_share_history.clone(), now_ms());
+  let raw_share_history: Vec<ProxyShareHistoryEntry> = parse_list("proxyShareHistory")
+    .iter()
+    .filter_map(|i| serde_json::from_value::<ProxyShareHistoryEntry>(i.clone()).ok())
+    .collect();
+  let proxy_share_history = sanitize_proxy_share_history(raw_share_history.clone(), now_ms());
   if proxy_share_history != raw_share_history {
     dirty = true;
   }
@@ -2629,10 +2793,7 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
   if fs::read(path).is_ok_and(|existing| existing == bytes) {
     return Ok(());
   }
-  let tmp_name = format!(
-    ".accounts.json.tmp.{}",
-    Uuid::new_v4().simple()
-  );
+  let tmp_name = format!(".accounts.json.tmp.{}", Uuid::new_v4().simple());
   let tmp_path = path.with_file_name(tmp_name);
 
   {
@@ -2727,8 +2888,7 @@ mod tests {
   use super::{
     enforce_group_media_budget, fs, migrate_from_value, migrate_max_warm_desktop_views, now_ms,
     sanitize_group_media, sanitize_group_tombstones, save_store_atomic, AccountsStoreFile,
-    AppSettings, GroupChatRecord, GroupDeletionTombstone, GroupMediaAttachment, Uuid,
-    WebDavConfig,
+    AppSettings, GroupChatRecord, GroupDeletionTombstone, GroupMediaAttachment, Uuid, WebDavConfig,
   };
   use serde_json::json;
 
@@ -2767,8 +2927,14 @@ mod tests {
 
     let (store, _) = migrate_from_value(raw).expect("migrate should tolerate malformed proxyUrl");
     assert_eq!(store.accounts.len(), 4);
-    assert_eq!(store.accounts[0].proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
-    assert_eq!(store.accounts[1].proxy_url.as_deref(), Some("http://127.0.0.1:8888"));
+    assert_eq!(
+      store.accounts[0].proxy_url.as_deref(),
+      Some("http://127.0.0.1:7890")
+    );
+    assert_eq!(
+      store.accounts[1].proxy_url.as_deref(),
+      Some("http://127.0.0.1:8888")
+    );
     assert_eq!(store.accounts[2].proxy_url, None);
     assert_eq!(store.accounts[3].proxy_url, None);
     assert!(store.settings.minimize_to_tray);
@@ -2841,7 +3007,8 @@ mod tests {
       ]
     });
 
-    let (store, dirty) = migrate_from_value(raw).expect("legacy custom provider store should migrate cleanly");
+    let (store, dirty) =
+      migrate_from_value(raw).expect("legacy custom provider store should migrate cleanly");
     assert!(dirty);
     // 未知/custom 平台账号保留为休眠记录，不删除；lastCommitted 同样保留。
     assert_eq!(store.accounts.len(), 3);
@@ -2849,7 +3016,10 @@ mod tests {
     assert!(store.accounts[1].provider_id.is_dormant());
     assert!(store.accounts[2].provider_id.is_dormant());
     assert_eq!(
-      store.last_committed.as_ref().map(|k| k.provider_id.as_str()),
+      store
+        .last_committed
+        .as_ref()
+        .map(|k| k.provider_id.as_str()),
       Some("custom-abcd1234")
     );
     assert!(!store.settings.minimize_to_tray);
@@ -2909,7 +3079,10 @@ mod tests {
 
     let (store, _) = migrate_from_value(raw).expect("migrate cookie expiry should succeed");
     assert_eq!(store.accounts.len(), 3);
-    assert_eq!(store.accounts[0].cookie_expires_at_ms, Some(1_800_000_000_000));
+    assert_eq!(
+      store.accounts[0].cookie_expires_at_ms,
+      Some(1_800_000_000_000)
+    );
     assert!(!store.accounts[0].cookie_session_only);
     assert_eq!(store.accounts[1].cookie_expires_at_ms, None);
     assert!(store.accounts[1].cookie_session_only);
@@ -3090,7 +3263,10 @@ mod tests {
     assert_eq!(g.workflow_mode, GroupWorkflowMode::Review);
     assert_eq!(g.max_relay_hops, 3);
     assert_eq!(g.thread_bindings.len(), 1);
-    assert_eq!(g.thread_bindings[0].thread_url, "https://muse.ai/c/thread-123");
+    assert_eq!(
+      g.thread_bindings[0].thread_url,
+      "https://muse.ai/c/thread-123"
+    );
     assert_eq!(g.messages[0].stage_label.as_deref(), Some("交叉评审"));
     assert_eq!(g.messages[0].hop_depth, 1);
 
@@ -3098,7 +3274,10 @@ mod tests {
     let (roundtrip, dirty2) = migrate_from_value(reserialized).expect("roundtrip migrate");
     assert!(!dirty2);
     assert_eq!(roundtrip.external_agents, store.external_agents);
-    assert_eq!(roundtrip.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
+    assert_eq!(
+      roundtrip.group_chats[0].workflow_mode,
+      GroupWorkflowMode::Review
+    );
     assert_eq!(roundtrip.group_chats[0].thread_bindings, g.thread_bindings);
     assert!(!roundtrip.settings.auto_approve);
 
@@ -3107,7 +3286,8 @@ mod tests {
       "accounts": [],
       "settings": { "minimizeToTray": false, "autoApprove": true }
     });
-    let (migrated_auto, _) = migrate_from_value(with_auto).expect("migrate settings with autoApprove");
+    let (migrated_auto, _) =
+      migrate_from_value(with_auto).expect("migrate settings with autoApprove");
     assert!(!migrated_auto.settings.minimize_to_tray);
     assert!(migrated_auto.settings.auto_approve);
   }
@@ -3221,10 +3401,15 @@ mod tests {
     let reserialized = serde_json::to_value(&store).expect("serialize store");
     let (roundtrip, _) = migrate_from_value(reserialized).expect("roundtrip");
     assert_eq!(roundtrip.accounts[1].gemini_web_experiment, Some(true));
-    assert_eq!(roundtrip.accounts[1].gemini_web_experiment_updated_at_ms, 12345);
+    assert_eq!(
+      roundtrip.accounts[1].gemini_web_experiment_updated_at_ms,
+      12345
+    );
     // 未知字段经 preserved_extra 往返不丢。
     assert_eq!(
-      roundtrip.accounts[2].preserved_extra.get("futurePlatformField"),
+      roundtrip.accounts[2]
+        .preserved_extra
+        .get("futurePlatformField"),
       Some(&json!({"nested": [1, 2]}))
     );
   }
@@ -3298,6 +3483,62 @@ mod tests {
   }
 
   #[test]
+  fn group_media_mime_corrected_by_magic_bytes() {
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
+    let cleaned = sanitize_group_media(vec![
+      // octet-stream 的真 PNG：不再当 file，URL 头与 mime 一并纠正。
+      GroupMediaAttachment {
+        kind: "file".to_string(),
+        url: format!("data:application/octet-stream;base64,{}", b64(&png)),
+        mime_type: Some("application/octet-stream".to_string()),
+        name: Some("a.png".to_string()),
+      },
+      // 写死 image/png 的真 JPEG：以文件头为准。
+      GroupMediaAttachment {
+        kind: "image".to_string(),
+        url: format!("data:image/png;base64,{}", b64(&jpeg)),
+        mime_type: Some("image/png".to_string()),
+        name: None,
+      },
+      // 声明 png 实为 SVG：拒收，不把脚本当图存。
+      GroupMediaAttachment {
+        kind: "image".to_string(),
+        url: format!("data:image/png;base64,{}", b64(b"<svg xmlns=\"x\"/>")),
+        mime_type: Some("image/png".to_string()),
+        name: None,
+      },
+      // 远程链接 mime 是图片却标 file：按 mime 纠正 kind。
+      GroupMediaAttachment {
+        kind: "file".to_string(),
+        url: "https://example.com/pic".to_string(),
+        mime_type: Some("image/webp".to_string()),
+        name: None,
+      },
+      // 远程链接 mime 占位、名字是 .mov：按扩展名纠正。
+      GroupMediaAttachment {
+        kind: "file".to_string(),
+        url: "https://example.com/clip".to_string(),
+        mime_type: Some("application/octet-stream".to_string()),
+        name: Some("clip.mov".to_string()),
+      },
+    ]);
+    assert_eq!(cleaned.len(), 4);
+    assert_eq!(cleaned[0].kind, "image");
+    assert!(cleaned[0].url.starts_with("data:image/png;base64,"));
+    assert_eq!(cleaned[0].mime_type.as_deref(), Some("image/png"));
+    assert_eq!(cleaned[1].kind, "image");
+    assert!(cleaned[1].url.starts_with("data:image/jpeg;base64,"));
+    assert_eq!(cleaned[1].mime_type.as_deref(), Some("image/jpeg"));
+    assert_eq!(cleaned[2].kind, "image");
+    assert_eq!(cleaned[2].mime_type.as_deref(), Some("image/webp"));
+    assert_eq!(cleaned[3].kind, "video");
+    assert_eq!(cleaned[3].mime_type.as_deref(), Some("video/quicktime"));
+  }
+
+  #[test]
   fn group_media_caps_and_total_budget_evict_oldest_data_urls() {
     let data_url = |bytes: usize| format!("data:image/png;base64,{}", "A".repeat(bytes));
     let att = |url: String| GroupMediaAttachment {
@@ -3338,7 +3579,10 @@ mod tests {
     let mut groups = vec![group];
     assert!(enforce_group_media_budget(&mut groups));
     assert_eq!(groups[0].messages[0].media.len(), 1);
-    assert_eq!(groups[0].messages[0].media[0].url, "https://example.com/keep.png");
+    assert_eq!(
+      groups[0].messages[0].media[0].url,
+      "https://example.com/keep.png"
+    );
     assert_eq!(groups[0].messages[1].media.len(), 1);
     assert_eq!(groups[0].messages[2].media.len(), 1);
   }
@@ -3349,11 +3593,26 @@ mod tests {
     let day = 24 * 60 * 60 * 1000u64;
     let cleaned = sanitize_group_tombstones(
       vec![
-        GroupDeletionTombstone { id: "g1".to_string(), deleted_at_ms: now - day },
-        GroupDeletionTombstone { id: "g1".to_string(), deleted_at_ms: now - 2 * day },
-        GroupDeletionTombstone { id: "g-expired".to_string(), deleted_at_ms: now - 400 * day },
-        GroupDeletionTombstone { id: "g-future".to_string(), deleted_at_ms: now + 30 * day },
-        GroupDeletionTombstone { id: " ".to_string(), deleted_at_ms: now },
+        GroupDeletionTombstone {
+          id: "g1".to_string(),
+          deleted_at_ms: now - day,
+        },
+        GroupDeletionTombstone {
+          id: "g1".to_string(),
+          deleted_at_ms: now - 2 * day,
+        },
+        GroupDeletionTombstone {
+          id: "g-expired".to_string(),
+          deleted_at_ms: now - 400 * day,
+        },
+        GroupDeletionTombstone {
+          id: "g-future".to_string(),
+          deleted_at_ms: now + 30 * day,
+        },
+        GroupDeletionTombstone {
+          id: " ".to_string(),
+          deleted_at_ms: now,
+        },
       ],
       now,
     );
@@ -3410,7 +3669,10 @@ mod tests {
     let saved = serde_json::to_value(&store).expect("serialize");
     let (reloaded, _) = migrate_from_value(saved).expect("reload");
     assert!(!reloaded.group_chats[0].mutual_view_enabled);
-    assert_eq!(reloaded.group_chats[0].member_deliveries[0].message_ids, vec!["m1"]);
+    assert_eq!(
+      reloaded.group_chats[0].member_deliveries[0].message_ids,
+      vec!["m1"]
+    );
     assert!(reloaded.group_chats[0].messages[1].reply_quote.is_some());
   }
   #[test]
@@ -3470,14 +3732,25 @@ mod tests {
       now,
     );
     assert_eq!(cleaned.len(), 1);
-    assert_eq!(cleaned[0].blocked_until_ms, now + PROXY_PAIRING_BLOCK_TTL_MS);
+    assert_eq!(
+      cleaned[0].blocked_until_ms,
+      now + PROXY_PAIRING_BLOCK_TTL_MS
+    );
     // 条目级 LWW：新墓碑压旧避开，新避开压旧墓碑，旧包空集不清本地。
     let local = vec![entry(fp('a'), now + 1000, now - 2000, false)];
-    let merged = merge_proxy_pairing_blocks(local.clone(), vec![entry(fp('a'), 0, now - 1000, true)], now);
+    let merged = merge_proxy_pairing_blocks(
+      local.clone(),
+      vec![entry(fp('a'), 0, now - 1000, true)],
+      now,
+    );
     assert!(merged[0].manual_override);
-    let merged = merge_proxy_pairing_blocks(merged, vec![entry(fp('a'), now + 1000, now, false)], now);
+    let merged =
+      merge_proxy_pairing_blocks(merged, vec![entry(fp('a'), now + 1000, now, false)], now);
     assert!(!merged[0].manual_override);
-    assert_eq!(merge_proxy_pairing_blocks(local.clone(), Vec::new(), now).len(), 1);
+    assert_eq!(
+      merge_proxy_pairing_blocks(local.clone(), Vec::new(), now).len(),
+      1
+    );
     // 手工解析读回 + 旧数据无字段为空。
     let real_now = now_ms();
     let (store, _) = migrate_from_value(json!({

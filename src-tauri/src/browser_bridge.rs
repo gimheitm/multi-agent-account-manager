@@ -323,7 +323,10 @@ pub fn validate_extension_origin(origin: Option<&str>) -> bool {
   }
   let rest = lower.split_once("://").map(|(_, r)| r).unwrap_or("");
   let ext_id = rest.trim_end_matches('/');
-  !ext_id.is_empty() && ext_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+  !ext_id.is_empty()
+    && ext_id
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn is_http_or_https(raw: &str) -> bool {
@@ -443,8 +446,17 @@ pub fn assess_action_risk(action: &BrowserAction, snapshot: &PageSnapshot) -> Ri
           };
         }
         if *press_enter {
-          let combined = format!("{} {} {} {}", el.text, el.aria_label, el.placeholder, el.r#type).to_ascii_lowercase();
-          if combined.contains("submit") || combined.contains("pay") || combined.contains("delete") || combined.contains("提交") || combined.contains("确认") {
+          let combined = format!(
+            "{} {} {} {}",
+            el.text, el.aria_label, el.placeholder, el.r#type
+          )
+          .to_ascii_lowercase();
+          if combined.contains("submit")
+            || combined.contains("pay")
+            || combined.contains("delete")
+            || combined.contains("提交")
+            || combined.contains("确认")
+          {
             return RiskAssessment {
               requires_approval: true,
               action_label: label,
@@ -623,11 +635,19 @@ fn try_parse_action_json(candidate: &str) -> Option<BrowserAction> {
   let mut val = serde_json::from_str::<Value>(candidate).ok()?;
   let obj = val.as_object_mut()?;
   if !obj.contains_key("type") {
-    if let Some(act) = obj.get("action").and_then(|v| v.as_str()).map(ToString::to_string) {
+    if let Some(act) = obj
+      .get("action")
+      .and_then(|v| v.as_str())
+      .map(ToString::to_string)
+    {
       obj.insert("type".to_string(), Value::String(act));
     }
   }
-  if let Some(kind) = obj.get("type").and_then(|v| v.as_str()).map(to_snake_case_ascii) {
+  if let Some(kind) = obj
+    .get("type")
+    .and_then(|v| v.as_str())
+    .map(to_snake_case_ascii)
+  {
     obj.insert("type".to_string(), Value::String(kind));
   }
   serde_json::from_value::<BrowserAction>(val).ok()
@@ -673,7 +693,11 @@ pub fn parse_browser_action(text: &str) -> Option<(String, BrowserAction)> {
   None
 }
 
-fn format_snapshot_compact(snapshot: &PageSnapshot, include_elements: bool, max_text: usize) -> String {
+fn format_snapshot_compact(
+  snapshot: &PageSnapshot,
+  include_elements: bool,
+  max_text: usize,
+) -> String {
   let mut out = String::new();
   out.push_str(&format!(
     "页面标题: {}\nURL: {}\n",
@@ -758,7 +782,11 @@ fn build_chat_prompt(
   if !history.is_empty() {
     let mut h_buf = String::from("最近对话历史:\n");
     for item in history.iter().rev().take(6).rev() {
-      let who = if item.role == "user" { "用户" } else { "助手" };
+      let who = if item.role == "user" {
+        "用户"
+      } else {
+        "助手"
+      };
       let txt: String = item.content.chars().take(600).collect();
       h_buf.push_str(&format!("{who}: {txt}\n"));
     }
@@ -828,7 +856,10 @@ fn build_react_prompt(
   )
 }
 
-fn snapshot_to_attachments(snapshot: Option<&PageSnapshot>, allow_vision: bool) -> Vec<DirectUploadAttachment> {
+fn snapshot_to_attachments(
+  snapshot: Option<&PageSnapshot>,
+  allow_vision: bool,
+) -> Vec<DirectUploadAttachment> {
   if !allow_vision {
     return Vec::new();
   }
@@ -843,12 +874,21 @@ fn snapshot_to_attachments(snapshot: Option<&PageSnapshot>, allow_vision: bool) 
   else {
     return Vec::new();
   };
-  let mime = snap
-    .screenshot_mime
-    .as_deref()
-    .filter(|m| m.starts_with("image/"))
-    .unwrap_or("image/jpeg")
-    .to_string();
+  // 截图声明 MIME 可能缺失/写错：解头部按 magic bytes 纠正，
+  // 认不出才退回声明或 jpeg 兜底。
+  let mime = {
+    use base64::Engine as _;
+    let head_len = b64.len().min(136) / 4 * 4;
+    let head = base64::engine::general_purpose::STANDARD
+      .decode(&b64[..head_len])
+      .unwrap_or_default();
+    let resolved = crate::mime_sniff::resolve_mime(snap.screenshot_mime.as_deref(), &head);
+    if resolved.starts_with("image/") {
+      resolved
+    } else {
+      "image/jpeg".to_string()
+    }
+  };
   vec![DirectUploadAttachment {
     name: "browser-tab.jpg".to_string(),
     mime_type: mime,
@@ -864,7 +904,12 @@ pub fn bundled_extension_version() -> &'static str {
     .get_or_init(|| {
       serde_json::from_str::<Value>(include_str!("../../browser-extension/manifest.json"))
         .ok()
-        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::trim).map(ToString::to_string))
+        .and_then(|v| {
+          v.get("version")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .map(ToString::to_string)
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "0.2.5".to_string())
     })
@@ -880,7 +925,12 @@ pub fn ensure_bundled_extension_up_to_date(app_data_dir: &Path) {
   let disk_ver = std::fs::read_to_string(root.join("manifest.json"))
     .ok()
     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-    .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::trim).map(ToString::to_string));
+    .and_then(|v| {
+      v.get("version")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .map(ToString::to_string)
+    });
   if disk_ver.as_deref() != Some(target) {
     let _ = export_bundled_extension(app_data_dir);
   }
@@ -889,23 +939,61 @@ pub fn ensure_bundled_extension_up_to_date(app_data_dir: &Path) {
 pub fn export_bundled_extension(app_data_dir: &Path) -> Result<PathBuf, String> {
   let root = app_data_dir.join("browser-extension");
   let icons_dir = root.join("icons");
-  std::fs::create_dir_all(&icons_dir)
-    .map_err(|e| format!("创建扩展目录失败: {e}"))?;
+  std::fs::create_dir_all(&icons_dir).map_err(|e| format!("创建扩展目录失败: {e}"))?;
 
   let text_files: &[(&str, &[u8])] = &[
-    ("manifest.json", include_bytes!("../../browser-extension/manifest.json")),
-    ("_locales/zh_CN/messages.json", include_bytes!("../../browser-extension/_locales/zh_CN/messages.json")),
-    ("_locales/en/messages.json", include_bytes!("../../browser-extension/_locales/en/messages.json")),
-    ("background.js", include_bytes!("../../browser-extension/background.js")),
-    ("cdp_engine.js", include_bytes!("../../browser-extension/cdp_engine.js")),
-    ("takeover_overlay.js", include_bytes!("../../browser-extension/takeover_overlay.js")),
-    ("content_bridge.js", include_bytes!("../../browser-extension/content_bridge.js")),
-    ("sidepanel.html", include_bytes!("../../browser-extension/sidepanel.html")),
-    ("sidepanel.css", include_bytes!("../../browser-extension/sidepanel.css")),
-    ("sidepanel.js", include_bytes!("../../browser-extension/sidepanel.js")),
-    ("icons/32.png", include_bytes!("../../browser-extension/icons/32.png")),
-    ("icons/64.png", include_bytes!("../../browser-extension/icons/64.png")),
-    ("icons/128.png", include_bytes!("../../browser-extension/icons/128.png")),
+    (
+      "manifest.json",
+      include_bytes!("../../browser-extension/manifest.json"),
+    ),
+    (
+      "_locales/zh_CN/messages.json",
+      include_bytes!("../../browser-extension/_locales/zh_CN/messages.json"),
+    ),
+    (
+      "_locales/en/messages.json",
+      include_bytes!("../../browser-extension/_locales/en/messages.json"),
+    ),
+    (
+      "background.js",
+      include_bytes!("../../browser-extension/background.js"),
+    ),
+    (
+      "cdp_engine.js",
+      include_bytes!("../../browser-extension/cdp_engine.js"),
+    ),
+    (
+      "takeover_overlay.js",
+      include_bytes!("../../browser-extension/takeover_overlay.js"),
+    ),
+    (
+      "content_bridge.js",
+      include_bytes!("../../browser-extension/content_bridge.js"),
+    ),
+    (
+      "sidepanel.html",
+      include_bytes!("../../browser-extension/sidepanel.html"),
+    ),
+    (
+      "sidepanel.css",
+      include_bytes!("../../browser-extension/sidepanel.css"),
+    ),
+    (
+      "sidepanel.js",
+      include_bytes!("../../browser-extension/sidepanel.js"),
+    ),
+    (
+      "icons/32.png",
+      include_bytes!("../../browser-extension/icons/32.png"),
+    ),
+    (
+      "icons/64.png",
+      include_bytes!("../../browser-extension/icons/64.png"),
+    ),
+    (
+      "icons/128.png",
+      include_bytes!("../../browser-extension/icons/128.png"),
+    ),
   ];
 
   for (rel, bytes) in text_files {
@@ -1060,7 +1148,11 @@ impl BrowserBridgeRuntime {
       supported: true,
       enabled: cfg.enabled,
       running: self.running.load(Ordering::SeqCst),
-      port: if cfg.port >= 1024 { cfg.port } else { DEFAULT_BROWSER_BRIDGE_PORT },
+      port: if cfg.port >= 1024 {
+        cfg.port
+      } else {
+        DEFAULT_BROWSER_BRIDGE_PORT
+      },
       connected_clients,
       last_error,
       extension_dir,
@@ -1168,14 +1260,18 @@ impl BrowserBridgeRuntime {
     gen_id: u64,
   ) {
     let mut peek_buf = [0u8; 32];
-    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(3), stream.peek(&mut peek_buf)).await {
+    if let Ok(Ok(n)) =
+      tokio::time::timeout(Duration::from_secs(3), stream.peek(&mut peek_buf)).await
+    {
       let head = &peek_buf[..n];
       if head.starts_with(b"GET /health ") || head.starts_with(b"HEAD /health ") {
         let is_head = head.starts_with(b"HEAD ");
         let mut req_buf = [0u8; 4096];
         let mut total = 0usize;
         while total < req_buf.len() {
-          match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut req_buf[total..])).await {
+          match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut req_buf[total..]))
+            .await
+          {
             Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
             Ok(Ok(read_n)) => {
               total += read_n;
@@ -1241,7 +1337,11 @@ impl BrowserBridgeRuntime {
       _ => None,
     };
 
-    let expected_token = self.config.lock().map(|g| g.token.clone()).unwrap_or_default();
+    let expected_token = self
+      .config
+      .lock()
+      .map(|g| g.token.clone())
+      .unwrap_or_default();
     let authed = matches!(
       first_msg,
       Some(ClientIncomingMsg::Auth { ref token }) if !expected_token.is_empty() && constant_time_eq(token.trim(), expected_token.trim())
@@ -1659,7 +1759,9 @@ async fn wait_for_user_step_resume(
     res = u_rx => res.unwrap_or_default(),
   };
 
-  history_logs.push(format!("步骤{step}: {action_title} ({prompt_message})，用户已确认继续。{note}"));
+  history_logs.push(format!(
+    "步骤{step}: {action_title} ({prompt_message})，用户已确认继续。{note}"
+  ));
   let snap_res = tokio::select! {
     _ = &mut *cancel_rx => {
       cleanup_task_sync(session, task_id);
@@ -1762,7 +1864,10 @@ async fn run_universal_react_loop(
   let mut format_retries: u8 = 0;
 
   for step in 1..=max_steps {
-    if !matches!(cancel_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+    if !matches!(
+      cancel_rx.try_recv(),
+      Err(oneshot::error::TryRecvError::Empty)
+    ) {
       cleanup_task_sync(&session, &task_id);
       session.send_json(json!({
         "type": "task_error",
@@ -2060,7 +2165,10 @@ async fn run_universal_react_loop(
       }
     }
 
-    if !matches!(cancel_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+    if !matches!(
+      cancel_rx.try_recv(),
+      Err(oneshot::error::TryRecvError::Empty)
+    ) {
       cleanup_task_sync(&session, &task_id);
       session.send_json(json!({
         "type": "task_error",
@@ -2111,7 +2219,10 @@ async fn run_universal_react_loop(
           ));
         } else {
           let err_msg = act_res.error.unwrap_or_else(|| "执行失败".to_string());
-          history_logs.push(format!("步骤{step}: {} -> 失败: {err_msg}", risk.action_label));
+          history_logs.push(format!(
+            "步骤{step}: {} -> 失败: {err_msg}",
+            risk.action_label
+          ));
         }
       }
       Err(err) => {
@@ -2156,7 +2267,8 @@ mod tests {
 
   #[test]
   fn parse_browser_action_supports_fenced_and_raw_json() {
-    let fenced = "我先点击搜索框。\n```browser_action\n{\"type\":\"click\",\"elementId\":\"e3\"}\n```";
+    let fenced =
+      "我先点击搜索框。\n```browser_action\n{\"type\":\"click\",\"elementId\":\"e3\"}\n```";
     let (thought, act) = parse_browser_action(fenced).expect("should parse fenced");
     assert_eq!(thought, "我先点击搜索框。");
     assert_eq!(

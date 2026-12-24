@@ -6,7 +6,8 @@ use std::time::Duration;
 
 pub const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
-static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64, bool), reqwest::Client>>> = OnceLock::new();
+static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64, bool), reqwest::Client>>> =
+  OnceLock::new();
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -162,8 +163,8 @@ fn build_fresh_protocol_http_client_inner(
 
   if let Some(upstream) = proxy_url {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
-    let proxy = reqwest::Proxy::all(effective.as_str())
-      .map_err(|e| format!("构造协议代理失败: {e}"))?;
+    let proxy =
+      reqwest::Proxy::all(effective.as_str()).map_err(|e| format!("构造协议代理失败: {e}"))?;
     builder = builder.proxy(proxy);
   }
 
@@ -245,16 +246,37 @@ pub fn extract_markdown_media(text: &str) -> Vec<GroupMediaAttachment> {
             && seen.insert(url.to_string())
           {
             let lower = url.to_ascii_lowercase();
-            let kind = if lower.contains(".mp4") || lower.contains(".webm") || lower.contains(".mov") {
+            // data URL 自带 MIME 时以它定 kind/mime_type（octet-stream
+            // 的 data URL 交给 sanitize_group_media 按文件头纠正）；
+            // 远程链接只能看扩展名，markdown 图片语法默认按图。
+            let data_mime = lower
+              .strip_prefix("data:")
+              .and_then(|rest| rest.split([';', ',']).next())
+              .and_then(|m| crate::mime_sniff::normalize_declared_mime(Some(m)));
+            let kind = if let Some(mime) = &data_mime {
+              crate::mime_sniff::media_kind_for_mime(mime)
+            } else if [".mp4", ".webm", ".mov", ".m4v"]
+              .iter()
+              .any(|ext| lower.contains(ext))
+            {
               "video"
+            } else if [".m4a", ".mp3", ".wav", ".flac"]
+              .iter()
+              .any(|ext| lower.contains(ext))
+            {
+              "file"
             } else {
               "image"
             };
             out.push(GroupMediaAttachment {
               kind: kind.to_string(),
               url: url.to_string(),
-              mime_type: None,
-              name: if alt.is_empty() { None } else { Some(alt.to_string()) },
+              mime_type: data_mime,
+              name: if alt.is_empty() {
+                None
+              } else {
+                Some(alt.to_string())
+              },
             });
           }
           i = url_start + close_paren + 1;
@@ -287,8 +309,7 @@ pub async fn fetch_media_as_data_url(
     .get(reqwest::header::CONTENT_TYPE)
     .and_then(|v| v.to_str().ok())
     .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
-    .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| fallback_mime.to_string());
+    .filter(|s| !s.is_empty());
   if let Some(len) = resp.content_length() {
     if len as usize > max_bytes {
       return None;
@@ -298,8 +319,17 @@ pub async fn fetch_media_as_data_url(
   if bytes.is_empty() || bytes.len() > max_bytes {
     return None;
   }
+  // Content-Type 缺失/octet-stream/与文件头明显不符时以 magic
+  // bytes 为准——调用方写死的 fallback（历史上是 image/png）
+  // 只在文件头也认不出时才兜底，不再把真 JPEG 标成 png。
+  let resolved = crate::mime_sniff::resolve_mime(content_type.as_deref(), &bytes);
+  let mime = if resolved == "application/octet-stream" {
+    crate::mime_sniff::normalize_declared_mime(Some(fallback_mime)).unwrap_or(resolved)
+  } else {
+    resolved
+  };
   let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-  Some(format!("data:{content_type};base64,{b64}"))
+  Some(format!("data:{mime};base64,{b64}"))
 }
 
 pub fn is_safe_public_url(raw: &str, require_https: bool) -> bool {

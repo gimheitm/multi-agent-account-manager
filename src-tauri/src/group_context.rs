@@ -17,8 +17,8 @@
 //!   已发送待确认都不记，宁可下一轮重复一小段，也不漏。
 
 use crate::storage::{
-  AccountKey, GroupChatMessage, GroupChatRecord, GroupMemberDelivery, GroupReplyQuote,
-  GroupReplyStatus,
+  AccountKey, GroupChatMessage, GroupChatRecord, GroupMediaLabel, GroupMemberDelivery,
+  GroupReplyQuote, GroupReplyStatus,
 };
 use std::collections::HashSet;
 
@@ -98,10 +98,11 @@ pub fn select_history(
   }
   let candidates: Vec<String> = messages
     .iter()
-    .filter(|m| m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
     .filter(|m| {
-      m.role == "user" || include_own || m.sender.as_ref() != Some(member)
+      m.status == GroupReplyStatus::Done
+        && (!m.content.trim().is_empty() || !media_labels_for_message(m).is_empty())
     })
+    .filter(|m| m.role == "user" || include_own || m.sender.as_ref() != Some(member))
     .filter(|m| delivered.is_none_or(|set| !set.contains(&m.id)))
     .map(|m| m.id.clone())
     .collect();
@@ -128,7 +129,7 @@ pub fn latest_reply_of<'a>(
     m.role != "user"
       && m.sender.as_ref() == Some(member)
       && m.status == GroupReplyStatus::Done
-      && !m.content.trim().is_empty()
+      && (!m.content.trim().is_empty() || !media_labels_for_message(m).is_empty())
   })
 }
 
@@ -171,11 +172,7 @@ pub fn prune_member_deliveries(group: &mut GroupChatRecord) {
 /// 把一批 id 记入成员的投递集合并修剪；返回是否真有变化。
 /// 只许在回合成功后调用（语义见模块头）。不在记录里的 id
 /// （如本轮被 120 条上限挤掉的）会被修剪掉，不会留悬空条目。
-pub fn record_delivery(
-  group: &mut GroupChatRecord,
-  member: &AccountKey,
-  ids: &[String],
-) -> bool {
+pub fn record_delivery(group: &mut GroupChatRecord, member: &AccountKey, ids: &[String]) -> bool {
   if !has_persistent_delivery(member) || ids.is_empty() {
     return false;
   }
@@ -199,10 +196,7 @@ pub fn record_delivery(
 /// 120 条）与成员名单定版之后调用，修剪才有正确口径。并集只会
 /// 让成员「少看重复的」，不会漏：被记入集合的都确实成功送达过
 /// 同一个服务端会话。
-pub fn union_member_deliveries(
-  group: &mut GroupChatRecord,
-  incoming: Vec<GroupMemberDelivery>,
-) {
+pub fn union_member_deliveries(group: &mut GroupChatRecord, incoming: Vec<GroupMemberDelivery>) {
   for delivery in incoming {
     match group
       .member_deliveries
@@ -216,8 +210,106 @@ pub fn union_member_deliveries(
   prune_member_deliveries(group);
 }
 
+/// 清洗媒体标注：kind 白名单、mime 归一化（octet-stream 这类
+/// 占位丢弃）、名字按附件名清洗、条数与单消息媒体上限对齐。
+/// 标注结构没有 url 字段，这里也不从任何地方补 url。
+pub fn sanitize_media_labels(labels: Vec<GroupMediaLabel>) -> Vec<GroupMediaLabel> {
+  labels
+    .into_iter()
+    .filter_map(|label| {
+      let kind = label.kind.trim().to_ascii_lowercase();
+      if !matches!(kind.as_str(), "image" | "video" | "file") {
+        return None;
+      }
+      Some(GroupMediaLabel {
+        kind,
+        mime_type: crate::mime_sniff::normalize_declared_mime(label.mime_type.as_deref())
+          .filter(|m| m != "application/octet-stream"),
+        name: label
+          .name
+          .map(|n| crate::group_attachments::sanitize_attachment_name(&n))
+          .filter(|n| n != "attachment"),
+      })
+    })
+    .take(crate::storage::MAX_GROUP_MEDIA_ITEMS_PER_MESSAGE)
+    .collect()
+}
+
+/// 一条消息的媒体标注（只取 kind/mime/名字，绝不带 media.url）。
+/// 纯图/视频回复正文为空时，引用与互看靠它成立。
+pub fn media_labels_for_message(msg: &GroupChatMessage) -> Vec<GroupMediaLabel> {
+  sanitize_media_labels(
+    msg
+      .media
+      .iter()
+      .map(|att| GroupMediaLabel {
+        kind: att.kind.clone(),
+        mime_type: att.mime_type.clone(),
+        name: att.name.clone(),
+      })
+      .collect(),
+  )
+}
+
+/// 消息是否可引用/可进互看：有正文，或有媒体标注（纯媒体回复）。
+pub fn has_quotable_content(msg: &GroupChatMessage) -> bool {
+  !msg.content.trim().is_empty() || !media_labels_for_message(msg).is_empty()
+}
+
+/// 标注摘要：「图片×2、视频×1（clip.mov）」。只数个数与名字，
+/// 不含 url、不含 data URL 片段。
+pub fn media_labels_summary(labels: &[GroupMediaLabel]) -> String {
+  let mut parts: Vec<String> = Vec::new();
+  for (kind, word) in [("image", "图片"), ("video", "视频"), ("file", "文件")] {
+    let items: Vec<&GroupMediaLabel> = labels.iter().filter(|l| l.kind == kind).collect();
+    if items.is_empty() {
+      continue;
+    }
+    let names: Vec<String> = items
+      .iter()
+      .filter_map(|l| l.name.clone())
+      .map(|n| format!("「{n}」"))
+      .collect();
+    if names.is_empty() {
+      parts.push(format!("{word}×{}", items.len()));
+    } else {
+      parts.push(format!("{word}×{}（{}）", items.len(), names.join("、")));
+    }
+  }
+  parts.join("、")
+}
+
+/// 互看标注文案。明说只有标注、没看到本体；并写清投递语义：
+/// 纯媒体消息进互看后会记入 delivered 集合，之后不会再补投
+/// 媒体本体——成员不能指望「下一轮再看图」，需要内容时应直说。
+/// 调用方（提示词拼装）把返回值附在该条摘录后；正文为空时
+/// 它就是该条的全部内容，不能因正文空把整条丢掉却仍记投递。
+pub fn mutual_media_annotation(msg: &GroupChatMessage) -> Option<String> {
+  let labels = media_labels_for_message(msg);
+  if labels.is_empty() {
+    return None;
+  }
+  Some(format!(
+    "（附有{}；这里只有媒体标注，你没有看到图片/视频本体，不要假装看过其内容。这条一旦记为已投递，之后不会再补投媒体本体；需要媒体内容时请直接说明。）",
+    media_labels_summary(&labels)
+  ))
+}
+
+/// 引用标注文案：引用只带标注、不带本体，明说没看到。
+pub fn quote_media_annotation(quote: &GroupReplyQuote) -> Option<String> {
+  let labels = sanitize_media_labels(quote.media_labels.clone());
+  if labels.is_empty() {
+    return None;
+  }
+  Some(format!(
+    "（被引用的消息附有{}；引用只带媒体标注、未附上本体，你没有看到图片/视频内容，不要假装看过。）",
+    media_labels_summary(&labels)
+  ))
+}
+
 /// 发送当下给被引消息留快照。正文先裁到引用预算再落盘，
-/// 同步包不会因为引用长回复而膨胀。
+/// 同步包不会因为引用长回复而膨胀。纯媒体回复正文为空，
+/// 快照靠 media_labels 成立（只标注，永不带 media.url）。
 pub fn make_reply_quote(msg: &GroupChatMessage) -> GroupReplyQuote {
   GroupReplyQuote {
     sender: msg.sender.clone(),
@@ -235,14 +327,17 @@ pub fn make_reply_quote(msg: &GroupChatMessage) -> GroupReplyQuote {
       .take(crate::group_attachments::MAX_GROUP_USER_ATTACHMENTS)
       .map(|a| crate::group_attachments::sanitize_attachment_name(&a.name))
       .collect(),
+    media_labels: media_labels_for_message(msg),
   }
 }
 
 /// 加载/导入时清洗引用快照：外来数据不能塞超长正文或怪角色。
-/// 正文为空的快照没有意义，整条丢弃（reply_to_id 由调用方一并清）。
+/// 正文与媒体标注都为空的快照没有意义，整条丢弃（reply_to_id
+/// 由调用方一并清）；正文空但有标注是纯媒体引用，必须保留。
 pub fn sanitize_reply_quote(quote: GroupReplyQuote) -> Option<GroupReplyQuote> {
   let text = truncate_head_tail(quote.text.trim(), QUOTE_CHAR_LIMIT);
-  if text.is_empty() {
+  let media_labels = sanitize_media_labels(quote.media_labels);
+  if text.is_empty() && media_labels.is_empty() {
     return None;
   }
   Some(GroupReplyQuote {
@@ -260,6 +355,7 @@ pub fn sanitize_reply_quote(quote: GroupReplyQuote) -> Option<GroupReplyQuote> {
       .take(crate::group_attachments::MAX_GROUP_USER_ATTACHMENTS)
       .map(|n| crate::group_attachments::sanitize_attachment_name(n))
       .collect(),
+    media_labels,
   })
 }
 
@@ -439,6 +535,7 @@ mod tests {
       role: "system".to_string(),
       text: "x".repeat(9000),
       attachment_names: vec!["../秘密.xlsx".to_string()],
+      media_labels: Vec::new(),
     };
     let clean = sanitize_reply_quote(dirty).unwrap();
     assert_eq!(clean.text.chars().count(), QUOTE_CHAR_LIMIT);
@@ -451,7 +548,67 @@ mod tests {
       role: "user".to_string(),
       text: "   ".to_string(),
       attachment_names: Vec::new(),
+      media_labels: Vec::new(),
     })
     .is_none());
+  }
+
+  #[test]
+  fn pure_media_reply_quotable_and_in_mutual_history() {
+    use crate::storage::GroupMediaAttachment;
+    let me = key(ProviderId::muse(), "me");
+    let other = key(ProviderId::hark(), "other");
+    let mut pure = msg("pure", "assistant", Some(other.clone()), "  ");
+    pure.media = vec![
+      GroupMediaAttachment {
+        kind: "image".to_string(),
+        url: "data:image/png;base64,SECRETBYTES".to_string(),
+        mime_type: Some("image/png".to_string()),
+        name: Some("图.png".to_string()),
+      },
+      GroupMediaAttachment {
+        kind: "video".to_string(),
+        url: "https://example.com/signed/clip.mp4?token=SECRET".to_string(),
+        mime_type: Some("video/mp4".to_string()),
+        name: None,
+      },
+    ];
+
+    // 可引用：快照正文空、标注在，且序列化里绝无 media.url。
+    assert!(has_quotable_content(&pure));
+    let quote = make_reply_quote(&pure);
+    assert!(quote.text.is_empty());
+    assert_eq!(quote.media_labels.len(), 2);
+    let serialized = serde_json::to_string(&quote).unwrap();
+    assert!(!serialized.contains("SECRET"), "{serialized}");
+    assert!(!serialized.contains("data:image"), "{serialized}");
+    // 旧版 JSON 无 mediaLabels 字段：serde default 兼容。
+    let legacy: GroupReplyQuote = serde_json::from_str(
+      r#"{"senderName":"成员","role":"assistant","text":"答","attachmentNames":[]}"#,
+    )
+    .unwrap();
+    assert!(legacy.media_labels.is_empty());
+
+    // sanitize：正文空但有标注不丢弃；标注文案明说没看到本体。
+    let clean = sanitize_reply_quote(quote.clone()).unwrap();
+    assert_eq!(clean.media_labels.len(), 2);
+    let quote_note = quote_media_annotation(&clean).unwrap();
+    assert!(quote_note.contains("图片×1") && quote_note.contains("视频×1"));
+    assert!(quote_note.contains("没有看到"));
+    assert!(!quote_note.contains("SECRET"));
+
+    // 互看选择与点名摘录都收纯媒体；互看文案写清 delivered
+    // 后不补投本体。
+    let messages = vec![pure.clone()];
+    let sel = select_history(&messages, &me, Some(&HashSet::new()), false, 6);
+    assert_eq!(sel.selected_ids, vec!["pure"]);
+    assert_eq!(
+      latest_reply_of(&messages, &other).map(|m| m.id.as_str()),
+      Some("pure")
+    );
+    let mutual_note = mutual_media_annotation(&pure).unwrap();
+    assert!(mutual_note.contains("没有看到图片/视频本体"));
+    assert!(mutual_note.contains("已投递") && mutual_note.contains("不会再补投"));
+    assert!(!mutual_note.contains("SECRET"));
   }
 }

@@ -75,11 +75,17 @@ pub fn sanitize_attachment_name(raw: &str) -> String {
 /// MIME 只认 `token/token`（参数段丢弃）；认不出来一律
 /// application/octet-stream，不让外来数据把怪字符串塞进协议请求头。
 pub fn sanitize_mime_type(raw: &str) -> String {
-  let main = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+  let main = raw
+    .split(';')
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
   let valid_token = |t: &str| {
     !t.is_empty()
       && t.len() <= 64
-      && t.chars()
+      && t
+        .chars()
         .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-".contains(c))
   };
   match main.split_once('/') {
@@ -99,9 +105,7 @@ pub fn canonical_attachment_id(raw: &str) -> Option<String> {
 /// 清洗一条消息的附件元数据：最多 3 个、id 合法且不重复、大小在
 /// 单文件上限内。落盘加载与同步导入共用；注意这与媒体清洗是两条
 /// 独立字段，data URL 体积预算永远剔不到附件元数据头上。
-pub fn sanitize_group_user_attachments(
-  list: Vec<GroupUserAttachment>,
-) -> Vec<GroupUserAttachment> {
+pub fn sanitize_group_user_attachments(list: Vec<GroupUserAttachment>) -> Vec<GroupUserAttachment> {
   let mut out: Vec<GroupUserAttachment> = Vec::new();
   for att in list {
     if out.len() >= MAX_GROUP_USER_ATTACHMENTS {
@@ -167,7 +171,10 @@ pub fn union_attachment_metadata(
       }
     }
   }
-  by_id.into_values().take(MAX_GROUP_USER_ATTACHMENTS).collect()
+  by_id
+    .into_values()
+    .take(MAX_GROUP_USER_ATTACHMENTS)
+    .collect()
 }
 
 /// 校验并解码前端上传：个数/单文件大小后端重新量（不信前端报的
@@ -183,7 +190,7 @@ pub fn prepare_uploads(
   let mut out = Vec::with_capacity(uploads.len());
   for upload in uploads {
     let name = sanitize_attachment_name(&upload.name);
-    let mime_type = sanitize_mime_type(&upload.mime_type);
+    let declared_mime = sanitize_mime_type(&upload.mime_type);
     let encoded = upload.data_base64.trim();
     if encoded.len() > max_b64_len {
       return Err(format!("文件「{name}」超过 8MB 限制"));
@@ -194,6 +201,9 @@ pub fn prepare_uploads(
     if bytes.len() as u64 > MAX_GROUP_USER_ATTACHMENT_BYTES {
       return Err(format!("文件「{name}」超过 8MB 限制"));
     }
+    // 前端 file.type 缺失/octet-stream/明显不符时以文件头为准：
+    // octet-stream 的真图片不再当普通 file 存元数据。
+    let mime_type = crate::mime_sniff::resolve_mime(Some(&declared_mime), &bytes);
     let thumbnail = upload
       .thumbnail_base64
       .as_deref()
@@ -240,7 +250,9 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     file
       .write_all(bytes)
       .map_err(|e| format!("写入附件缓存失败: {e}"))?;
-    file.sync_all().map_err(|e| format!("写入附件缓存失败: {e}"))?;
+    file
+      .sync_all()
+      .map_err(|e| format!("写入附件缓存失败: {e}"))?;
     drop(file);
     fs::rename(&tmp, dest).map_err(|e| format!("写入附件缓存失败: {e}"))
   })();
@@ -309,7 +321,9 @@ pub fn load_upload_attachments(
     }
     let mut direct = DirectUploadAttachment {
       name: att.name.clone(),
-      mime_type: att.mime_type.clone(),
+      // 旧记录可能把图片存成 octet-stream；读回本体时按文件头
+      // 纠正，协议成员拿到的是真 MIME（内联图片判定才成立）。
+      mime_type: crate::mime_sniff::resolve_mime(Some(&att.mime_type), &bytes),
       data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
       size: bytes.len(),
       extracted_text: None,
@@ -330,7 +344,9 @@ pub fn load_upload_attachments(
 
 pub fn read_thumbnail_data_url(dir: &Path, id: &str) -> Option<String> {
   let bytes = fs::read(thumb_path(dir, id)?).ok()?;
-  if bytes.is_empty() || bytes.len() > MAX_THUMBNAIL_BYTES || !bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+  if bytes.is_empty()
+    || bytes.len() > MAX_THUMBNAIL_BYTES
+    || !bytes.starts_with(&[0xFF, 0xD8, 0xFF])
   {
     return None;
   }
@@ -434,7 +450,10 @@ pub fn maintain_cache(
     }
     if name.starts_with(".upload-") && name.ends_with(".tmp") {
       let _ = fs::remove_file(entry.path());
-    } else if let Some(id) = name.strip_suffix(THUMB_SUFFIX).and_then(canonical_attachment_id) {
+    } else if let Some(id) = name
+      .strip_suffix(THUMB_SUFFIX)
+      .and_then(canonical_attachment_id)
+    {
       if name == format!("{id}{THUMB_SUFFIX}") {
         thumbs.insert(id, meta.len());
       }
@@ -512,14 +531,23 @@ mod tests {
   #[test]
   fn sanitize_names_mime_ids_and_caps() {
     assert_eq!(sanitize_attachment_name("../../etc/passwd"), "passwd");
-    assert_eq!(sanitize_attachment_name("C:\\Users\\x\\报告.xlsx"), "报告.xlsx");
+    assert_eq!(
+      sanitize_attachment_name("C:\\Users\\x\\报告.xlsx"),
+      "报告.xlsx"
+    );
     assert_eq!(sanitize_attachment_name(".."), "attachment");
     assert_eq!(sanitize_attachment_name("a\u{0}b\n.txt"), "ab.txt");
-    assert_eq!(sanitize_attachment_name(&"长".repeat(300)).chars().count(), 120);
+    assert_eq!(
+      sanitize_attachment_name(&"长".repeat(300)).chars().count(),
+      120
+    );
 
     assert_eq!(sanitize_mime_type("Image/PNG; charset=x"), "image/png");
     assert_eq!(sanitize_mime_type("not a mime"), "application/octet-stream");
-    assert_eq!(sanitize_mime_type("text/plain\r\nX-Evil: 1"), "application/octet-stream");
+    assert_eq!(
+      sanitize_mime_type("text/plain\r\nX-Evil: 1"),
+      "application/octet-stream"
+    );
 
     // 路径穿越 id 进不来；大小写 UUID 收敛；重复/超限/超个数都剔。
     assert!(canonical_attachment_id("../accounts.json").is_none());
@@ -553,6 +581,18 @@ mod tests {
     assert_eq!(ok[0].metadata.name, "图.png");
     assert_eq!(ok[0].metadata.size, 9);
     assert!(ok[0].thumbnail.is_some());
+
+    // octet-stream / 写错声明的真图片按文件头纠正，不当 file 存。
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2];
+    let corrected = prepare_uploads(vec![GroupUploadAttachment {
+      name: "x.bin".to_string(),
+      mime_type: "application/octet-stream".to_string(),
+      data_base64: b64(&png),
+      size: 10,
+      thumbnail_base64: None,
+    }])
+    .unwrap();
+    assert_eq!(corrected[0].metadata.mime_type, "image/png");
     assert!(canonical_attachment_id(&ok[0].metadata.id).is_some());
 
     // 坏缩略图只丢缩略图；坏本体/超个数整轮报错。
@@ -603,7 +643,10 @@ mod tests {
     // 互不包含（损坏数据）两边算出同一份。
     let x = vec![att(ID1, "a.txt", 10), att(ID3, "c.txt", 30)];
     let y = vec![att(ID2, "b.txt", 20), att(ID3, "c.txt", 30)];
-    assert_eq!(union_attachment_metadata(&x, &y), union_attachment_metadata(&y, &x));
+    assert_eq!(
+      union_attachment_metadata(&x, &y),
+      union_attachment_metadata(&y, &x)
+    );
     assert_eq!(union_attachment_metadata(&x, &y).len(), 3);
   }
 
@@ -628,7 +671,10 @@ mod tests {
     // 体积超限同理；受保护的哪怕最旧也不删。
     let mut old_protected = entries.clone();
     old_protected[3].referenced_at_ms = Some(1);
-    assert_eq!(plan_cache_eviction(&old_protected, 400, 250), vec![ID1, ID2]);
+    assert_eq!(
+      plan_cache_eviction(&old_protected, 400, 250),
+      vec![ID1, ID2]
+    );
   }
 
   #[test]

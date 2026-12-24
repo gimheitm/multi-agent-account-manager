@@ -448,6 +448,117 @@ pub async fn fetch_account_status(
   })
 }
 
+fn hark_approval_str_field<'a>(
+  obj: &'a serde_json::Map<String, Value>,
+  keys: &[&str],
+) -> Option<&'a str> {
+  keys
+    .iter()
+    .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+}
+
+fn is_negative_hark_choice(text: &str) -> bool {
+  let low = text.to_ascii_lowercase();
+  low.contains("deny")
+    || low.contains("reject")
+    || low.contains("decline")
+    || low.contains("block")
+    || low.contains("cancel")
+    || low.contains("never")
+    || text.contains("拒绝")
+    || text.contains("不允许")
+    || text.contains("不批准")
+    || text.contains("禁止")
+    || text.contains("取消")
+}
+
+/// display_hint 成套收集（上游 v0.9.12）：displayHint 之外带上
+/// tool_name/action_type/approval_type 等标识（请求对象与外层
+/// dispatch 对象都看），高危词表才能命中只出现在类型/工具名里
+/// 的 credential/vault/envelope/checkout 类操作。cardFill 本身
+/// 就是填卡/填充信封，显式标注 fill_envelope。
+fn hark_approval_hint(
+  req_obj: &serde_json::Map<String, Value>,
+  parent: &serde_json::Map<String, Value>,
+) -> Option<String> {
+  let mut parts: Vec<String> = Vec::new();
+  let mut push = |val: Option<&str>| {
+    if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
+      if !parts.iter().any(|p| p == v) {
+        parts.push(v.to_string());
+      }
+    }
+  };
+  for obj in [req_obj, parent] {
+    for key in [
+      "displayHint",
+      "display_hint",
+      "approvalType",
+      "approval_type",
+      "toolName",
+      "tool_name",
+      "actionType",
+      "action_type",
+    ] {
+      push(obj.get(key).and_then(|v| v.as_str()));
+    }
+  }
+  // type/kind 只认请求对象自身的，避免把外层帧类型误当操作类型。
+  for key in ["type", "kind"] {
+    push(req_obj.get(key).and_then(|v| v.as_str()));
+  }
+  if req_obj.get("cardFill").is_some() || req_obj.get("card_fill").is_some() {
+    push(Some("card_fill"));
+    push(Some("fill_envelope"));
+  }
+  if parts.is_empty() {
+    None
+  } else {
+    Some(parts.join(" "))
+  }
+}
+
+/// 单个 choice 条目解析（上游 v0.9.12 放宽）：字符串即 label+decision
+/// 原样回传；对象则 decision 值认 value/decision/id/kind/type/
+/// action/name/key，文案认 label/text/title。解析不出返回 None。
+fn parse_hark_choice(ch: &Value) -> Option<DirectApprovalOption> {
+  if ch.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+    return None;
+  }
+  if let Some(s) = ch.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    return Some(DirectApprovalOption {
+      label: s.to_string(),
+      decision: s.to_string(),
+      destructive: is_negative_hark_choice(s),
+    });
+  }
+  let decision = [
+    "value", "decision", "id", "kind", "type", "action", "name", "key",
+  ]
+  .iter()
+  .find_map(|k| ch.get(k).and_then(|v| v.as_str()))
+  .map(str::trim)
+  .filter(|s| !s.is_empty())?;
+  let label = ["label", "text", "title", "displayLabel", "display_label"]
+    .iter()
+    .find_map(|k| ch.get(k).and_then(|v| v.as_str()))
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .unwrap_or(decision);
+  let destructive = is_negative_hark_choice(decision)
+    || is_negative_hark_choice(label)
+    || ["destructive", "is_destructive", "isDestructive", "dangerous"]
+      .iter()
+      .any(|k| ch.get(k).and_then(|v| v.as_bool()) == Some(true));
+  Some(DirectApprovalOption {
+    label: label.to_string(),
+    decision: decision.to_string(),
+    destructive,
+  })
+}
+
 fn extract_hark_pending_approval_inner(
   val: &Value,
   cid: &str,
@@ -501,80 +612,66 @@ fn extract_hark_pending_approval_inner(
                   .filter(|s| !s.is_empty())
               })
               .map(ToString::to_string);
-            let display_hint = req_obj
-              .get("displayHint")
-              .and_then(|v| v.as_str())
-              .map(str::trim)
-              .filter(|s| !s.is_empty())
-              .map(ToString::to_string);
-            let summary = req_obj
-              .get("prompt")
-              .or_else(|| req_obj.get("title"))
-              .or_else(|| req_obj.get("description"))
-              .and_then(|v| v.as_str())
-              .map(str::trim)
-              .filter(|s| !s.is_empty())
-              .unwrap_or("Hark 请求授权确认")
-              .to_string();
+            let display_hint = hark_approval_hint(req_obj, map);
+            let summary = hark_approval_str_field(
+              req_obj,
+              &["prompt", "title", "summary", "description", "message"],
+            )
+            .unwrap_or("Hark 请求授权确认")
+            .to_string();
 
-            let mut options = Vec::new();
-            if let Some(choices) = req_obj.get("choices").and_then(|v| v.as_array()) {
+            // 选项容器多别名，取第一个能解析出选项的；cardFill
+            // 候选是真实解析到的填充选项。都解析不到就保持空——
+            // 绝不伪造 approve/deny，空选项前端提示切回网页端、
+            // 自动审批跳过。
+            let mut options: Vec<DirectApprovalOption> = Vec::new();
+            for key in ["choices", "options", "decisionOptions", "decision_options"] {
+              let Some(choices) = req_obj.get(key).and_then(|v| v.as_array()) else {
+                continue;
+              };
+              let mut parsed: Vec<DirectApprovalOption> = Vec::new();
               for ch in choices {
-                if let Some(s) = ch.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                  let low = s.to_ascii_lowercase();
-                  let destructive = low.contains("deny")
-                    || low.contains("reject")
-                    || low.contains("decline")
-                    || low.contains("block")
-                    || low.contains("cancel")
-                    || low.contains("never")
-                    || s.contains("拒绝")
-                    || s.contains("不允许")
-                    || s.contains("不批准")
-                    || s.contains("禁止")
-                    || s.contains("取消");
-                  options.push(DirectApprovalOption {
-                    label: s.to_string(),
-                    decision: s.to_string(),
-                    destructive,
-                  });
+                if let Some(opt) = parse_hark_choice(ch) {
+                  if !parsed.iter().any(|o| o.decision == opt.decision) {
+                    parsed.push(opt);
+                  }
                 }
               }
-            } else if let Some(cand_arr) = req_obj
-              .get("cardFill")
-              .and_then(|c| c.get("candidates"))
-              .and_then(|v| v.as_array())
-            {
-              if let Some(first_id) = cand_arr
-                .first()
-                .and_then(|c| c.get("secretId"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-              {
-                options.push(DirectApprovalOption {
-                  label: "允许填充".to_string(),
-                  decision: serde_json::json!({ "approved": true, "secretId": first_id }).to_string(),
-                  destructive: false,
-                });
-                options.push(DirectApprovalOption {
-                  label: "拒绝".to_string(),
-                  decision: serde_json::json!({ "approved": false }).to_string(),
-                  destructive: true,
-                });
+              if !parsed.is_empty() {
+                options = parsed;
+                break;
               }
             }
             if options.is_empty() {
-              options.push(DirectApprovalOption {
-                label: "允许".to_string(),
-                decision: "approve".to_string(),
-                destructive: false,
-              });
-              options.push(DirectApprovalOption {
-                label: "拒绝".to_string(),
-                decision: "deny".to_string(),
-                destructive: true,
-              });
+              if let Some(cand_arr) = req_obj
+                .get("cardFill")
+                .or_else(|| req_obj.get("card_fill"))
+                .and_then(|c| c.get("candidates"))
+                .and_then(|v| v.as_array())
+              {
+                if let Some(first_id) = cand_arr
+                  .first()
+                  .and_then(|c| {
+                    c.get("secretId")
+                      .or_else(|| c.get("secret_id"))
+                      .or_else(|| c.get("id"))
+                  })
+                  .and_then(|v| v.as_str())
+                  .map(str::trim)
+                  .filter(|s| !s.is_empty())
+                {
+                  options.push(DirectApprovalOption {
+                    label: "允许填充".to_string(),
+                    decision: serde_json::json!({ "approved": true, "secretId": first_id }).to_string(),
+                    destructive: false,
+                  });
+                  options.push(DirectApprovalOption {
+                    label: "拒绝".to_string(),
+                    decision: serde_json::json!({ "approved": false }).to_string(),
+                    destructive: true,
+                  });
+                }
+              }
             }
 
             return Some(DirectApprovalRequest {
@@ -2624,6 +2721,44 @@ mod tests {
       Some(HarkPollDecision::NeedsApproval(ref partial, ref req))
         if partial == "第一段结论" && req.approval_id == "req-1"
     ));
+  }
+
+  #[test]
+  fn hark_approval_options_never_fabricated_and_hint_carries_tool_action() {
+    // 解析不到选项：保持空，绝不伪造 approve/deny；hint 带
+    // toolName/actionType 供高危词表命中。
+    let val = serde_json::json!({
+      "userInputRequest": {
+        "requestId": "req-9",
+        "prompt": "需要确认",
+        "toolName": "stripe_link_checkout_approval",
+        "actionType": "payment_checkout"
+      }
+    });
+    let req = extract_hark_pending_approval(&val, "cid-1", &HashSet::new())
+      .expect("应提取到审批");
+    assert!(req.options.is_empty(), "不得伪造选项: {:?}", req.options);
+    let hint = req.display_hint.as_deref().unwrap_or("");
+    assert!(hint.contains("stripe_link_checkout_approval"), "{hint}");
+    assert!(hint.contains("payment_checkout"), "{hint}");
+
+    // choices 对象条目：value/label、decision/text 都认。
+    let val = serde_json::json!({
+      "userInputRequest": {
+        "requestId": "req-10",
+        "prompt": "确认？",
+        "choices": [
+          { "value": "approve", "label": "允许" },
+          { "decision": "deny", "text": "拒绝" },
+          { "label": "没有 decision 值的条目" }
+        ]
+      }
+    });
+    let req = extract_hark_pending_approval(&val, "cid-1", &HashSet::new())
+      .expect("应提取到审批");
+    let decisions: Vec<&str> = req.options.iter().map(|o| o.decision.as_str()).collect();
+    assert_eq!(decisions, vec!["approve", "deny"]);
+    assert!(req.options[1].destructive);
   }
 
   #[test]

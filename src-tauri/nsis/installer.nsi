@@ -596,96 +596,216 @@ Function .onInit
   !endif
 FunctionEnd
 
-Section WebView2
-  ; Check if Webview2 is already installed and skip this section
+; ---- WebView2 Runtime 兜底（hybrid 改动，勿被上游模板覆盖）----
+; 1) 64 位注册表视图优先读 pv（SetRegView 64），再退 WOW6432Node
+;    与 HKCU；pv 为空或 "0.0.0.0"（EdgeUpdate 卸载/损坏残留）
+;    一律视为未安装。
+; 2) bootstrapper 下载/安装失败时回退 Evergreen Standalone
+;    离线包。仓库未内嵌离线包资源（约 200MB，不进安装包），
+;    回退为运行时从微软官方 fwlink 下载 x64 离线包再静默安装；
+;    下载也失败则只 DetailPrint 留痕并提示手动安装地址。
+; 3) WebView2 任何一步失败都不 Abort/Quit 整包（静默/被动更新
+;    尤其不能因运行时问题把应用更新也打断）：DetailPrint 记录
+;    退出码与复查 pv，应用照常安装，装完复查 pv 再决定提示。
+Var WebView2Pv
+Var WebView2Ok
+
+; 读取 WebView2 pv 到 $WebView2Pv（未安装/损坏时为空串）。
+; 64 位系统先用 64 位视图读 HKLM（per-machine 注册在此），
+; 再退 32 位视图的 WOW6432Node（旧注册位置），最后 HKCU
+; （per-user 安装）。读完恢复 32 位视图，不影响后续注册表操作。
+Function ReadWebView2Pv
+  StrCpy $WebView2Pv ""
   ${If} ${RunningX64}
-    ReadRegStr $4 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${Else}
-    ReadRegStr $4 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${EndIf}
-  ${If} $4 == ""
-    ReadRegStr $4 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${EndIf}
-
-  ${If} $4 == ""
-    ; Webview2 installation
-    ;
-    ; Skip if updating
-    ${If} $UpdateMode <> 1
-      !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
-        Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        DetailPrint "$(webview2Downloading)"
-        NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Pop $0
-        ${If} $0 == "success"
-          DetailPrint "$(webview2DownloadSuccess)"
-        ${Else}
-          DetailPrint "$(webview2DownloadError)"
-          Abort "$(webview2AbortError)"
-        ${EndIf}
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Goto install_webview2
-      !endif
-
-      !if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
-        Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        File "/oname=$TEMP\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
-        DetailPrint "$(installingWebview2)"
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Goto install_webview2
-      !endif
-
-      !if "${INSTALLWEBVIEW2MODE}" == "offlineInstaller"
-        Delete "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
-        File "/oname=$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe" "${WEBVIEW2INSTALLERPATH}"
-        DetailPrint "$(installingWebview2)"
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
-        Goto install_webview2
-      !endif
-
-      Goto webview2_done
-
-      install_webview2:
-        DetailPrint "$(installingWebview2)"
-        ; $6 holds the path to the webview2 installer
-        ExecWait "$6 ${WEBVIEW2INSTALLERARGS} /install" $1
-        ${If} $1 = 0
-          DetailPrint "$(webview2InstallSuccess)"
-        ${Else}
-          DetailPrint "$(webview2InstallError)"
-          Abort "$(webview2AbortError)"
-        ${EndIf}
-      webview2_done:
+    SetRegView 64
+    ReadRegStr $WebView2Pv HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+    ${If} $WebView2Pv == ""
+    ${OrIf} $WebView2Pv == "0.0.0.0"
+      SetRegView 32
+      ReadRegStr $R9 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+      ${If} $R9 != ""
+      ${AndIf} $R9 != "0.0.0.0"
+        StrCpy $WebView2Pv $R9
+      ${EndIf}
     ${EndIf}
+    SetRegView 32
   ${Else}
+    ReadRegStr $WebView2Pv HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+  ${EndIf}
+  ${If} $WebView2Pv == ""
+  ${OrIf} $WebView2Pv == "0.0.0.0"
+    ReadRegStr $R9 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+    ${If} $R9 != ""
+    ${AndIf} $R9 != "0.0.0.0"
+      StrCpy $WebView2Pv $R9
+    ${Else}
+      StrCpy $WebView2Pv ""
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+; $WebView2Ok = 1 当且仅当 pv 非空且不低于最低版本要求。
+Function CheckWebView2Ok
+  StrCpy $WebView2Ok 0
+  ${If} $WebView2Pv != ""
+    StrCpy $WebView2Ok 1
     !if "${MINIMUMWEBVIEW2VERSION}" != ""
-      ${VersionCompare} "${MINIMUMWEBVIEW2VERSION}" "$4" $R0
+      ${VersionCompare} "${MINIMUMWEBVIEW2VERSION}" "$WebView2Pv" $R0
       ${If} $R0 = 1
-        update_webview:
-          DetailPrint "$(installingWebview2)"
-          ${If} ${RunningX64}
-            ReadRegStr $R1 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate" "path"
-          ${Else}
-            ReadRegStr $R1 HKLM "SOFTWARE\Microsoft\EdgeUpdate" "path"
-          ${EndIf}
-          ${If} $R1 == ""
-            ReadRegStr $R1 HKCU "SOFTWARE\Microsoft\EdgeUpdate" "path"
-          ${EndIf}
-          ${If} $R1 != ""
-            ; Chromium updater docs: https://source.chromium.org/chromium/chromium/src/+/main:docs/updater/user_manual.md
-            ; Modified from "HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView\ModifyPath"
-            ExecWait `"$R1" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true` $1
-            ${If} $1 = 0
-              DetailPrint "$(webview2InstallSuccess)"
-            ${Else}
-              MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE "$(webview2InstallError)" IDIGNORE ignore IDRETRY update_webview
-              Quit
-              ignore:
-            ${EndIf}
-          ${EndIf}
+        StrCpy $WebView2Ok 0
       ${EndIf}
     !endif
   ${EndIf}
+FunctionEnd
+
+; 静默运行 $6 指向的 WebView2 安装器（$7 为日志标签），装完
+; 复查 pv 定成败（退出码只留痕：已装竞态下非零退出但 pv
+; 达标仍算成功）。失败不 Abort，由调用方决定回退。
+Function TryInstallWebView2File
+  DetailPrint "Installing WebView2 Runtime ($7): $6"
+  ClearErrors
+  ExecWait '"$6" /silent ${WEBVIEW2INSTALLERARGS} /install' $1
+  ${If} ${Errors}
+    DetailPrint "WebView2 installer ($7) could not be launched."
+    StrCpy $1 "launch-error"
+  ${Else}
+    DetailPrint "WebView2 installer ($7) exit code: $1"
+  ${EndIf}
+  Call ReadWebView2Pv
+  Call CheckWebView2Ok
+  ${If} $WebView2Ok = 1
+    DetailPrint "WebView2 Runtime verified after install ($7): pv=$WebView2Pv"
+  ${Else}
+    DetailPrint "WebView2 Runtime still not detected after install ($7): pv='$WebView2Pv'"
+  ${EndIf}
+FunctionEnd
+
+; Evergreen Standalone 离线包回退：仓库无内嵌离线包资源，
+; 从微软官方 fwlink 下载 x64 离线包（下载完成后安装本身
+; 不依赖网络）。非 x64 构建无对应链接，只留痕提示手动安装。
+Function InstallWebView2StandaloneFallback
+  !if "${ARCH}" == "x64"
+    DetailPrint "Falling back to Evergreen Standalone (offline) installer download..."
+    Delete "$TEMP\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+    NSISdl::download "https://go.microsoft.com/fwlink/?linkid=2124701" "$TEMP\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+    Pop $0
+    ${If} $0 == "success"
+      DetailPrint "Evergreen Standalone installer downloaded."
+      StrCpy $6 "$TEMP\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+      StrCpy $7 "evergreen-standalone"
+      Call TryInstallWebView2File
+    ${Else}
+      DetailPrint "Evergreen Standalone installer download failed: $0"
+      StrCpy $WebView2Ok 0
+    ${EndIf}
+  !else
+    DetailPrint "No Evergreen Standalone fallback for arch=${ARCH}; manual install required."
+    StrCpy $WebView2Ok 0
+  !endif
+FunctionEnd
+
+Section WebView2
+  Call ReadWebView2Pv
+  Call CheckWebView2Ok
+  ${If} $WebView2Ok = 1
+    DetailPrint "WebView2 Runtime already installed: pv=$WebView2Pv"
+    Goto webview2_done
+  ${EndIf}
+
+  ${If} $UpdateMode = 1
+    DetailPrint "WebView2 Runtime missing/outdated during update (pv='$WebView2Pv'); attempting install instead of skipping."
+  ${EndIf}
+
+  ${If} $WebView2Pv != ""
+    ; 已装但低于最低版本：先让 EdgeUpdate 自行更新，失败再
+    ; 回退离线包；全程不弹 Abort/Retry、不 Quit。
+    DetailPrint "WebView2 Runtime pv=$WebView2Pv is below the required minimum; trying EdgeUpdate..."
+    StrCpy $R1 ""
+    ${If} ${RunningX64}
+      SetRegView 64
+      ReadRegStr $R1 HKLM "SOFTWARE\Microsoft\EdgeUpdate" "path"
+      ${If} $R1 == ""
+        SetRegView 32
+        ReadRegStr $R1 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate" "path"
+      ${EndIf}
+      SetRegView 32
+    ${Else}
+      ReadRegStr $R1 HKLM "SOFTWARE\Microsoft\EdgeUpdate" "path"
+    ${EndIf}
+    ${If} $R1 == ""
+      ReadRegStr $R1 HKCU "SOFTWARE\Microsoft\EdgeUpdate" "path"
+    ${EndIf}
+    ${If} $R1 != ""
+      ClearErrors
+      ExecWait '"$R1" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true' $1
+      DetailPrint "EdgeUpdate WebView2 update exit code: $1"
+      Call ReadWebView2Pv
+      Call CheckWebView2Ok
+    ${Else}
+      DetailPrint "EdgeUpdate path not found in registry; skipping in-place update."
+    ${EndIf}
+    ${If} $WebView2Ok = 0
+      Call InstallWebView2StandaloneFallback
+    ${EndIf}
+    Goto webview2_finish
+  ${EndIf}
+
+  DetailPrint "WebView2 Runtime not detected (pv empty or 0.0.0.0); installing..."
+  !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
+    Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+    DetailPrint "$(webview2Downloading)"
+    NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+    Pop $0
+    ${If} $0 == "success"
+      DetailPrint "$(webview2DownloadSuccess)"
+      StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+      StrCpy $7 "bootstrapper"
+      Call TryInstallWebView2File
+    ${Else}
+      DetailPrint "WebView2 bootstrapper download failed: $0"
+      StrCpy $WebView2Ok 0
+    ${EndIf}
+    ${If} $WebView2Ok = 0
+      Call InstallWebView2StandaloneFallback
+    ${EndIf}
+  !else if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
+    Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+    File "/oname=$TEMP\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
+    StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+    StrCpy $7 "embedded-bootstrapper"
+    Call TryInstallWebView2File
+    ${If} $WebView2Ok = 0
+      Call InstallWebView2StandaloneFallback
+    ${EndIf}
+  !else if "${INSTALLWEBVIEW2MODE}" == "offlineInstaller"
+    Delete "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
+    File "/oname=$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe" "${WEBVIEW2INSTALLERPATH}"
+    StrCpy $6 "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
+    StrCpy $7 "embedded-offline"
+    Call TryInstallWebView2File
+    ${If} $WebView2Ok = 0
+      Call InstallWebView2StandaloneFallback
+    ${EndIf}
+  !else
+    DetailPrint "WebView2 install mode '${INSTALLWEBVIEW2MODE}' does not install the runtime; skipping."
+  !endif
+
+  webview2_finish:
+  ; 装完复查 pv：仍缺失只留痕 + 提示，应用继续安装（不整包
+  ; Abort），用户可事后手动装运行时，应用文件本身不受影响。
+  Call ReadWebView2Pv
+  Call CheckWebView2Ok
+  ${If} $WebView2Ok = 1
+    DetailPrint "WebView2 Runtime ready: pv=$WebView2Pv"
+  ${Else}
+    DetailPrint "WARNING: WebView2 Runtime is still missing (pv='$WebView2Pv'). The app will be installed anyway but may not start until the runtime is installed manually: https://developer.microsoft.com/microsoft-edge/webview2/"
+    ${IfNot} ${Silent}
+      ${If} $PassiveMode <> 1
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Microsoft Edge WebView2 Runtime could not be installed automatically. ${PRODUCTNAME} will still be installed, but may not start until you install the WebView2 Runtime manually from https://developer.microsoft.com/microsoft-edge/webview2/"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  webview2_done:
 SectionEnd
 
 Section Install

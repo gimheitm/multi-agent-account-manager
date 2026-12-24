@@ -1937,20 +1937,123 @@ fn extract_embedded_muse_approval(
 
 fn map_muse_decision_option(raw: &str) -> DirectApprovalOption {
   let clean = raw.trim().to_ascii_lowercase();
+  let negative = [
+    "deny", "reject", "decline", "block", "cancel", "never",
+  ]
+  .iter()
+  .any(|kw| clean.contains(kw))
+    || raw.contains("拒绝")
+    || raw.contains("不允许")
+    || raw.contains("不批准")
+    || raw.contains("禁止")
+    || raw.contains("取消");
   let (label, wire_decision, destructive) = match clean.as_str() {
-    "allow" => ("允许", "allow".to_string(), false),
-    "allow_once" => ("允许一次", "allow_once".to_string(), false),
+    "allow" | "approve" | "grant" | "accept" | "confirm" => {
+      ("允许", clean.clone(), false)
+    }
+    "allow_once" | "approve_once" | "allow_this_time" => {
+      ("允许一次", clean.clone(), false)
+    }
     "allow_session" => ("本次任务允许", "allow_session".to_string(), false),
     "allow_always" | "allow_always_scoped" => ("始终允许", "allow_always".to_string(), false),
-    "deny" => ("拒绝", "deny".to_string(), true),
+    "deny" | "reject" | "decline" => ("拒绝", clean.clone(), true),
+    "deny_once" => ("拒绝一次", "deny_once".to_string(), true),
     "deny_always" => ("始终拒绝", "deny_always".to_string(), true),
-    _ => (raw.trim(), clean.clone(), clean.contains("deny")),
+    _ => (raw.trim(), clean.clone(), negative),
   };
   DirectApprovalOption {
     label: label.to_string(),
     decision: wire_decision,
     destructive,
   }
+}
+
+fn muse_approval_str_field<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
+  keys
+    .iter()
+    .find_map(|k| item.get(k).and_then(|v| v.as_str()))
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+}
+
+/// display_hint 成套收集（上游 v0.9.12）：approval_type 之外带上
+/// tool_name/action_type 等标识字段，高危词表才能命中
+/// credential_selection_required / vault_preapproval /
+/// stripe_link_checkout_approval / payment_checkout /
+/// fill_envelope 这类只出现在类型/工具名里、摘要不提的操作。
+fn muse_approval_hint(item: &Value) -> Option<String> {
+  let mut parts: Vec<String> = Vec::new();
+  let mut push = |val: Option<&str>| {
+    if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
+      if !parts.iter().any(|p| p == v) {
+        parts.push(v.to_string());
+      }
+    }
+  };
+  for key in [
+    "approval_type",
+    "approvalType",
+    "display_hint",
+    "displayHint",
+    "tool_name",
+    "toolName",
+    "action_type",
+    "actionType",
+  ] {
+    push(item.get(key).and_then(|v| v.as_str()));
+  }
+  if let Some(tool) = item.get("tool") {
+    push(muse_approval_str_field(tool, &["name", "tool_name", "toolName", "type"]));
+  }
+  if let Some(action) = item.get("action") {
+    push(muse_approval_str_field(
+      action,
+      &["type", "name", "action_type", "actionType"],
+    ));
+  }
+  if parts.is_empty() {
+    None
+  } else {
+    Some(parts.join(" "))
+  }
+}
+
+/// 单个 decision_option 条目解析（上游 v0.9.12 放宽）：条目可以是
+/// 字符串，或 decision 值放在 kind/decision/value/id/type/action/
+/// name/key 等字段、文案放在 label/text/title 等字段的对象。
+/// 解析不出 decision 值就返回 None，绝不猜。
+fn parse_muse_decision_option(opt: &Value) -> Option<DirectApprovalOption> {
+  if opt.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+    return None;
+  }
+  let raw = opt.as_str().or_else(|| {
+    muse_approval_str_field(
+      opt,
+      &[
+        "kind", "decision", "value", "id", "type", "action", "name", "key", "option", "choice",
+      ],
+    )
+  })?;
+  let mut mapped = map_muse_decision_option(raw);
+  let label_override = muse_approval_str_field(
+    opt,
+    &["label", "text", "title", "display_label", "displayLabel", "caption"],
+  )
+  .or_else(|| {
+    opt.get("label").and_then(|l| {
+      muse_approval_str_field(l, &["text", "title", "label", "name"])
+    })
+  });
+  if let Some(label) = label_override {
+    mapped.label = label.to_string();
+  }
+  if ["destructive", "is_destructive", "isDestructive", "dangerous"]
+    .iter()
+    .any(|k| opt.get(k).and_then(|v| v.as_bool()) == Some(true))
+  {
+    mapped.destructive = true;
+  }
+  Some(mapped)
 }
 
 fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectApprovalRequest {
@@ -1986,18 +2089,30 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     _ => "Muse 请求授权确认".to_string(),
   };
 
-  let mut options = Vec::new();
+  // 选项容器多别名（上游 v0.9.12）：本体 / server_presentation /
+  // display 下的 decision_options|options|choices，取第一个能解析
+  // 出选项的容器。解析不到就保持空——绝不伪造 allow_once/deny：
+  // 服务端没给的选项点了也未必生效，伪造还会让自动审批误批；
+  // 空选项时前端提示切回网页端，自动审批直接跳过。
+  let mut options: Vec<DirectApprovalOption> = Vec::new();
   let mut resolved_scope: Option<String> = None;
-  let raw_opts = item
-    .get("decision_options")
-    .and_then(|v| v.as_array())
-    .or_else(|| {
-      item
-        .get("server_presentation")
-        .and_then(|sp| sp.get("decision_options"))
-        .and_then(|v| v.as_array())
-    });
-  if let Some(arr) = raw_opts {
+  let mut containers: Vec<&Vec<Value>> = Vec::new();
+  for holder in [
+    Some(item),
+    item.get("server_presentation"),
+    item.get("display"),
+  ]
+  .into_iter()
+  .flatten()
+  {
+    for key in ["decision_options", "decisionOptions", "options", "choices"] {
+      if let Some(arr) = holder.get(key).and_then(|v| v.as_array()) {
+        containers.push(arr);
+      }
+    }
+  }
+  for arr in containers {
+    let mut parsed: Vec<DirectApprovalOption> = Vec::new();
     for opt in arr {
       if resolved_scope.is_none() {
         resolved_scope = opt
@@ -2008,19 +2123,16 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
           .filter(|s| !s.is_empty())
           .map(ToString::to_string);
       }
-      if let Some(kind) = opt
-        .as_str()
-        .or_else(|| opt.get("kind").and_then(|k| k.as_str()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-      {
-        options.push(map_muse_decision_option(kind));
+      if let Some(mapped) = parse_muse_decision_option(opt) {
+        if !parsed.iter().any(|o| o.decision == mapped.decision) {
+          parsed.push(mapped);
+        }
       }
     }
-  }
-  if options.is_empty() {
-    options.push(map_muse_decision_option("allow_once"));
-    options.push(map_muse_decision_option("deny"));
+    if !parsed.is_empty() {
+      options = parsed;
+      break;
+    }
   }
 
   let allow_always_scope = resolved_scope
@@ -2059,10 +2171,7 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     approval_id,
     conversation_id: muse_approval_session_of(item),
     dispatch_id: None,
-    display_hint: item
-      .get("approval_type")
-      .and_then(|v| v.as_str())
-      .map(ToString::to_string),
+    display_hint: muse_approval_hint(item),
     message_revision,
     allow_always_scope,
     summary,
@@ -5525,6 +5634,45 @@ mod tests {
     });
     let req = build_muse_approval_request(&item, "ap-1".to_string());
     assert_eq!(req.conversation_id.as_deref(), Some("sess-9"));
+  }
+
+  #[test]
+  fn muse_approval_options_never_fabricated_and_hint_carries_tool_action() {
+    // 解析不到选项：保持空，绝不伪造 allow_once/deny；hint 带
+    // approval_type + tool_name + action_type 供高危词表命中。
+    let item = serde_json::json!({
+      "approval_id": "ap-2",
+      "approval_type": "credential_selection_required",
+      "tool_name": "vault_preapproval",
+      "action_type": "fill_envelope",
+      "summary": "需要确认"
+    });
+    let req = build_muse_approval_request(&item, "ap-2".to_string());
+    assert!(req.options.is_empty(), "不得伪造选项: {:?}", req.options);
+    let hint = req.display_hint.as_deref().unwrap_or("");
+    assert!(hint.contains("credential_selection_required"), "{hint}");
+    assert!(hint.contains("vault_preapproval"), "{hint}");
+    assert!(hint.contains("fill_envelope"), "{hint}");
+
+    // 选项多字段/多容器：decision/value/id + label/text，
+    // server_presentation.choices 也认；重复 decision 去重。
+    let item = serde_json::json!({
+      "approval_id": "ap-3",
+      "server_presentation": {
+        "choices": [
+          { "decision": "allow_once", "label": "允许一次" },
+          { "value": "deny", "text": "拒绝" },
+          { "id": "allow_session" },
+          { "kind": "allow_once" },
+          { "label": "没有 decision 值的条目" }
+        ]
+      }
+    });
+    let req = build_muse_approval_request(&item, "ap-3".to_string());
+    let decisions: Vec<&str> = req.options.iter().map(|o| o.decision.as_str()).collect();
+    assert_eq!(decisions, vec!["allow_once", "deny", "allow_session"]);
+    assert_eq!(req.options[0].label, "允许一次");
+    assert!(req.options[1].destructive);
   }
 
   #[test]

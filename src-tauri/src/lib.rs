@@ -5,6 +5,7 @@ mod external_browser;
 mod group_attachments;
 mod group_context;
 mod group_transport;
+mod mime_sniff;
 #[cfg_attr(not(desktop), allow(dead_code))]
 mod page_obs;
 mod platform;

@@ -17,6 +17,7 @@ import type {
   ExternalBrowserOpenResult,
   GroupChatMessage,
   GroupChatRecord,
+  GroupMediaLabel,
   GroupMemberRole,
   GroupSharedSkill,
   GroupUploadAttachment,
@@ -1793,6 +1794,139 @@ function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMes
 // 引用摘要：压成一行再靠 CSS 截断，长回复/多行代码都不会撑爆气泡与引用条。
 function groupQuoteSummaryText(text: string): string {
   return text.replace(/\s+/g, " ").trim().slice(0, 240);
+}
+
+// 媒体标注摘要（只数 kind 与名字，绝不带 media.url）：纯图/视频
+// 回复正文为空时，引用条/气泡靠它说明引的是什么。
+function groupMediaLabelsSummary(labels: GroupMediaLabel[]): string {
+  const parts: string[] = [];
+  for (const [kind, word] of [
+    ["image", "图片"],
+    ["video", "视频"],
+    ["file", "文件"],
+  ] as const) {
+    const items = labels.filter((l) => l.kind === kind);
+    if (items.length === 0) continue;
+    const names = items
+      .map((l) => l.name?.trim())
+      .filter((n): n is string => Boolean(n))
+      .map((n) => `「${n}」`);
+    parts.push(
+      names.length > 0 ? `${word}×${items.length}（${names.join("、")}）` : `${word}×${items.length}`
+    );
+  }
+  return parts.join("、");
+}
+
+function groupMessageMediaLabels(msg: GroupChatMessage): GroupMediaLabel[] {
+  return (msg.media ?? []).map((m) => ({ kind: m.kind, mimeType: m.mimeType, name: m.name }));
+}
+
+/** 可引用：有正文，或纯媒体（有媒体标注）。 */
+function groupMessageQuotable(msg: GroupChatMessage): boolean {
+  return Boolean(msg.content.trim()) || (msg.media ?? []).length > 0;
+}
+
+// magic-bytes MIME 判定（与后端 mime_sniff 同口径的精简版）：
+// file.type 缺失/octet-stream/明显不符时以文件头为准，
+// octet-stream 的真图片不再当普通 file。SVG 只认根元素，
+// HTML 内嵌 <svg> 不误判。
+function sniffMimeFromBytes(bytes: Uint8Array): string | null {
+  const starts = (...sig: number[]) => sig.every((b, i) => bytes[i] === b);
+  const ascii = (from: number, to: number) =>
+    String.fromCharCode(...bytes.slice(from, to));
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
+  if (starts(0xff, 0xd8, 0xff)) return "image/jpeg";
+  if (ascii(0, 6) === "GIF87a" || ascii(0, 6) === "GIF89a") return "image/gif";
+  if (bytes.length >= 12 && ascii(0, 4) === "RIFF") {
+    const form = ascii(8, 12);
+    if (form === "WEBP") return "image/webp";
+    if (form === "WAVE") return "audio/wav";
+    if (form === "AVI ") return "video/x-msvideo";
+    return null;
+  }
+  if (bytes.length >= 12 && ascii(4, 8) === "ftyp") {
+    const brand = ascii(8, 12);
+    if (brand === "qt  ") return "video/quicktime";
+    if (brand === "M4A " || brand === "M4B " || brand === "M4P ") return "audio/mp4";
+    if (brand === "M4V " || brand === "M4VH" || brand === "M4VP") return "video/x-m4v";
+    if (brand === "avif" || brand === "avis") return "image/avif";
+    if (["heic", "heix", "hevc", "hevx"].includes(brand)) return "image/heic";
+    if (["heif", "mif1", "mif2", "msf1"].includes(brand)) return "image/heif";
+    if (brand.startsWith("3gp")) return "video/3gpp";
+    if (brand.startsWith("3g2")) return "video/3gpp2";
+    if (
+      ["isom", "iso2", "iso3", "iso4", "iso5", "iso6", "avc1", "mp41", "mp42", "dash"].includes(
+        brand
+      )
+    ) {
+      return "video/mp4";
+    }
+    return null;
+  }
+  if (starts(0x1a, 0x45, 0xdf, 0xa3)) return "video/webm";
+  if (ascii(0, 3) === "ID3" || starts(0xff, 0xfb) || starts(0xff, 0xf3)) return "audio/mpeg";
+  if (ascii(0, 4) === "fLaC") return "audio/flac";
+  if (ascii(0, 4) === "OggS") return "application/ogg";
+  if (ascii(0, 5) === "%PDF-") return "application/pdf";
+  if (starts(0x50, 0x4b, 0x03, 0x04)) return "application/zip";
+  if (starts(0x1f, 0x8b)) return "application/gzip";
+  // SVG：跳过 BOM/XML 声明/注释/DOCTYPE 后根标签必须是 svg。
+  const head = new TextDecoder("utf-8", { fatal: false })
+    .decode(bytes.slice(0, 1024))
+    .replace(/^\uFEFF/, "")
+    .trimStart();
+  let rest = head;
+  for (;;) {
+    if (rest.startsWith("<?")) {
+      const end = rest.indexOf("?>");
+      if (end < 0) return null;
+      rest = rest.slice(end + 2).trimStart();
+    } else if (rest.startsWith("<!--")) {
+      const end = rest.indexOf("-->");
+      if (end < 0) return null;
+      rest = rest.slice(end + 3).trimStart();
+    } else if (/^<!doctype/i.test(rest)) {
+      const end = rest.indexOf(">");
+      if (end < 0) return null;
+      rest = rest.slice(end + 1).trimStart();
+    } else {
+      break;
+    }
+  }
+  if (/^<svg[\s>/]/i.test(rest) || /^<svg\/>/i.test(rest)) return "image/svg+xml";
+  return null;
+}
+
+async function resolveFileMime(file: File): Promise<string> {
+  const declared = (file.type || "").split(";")[0].trim().toLowerCase();
+  let sniffed: string | null = null;
+  try {
+    const head = new Uint8Array(await file.slice(0, 1024).arrayBuffer());
+    sniffed = sniffMimeFromBytes(head);
+  } catch {
+    sniffed = null;
+  }
+  if (!sniffed) return declared || "application/octet-stream";
+  if (
+    !declared ||
+    declared === "application/octet-stream" ||
+    declared === "binary/octet-stream"
+  ) {
+    return sniffed;
+  }
+  if (declared === sniffed) return declared;
+  // zip 容器分不出 docx/xlsx，具体的 OOXML 声明优先。
+  if (
+    sniffed === "application/zip" &&
+    (declared.includes("wordprocessingml") ||
+      declared.includes("spreadsheetml") ||
+      declared.includes("presentationml"))
+  ) {
+    return declared;
+  }
+  // 明显不符：以文件头为准。
+  return sniffed;
 }
 
 function groupQuoteDisplayName(
@@ -5642,7 +5776,11 @@ function formatConversationMarkdown(title: string, messages: GroupChatMessage[])
     lines.push(`### ${who}（${timeStr}）`, "");
     if (m.replyQuote) {
       const quotedWho = m.replyQuote.role === "user" ? "我" : m.replyQuote.senderName || "成员";
-      lines.push(`> 引用 ${quotedWho}：${groupQuoteSummaryText(m.replyQuote.text)}`, "");
+      const quoteMedia = groupMediaLabelsSummary(m.replyQuote.mediaLabels ?? []);
+      const quoteText =
+        groupQuoteSummaryText(m.replyQuote.text) ||
+        (quoteMedia ? `（纯媒体回复：${quoteMedia}，引用只带标注）` : "");
+      lines.push(`> 引用 ${quotedWho}：${quoteText}`, "");
     }
     if (m.content.trim()) {
       lines.push(cleanMuseWidgetMarkersForCopy(m.content), "");
@@ -5826,6 +5964,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   ? `<div class="direct-approval-card">
                       <div class="direct-approval-title">需要授权确认</div>
                       <div class="direct-approval-summary">${escapeHtml(msg.pendingApproval.summary)}</div>
+                      ${msg.pendingApproval.options.length === 0 ? `<div class="direct-approval-summary">未能解析到服务端给出的可选项，已停止自动处理，请切回网页端确认。</div>` : ""}
                       <div class="direct-approval-actions">
                         ${msg.pendingApproval.options
                           .map(
@@ -7279,7 +7418,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   // 不让发送带着指着空气的 id（后端还有一层降级）。
   const pendingReplyMsg = groupReplyTo[activeGroup.id]
     ? activeGroup.messages.find(
-        (m) => m.id === groupReplyTo[activeGroup.id] && m.content.trim()
+        (m) => m.id === groupReplyTo[activeGroup.id] && groupMessageQuotable(m)
       )
     : undefined;
   if (groupReplyTo[activeGroup.id] && !pendingReplyMsg) {
@@ -7309,7 +7448,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         (m) =>
           m.content.toLowerCase().includes(groupQ) ||
           (m.senderName ?? "").toLowerCase().includes(groupQ) ||
-          (m.attachments ?? []).some((a) => a.name.toLowerCase().includes(groupQ))
+          (m.attachments ?? []).some((a) => a.name.toLowerCase().includes(groupQ)) ||
+          (m.media ?? []).some((a) => (a.name ?? "").toLowerCase().includes(groupQ))
       )
     : activeGroup.messages;
 
@@ -7365,7 +7505,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   <div class="group-msg-user-col">
                     <div class="group-bubble user">
                       ${targetSummary}
-                      ${msg.replyQuote ? `<div class="group-quote-block"><span class="group-quote-name">${escapeHtml(groupQuoteDisplayName(state, msg.replyQuote))}</span><span class="group-quote-text">${escapeHtml(groupQuoteSummaryText(msg.replyQuote.text))}</span>${(msg.replyQuote.attachmentNames ?? []).length > 0 ? `<span class="group-quote-attachments">原消息附有 ${(msg.replyQuote.attachmentNames ?? []).map(escapeHtml).join("、")}（引用只带文字）</span>` : ""}</div>` : ""}
+                      ${msg.replyQuote ? `<div class="group-quote-block"><span class="group-quote-name">${escapeHtml(groupQuoteDisplayName(state, msg.replyQuote))}</span><span class="group-quote-text">${escapeHtml(groupQuoteSummaryText(msg.replyQuote.text) || (groupMediaLabelsSummary(msg.replyQuote.mediaLabels ?? []) ? `纯媒体回复：${groupMediaLabelsSummary(msg.replyQuote.mediaLabels ?? [])}` : ""))}</span>${(msg.replyQuote.attachmentNames ?? []).length > 0 ? `<span class="group-quote-attachments">原消息附有 ${(msg.replyQuote.attachmentNames ?? []).map(escapeHtml).join("、")}（引用只带文字）</span>` : ""}${(msg.replyQuote.mediaLabels ?? []).length > 0 ? `<span class="group-quote-attachments">原消息附有 ${escapeHtml(groupMediaLabelsSummary(msg.replyQuote.mediaLabels ?? []))}（引用只带标注，未附本体）</span>` : ""}</div>` : ""}
                       <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>
                       ${renderGroupUserAttachments(state, msg)}
                       <div class="group-save-ctx-wrap">
@@ -7454,7 +7594,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ? `<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="复制消息" aria-label="复制消息" type="button">${ICON_COPY}</button>`
               : "";
             const quoteBtnHtml =
-              msg.content.trim() &&
+              groupMessageQuotable(msg) &&
               msg.status !== "queued" &&
               msg.status !== "sending" &&
               msg.status !== "streaming"
@@ -7695,7 +7835,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="group-reply-bar">
           <span class="group-reply-bar-label">引用</span>
           <span class="group-quote-name">${escapeHtml(pendingReplyMsg.role === "user" ? "我" : resolveGroupMessageSenderName(state, pendingReplyMsg))}</span>
-          <span class="group-reply-bar-text">${escapeHtml(groupQuoteSummaryText(pendingReplyMsg.content))}${(pendingReplyMsg.attachments ?? []).length > 0 ? `（原消息附有 ${(pendingReplyMsg.attachments ?? []).map((a) => escapeHtml(a.name)).join("、")}，引用只带文字）` : ""}</span>
+          <span class="group-reply-bar-text">${escapeHtml(groupQuoteSummaryText(pendingReplyMsg.content) || (groupMediaLabelsSummary(groupMessageMediaLabels(pendingReplyMsg)) ? `纯媒体回复：${groupMediaLabelsSummary(groupMessageMediaLabels(pendingReplyMsg))}` : ""))}${(pendingReplyMsg.attachments ?? []).length > 0 ? `（原消息附有 ${(pendingReplyMsg.attachments ?? []).map((a) => escapeHtml(a.name)).join("、")}，引用只带文字）` : ""}${(pendingReplyMsg.media ?? []).length > 0 ? `（原消息附有 ${escapeHtml(groupMediaLabelsSummary(groupMessageMediaLabels(pendingReplyMsg)))}，引用只带标注，未附本体）` : ""}</span>
           <button id="group-reply-cancel-btn" class="group-reply-cancel-btn" type="button" title="取消引用" aria-label="取消引用">×</button>
         </div>` : ""}
         ${groupAttached.length > 0 ? `<div class="direct-attach-row group-attach-row">${groupAttached.map((f, idx) => `<span class="direct-attach-chip" title="${escapeHtml(f.name)}">${f.previewDataUrl ? `<img class="direct-attach-thumb" src="${escapeHtml(f.previewDataUrl)}" alt="" />` : ""}<span class="group-attach-name">${escapeHtml(f.name)}</span><span class="group-attach-size">${escapeHtml(formatAttachmentSize(f.size))}</span><button class="direct-attach-remove" data-remove-group-attach-idx="${idx}" type="button" aria-label="移除附件">×</button></span>`).join("")}</div>` : ""}
@@ -9226,7 +9366,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           groupAttachErrors[activeGid] = `文件「${file.name}」超过 8MB 限制`;
           continue;
         }
-        const mime = (file.type || "application/octet-stream").trim();
+        const mime = await resolveFileMime(file);
         try {
           const { base64 } = await readFileAsBase64(file);
           if (!base64 && file.size > 0) throw new Error("empty_read");
@@ -10573,7 +10713,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           directStageError = `文件「${file.name}」超过 ${maxSizeFor(file) > 60 * 1024 ? "8MB" : "60KB"} 限制`;
           continue;
         }
-        const mime = (file.type || "application/octet-stream").trim();
+        const mime = await resolveFileMime(file);
         const isImg = mime.startsWith("image/");
         try {
           if (isImg && canBinary) {
@@ -11259,11 +11399,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       const isMuse = currentModal.account.providerId === "muse";
-      const isImage = ["image/png", "image/jpeg", "image/webp"].includes(file.type);
-      const isMp4 =
-        isMuse &&
-        /\.mp4$/i.test(file.name) &&
-        (file.type === "video/mp4" || file.type === "" || file.type === "application/octet-stream");
+      const resolvedMime = await resolveFileMime(file);
+      const isImage = ["image/png", "image/jpeg", "image/webp"].includes(resolvedMime);
+      const isMp4 = isMuse && resolvedMime === "video/mp4";
       if (!isImage && !isMp4) {
         currentModal.error = isMuse
           ? "仅支持 PNG / JPG / WebP 图片或 MP4 动态头像"

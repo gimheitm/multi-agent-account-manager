@@ -369,7 +369,11 @@ fn extract_excel_text(bytes: &[u8]) -> Option<String> {
     }
     let mut lines = Vec::new();
     for (r_idx, row) in range.rows().take(MAX_SHEET_ROWS).enumerate() {
-      let cells: Vec<String> = row.iter().take(MAX_SHEET_COLS).map(format_excel_cell).collect();
+      let cells: Vec<String> = row
+        .iter()
+        .take(MAX_SHEET_COLS)
+        .map(format_excel_cell)
+        .collect();
       if cells.iter().all(|c| c.is_empty()) {
         continue;
       }
@@ -525,17 +529,25 @@ fn decode_pdf_bytes_chunk(chunk: &[u8], out: &mut Vec<String>) {
               }
             }
           }
-          let txt = if raw.starts_with(&[0xFE, 0xFF]) || (raw.len() % 2 == 0 && raw.first() == Some(&0)) {
-            let body = if raw.starts_with(&[0xFE, 0xFF]) { &raw[2..] } else { &raw[..] };
-            let units: Vec<u16> = body
-              .chunks_exact(2)
-              .map(|c| u16::from_be_bytes([c[0], c[1]]))
-              .collect();
-            String::from_utf16_lossy(&units)
-          } else {
-            String::from_utf8_lossy(&raw).into_owned()
-          };
-          if txt.chars().any(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+          let txt =
+            if raw.starts_with(&[0xFE, 0xFF]) || (raw.len() % 2 == 0 && raw.first() == Some(&0)) {
+              let body = if raw.starts_with(&[0xFE, 0xFF]) {
+                &raw[2..]
+              } else {
+                &raw[..]
+              };
+              let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+              String::from_utf16_lossy(&units)
+            } else {
+              String::from_utf8_lossy(&raw).into_owned()
+            };
+          if txt
+            .chars()
+            .any(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c))
+          {
             cur.push_str(&txt);
           }
         }
@@ -544,7 +556,9 @@ fn decode_pdf_bytes_chunk(chunk: &[u8], out: &mut Vec<String>) {
         i += 1;
       }
     } else {
-      if (chunk[i..].starts_with(b"Tj") || chunk[i..].starts_with(b"TJ") || chunk[i..].starts_with(b"T*"))
+      if (chunk[i..].starts_with(b"Tj")
+        || chunk[i..].starts_with(b"TJ")
+        || chunk[i..].starts_with(b"T*"))
         && !cur.trim().is_empty()
       {
         out.push(cur.trim().to_string());
@@ -579,12 +593,19 @@ fn extract_pdf_fallback_text(bytes: &[u8]) -> Option<String> {
     };
     let raw_stream = &bytes[content_start..end_idx];
     let mut inflated = Vec::new();
-    let decoded = if ZlibDecoder::new(raw_stream).read_to_end(&mut inflated).is_ok() && !inflated.is_empty() {
+    let decoded = if ZlibDecoder::new(raw_stream)
+      .read_to_end(&mut inflated)
+      .is_ok()
+      && !inflated.is_empty()
+    {
       &inflated[..]
     } else {
       raw_stream
     };
-    if decoded.windows(2).any(|w| w == b"Tj" || w == b"TJ" || w == b"BT") {
+    if decoded
+      .windows(2)
+      .any(|w| w == b"Tj" || w == b"TJ" || w == b"BT")
+    {
       decode_pdf_bytes_chunk(decoded, &mut parts);
       if parts.iter().map(String::len).sum::<usize>() > MAX_CHARS_PER_DOC * 2 {
         break;
@@ -611,7 +632,9 @@ pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
   }
   let bytes = load_attachment_bytes(att)?;
   let ext = file_ext_lower(&att.name);
-  let mime = att.mime_type.trim().to_ascii_lowercase();
+  // 声明缺失/octet-stream/明显不符时以文件头为准（octet-stream
+  // 的 PDF 也能提取，标错的 png 不会误入文档提取）。
+  let mime = crate::mime_sniff::resolve_mime(Some(&att.mime_type), &bytes);
   let raw = if ext == "docx" || mime.contains("wordprocessingml") {
     extract_docx_text(&bytes)
   } else if ext == "doc" || mime == "application/msword" {

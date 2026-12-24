@@ -2003,6 +2003,119 @@ fn build_webdav_headers(
   headers
 }
 
+/// WebDAV 手工重定向（桌面端）：reqwest 保持 Policy::none()，逐跳按
+/// 下面的纯函数判定，原因是默认策略会把 PUT 的 301/302/303 转成 GET，
+/// 拿到 200 就误判上传成功（文件其实没写进去）。
+#[cfg(any(desktop, test))]
+const WEBDAV_MAX_REDIRECTS: usize = 5;
+/// GET 成功响应流式硬上限 = 同步包上限 + 1MiB 余量。16MiB 语义不变：
+/// download_webdav_bundle 仍按 trim 后长度拒绝 >MAX_SYNC_BODY_BYTES 的包，
+/// 余量只容纳包外空白，让「略超限」走原有的体积错误而不是流式截断错误。
+#[cfg(any(desktop, test))]
+const WEBDAV_BUNDLE_RESPONSE_LIMIT_BYTES: usize = MAX_SYNC_BODY_BYTES + 1024 * 1024;
+/// 非 GET 成功 / 一切错误响应的正文上限：调用方只看状态码，正文仅作
+/// 诊断。超限截断而非报错，巨大的错误页既不能撑爆内存，也不能盖掉
+/// 401/404 等状态码处理。
+#[cfg(any(desktop, test))]
+const WEBDAV_OTHER_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
+
+#[cfg(any(desktop, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WebDavRedirectDecision {
+  Follow {
+    /// 跨源（scheme/host/port 任一变化）时剥掉手工带的 Authorization。
+    strip_authorization: bool,
+    /// 仅 307/308 保留请求体；301/302/303 只会出现在无体的只读方法上。
+    preserve_body: bool,
+  },
+  /// 不跟随，把该响应原样交回调用方按状态码处理（如 PUT 收到 301）。
+  ReturnResponse,
+  Reject(&'static str),
+}
+
+/// 重定向策略判定（纯函数，单测覆盖）：
+/// - GET/HEAD/PROPFIND/OPTIONS 跟随 301/302/303/307/308，方法不变；
+/// - PUT/MKCOL 只跟随 307/308（方法与请求体原样重发），301/302/303
+///   绝不跟随，杜绝 PUT 变 GET 的假成功；
+/// - https→http 降级、非 http(s) 目标、目标 URL 内嵌凭据一律拒绝；
+/// - 至多跟随 WEBDAV_MAX_REDIRECTS 次。
+#[cfg(any(desktop, test))]
+fn webdav_redirect_decision(
+  method: &str,
+  status: u16,
+  current: &Url,
+  next: &Url,
+  redirects_followed: usize,
+) -> WebDavRedirectDecision {
+  if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+    return WebDavRedirectDecision::ReturnResponse;
+  }
+  let read_only = matches!(
+    method.to_ascii_uppercase().as_str(),
+    "GET" | "HEAD" | "PROPFIND" | "OPTIONS"
+  );
+  let write = matches!(method.to_ascii_uppercase().as_str(), "PUT" | "MKCOL");
+  if !read_only && !write {
+    return WebDavRedirectDecision::ReturnResponse;
+  }
+  if write && !matches!(status, 307 | 308) {
+    return WebDavRedirectDecision::ReturnResponse;
+  }
+  if !matches!(next.scheme(), "http" | "https") {
+    return WebDavRedirectDecision::Reject("WebDAV 重定向目标不是 http/https 地址，已拒绝跟随");
+  }
+  if current.scheme() == "https" && next.scheme() == "http" {
+    return WebDavRedirectDecision::Reject("WebDAV 服务试图将 https 重定向降级为 http，已拒绝跟随");
+  }
+  if !next.username().is_empty() || next.password().is_some() {
+    return WebDavRedirectDecision::Reject("WebDAV 重定向目标 URL 内嵌凭据，已拒绝跟随");
+  }
+  if redirects_followed >= WEBDAV_MAX_REDIRECTS {
+    return WebDavRedirectDecision::Reject("WebDAV 重定向次数过多，已停止跟随");
+  }
+  WebDavRedirectDecision::Follow {
+    strip_authorization: current.origin() != next.origin(),
+    preserve_body: matches!(status, 307 | 308),
+  }
+}
+
+/// 按判定结果就地调整下一跳的请求头。Authorization 是手工塞进
+/// HashMap 的，reqwest 不会替我们剥，必须在这里处理；剥掉后即使后续
+/// 又跳回原源也不恢复（headers 被就地修改）。Cookie 同理防御性剥掉。
+/// 不保留请求体时连 Content-Type/Content-Length 一并去掉。
+#[cfg(any(desktop, test))]
+fn webdav_headers_for_redirect(
+  headers: &mut HashMap<String, String>,
+  strip_authorization: bool,
+  preserve_body: bool,
+) {
+  headers.retain(|key, _| {
+    if strip_authorization
+      && (key.eq_ignore_ascii_case("authorization") || key.eq_ignore_ascii_case("cookie"))
+    {
+      return false;
+    }
+    if !preserve_body
+      && (key.eq_ignore_ascii_case("content-type") || key.eq_ignore_ascii_case("content-length"))
+    {
+      return false;
+    }
+    true
+  });
+}
+
+/// 响应正文流式上限与超限处置：(上限字节数, 超限是否报错)。
+/// 只有 GET 成功响应是同步包本体，超限必须报错中止（绝不能截断后
+/// 当完整包用）；其余响应超限截断、状态码照常交回调用方。
+#[cfg(any(desktop, test))]
+fn webdav_response_body_limit(method: &str, status: u16) -> (usize, bool) {
+  if method.eq_ignore_ascii_case("GET") && (200..300).contains(&status) {
+    (WEBDAV_BUNDLE_RESPONSE_LIMIT_BYTES, true)
+  } else {
+    (WEBDAV_OTHER_RESPONSE_LIMIT_BYTES, false)
+  }
+}
+
 async fn webdav_http_request(
   app: &tauri::AppHandle,
   method: &str,
@@ -2013,32 +2126,111 @@ async fn webdav_http_request(
   #[cfg(desktop)]
   {
     let _ = app;
+    // 超时放宽：连接 15s→20s、单跳总时长 30s→60s（16MiB 包在慢速
+    // 上行下 30s 很容易不够）；整条重定向链另有 150s 总预算兜底，
+    // 避免 6 跳 × 60s 把自动同步长时间挂住。
+    const PER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+    const TOTAL_TIMEOUT: Duration = Duration::from_secs(150);
     let client = reqwest::Client::builder()
       .user_agent("MultiAgentAccountManager/0.2")
       .redirect(reqwest::redirect::Policy::none())
-      .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(30))
+      .connect_timeout(Duration::from_secs(20))
+      .timeout(PER_REQUEST_TIMEOUT)
       .build()
       .map_err(|e| format!("初始化 WebDAV 请求失败: {e}"))?;
     let http_method = reqwest::Method::from_bytes(method.as_bytes())
       .map_err(|_| "不支持的 HTTP 方法".to_string())?;
-    let mut req = client.request(http_method, url);
-    for (k, v) in headers {
-      req = req.header(&k, v);
+    let mut current_url = Url::parse(url).map_err(|_| "WebDAV 请求地址格式无效".to_string())?;
+    let mut headers = headers;
+    let mut body = body;
+    let mut redirects_followed = 0usize;
+    let started = std::time::Instant::now();
+    loop {
+      let remaining = TOTAL_TIMEOUT
+        .checked_sub(started.elapsed())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "连接 WebDAV 服务超时（重定向链总时长超限）".to_string())?;
+      let mut req = client
+        .request(http_method.clone(), current_url.clone())
+        .timeout(remaining.min(PER_REQUEST_TIMEOUT));
+      for (k, v) in &headers {
+        req = req.header(k, v);
+      }
+      if let Some(payload) = &body {
+        req = req.body(payload.clone());
+      }
+      let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("连接 WebDAV 服务失败: {e}"))?;
+      let status = resp.status().as_u16();
+      if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        let location = resp
+          .headers()
+          .get(reqwest::header::LOCATION)
+          .and_then(|v| v.to_str().ok())
+          .map(|v| v.trim().to_string());
+        if let Some(location) = location {
+          let mut next_url = current_url
+            .join(&location)
+            .map_err(|_| "WebDAV 重定向地址格式无效".to_string())?;
+          next_url.set_fragment(None);
+          match webdav_redirect_decision(
+            method,
+            status,
+            &current_url,
+            &next_url,
+            redirects_followed,
+          ) {
+            WebDavRedirectDecision::Follow {
+              strip_authorization,
+              preserve_body,
+            } => {
+              webdav_headers_for_redirect(&mut headers, strip_authorization, preserve_body);
+              if !preserve_body {
+                body = None;
+              }
+              current_url = next_url;
+              redirects_followed += 1;
+              continue;
+            }
+            WebDavRedirectDecision::ReturnResponse => {}
+            WebDavRedirectDecision::Reject(reason) => return Err(reason.to_string()),
+          }
+        }
+        // 无 Location 或判定不跟随：落到下面把响应原样交回调用方。
+      }
+      // 流式读正文并硬限长，不再无界 text()。
+      let (limit, overflow_is_error) = webdav_response_body_limit(method, status);
+      let mut buf: Vec<u8> = Vec::new();
+      loop {
+        match resp.chunk().await {
+          Ok(Some(chunk)) => {
+            if chunk.len() > limit - buf.len() {
+              if overflow_is_error {
+                return Err(format!(
+                  "WebDAV 响应体积超出限制（上限 {} MiB），已中止读取",
+                  limit / (1024 * 1024)
+                ));
+              }
+              let take = limit - buf.len();
+              buf.extend_from_slice(&chunk[..take]);
+              break;
+            }
+            buf.extend_from_slice(&chunk);
+          }
+          Ok(None) => break,
+          Err(e) => {
+            if overflow_is_error {
+              return Err(format!("读取 WebDAV 响应失败: {e}"));
+            }
+            // 错误/非包响应的正文读失败不盖掉状态码，交回已读部分。
+            break;
+          }
+        }
+      }
+      return Ok((status, String::from_utf8_lossy(&buf).into_owned()));
     }
-    if let Some(payload) = body {
-      req = req.body(payload);
-    }
-    let resp = req
-      .send()
-      .await
-      .map_err(|e| format!("连接 WebDAV 服务失败: {e}"))?;
-    let status = resp.status().as_u16();
-    let text = resp
-      .text()
-      .await
-      .map_err(|e| format!("读取 WebDAV 响应失败: {e}"))?;
-    Ok((status, text))
   }
   #[cfg(mobile)]
   {
@@ -2573,6 +2765,7 @@ mod tests {
       role: "assistant".to_string(),
       text: "长".repeat(9000),
       attachment_names: Vec::new(),
+      media_labels: Vec::new(),
     });
     incoming.messages = vec![quoted];
     incoming.member_deliveries = vec![GroupMemberDelivery {
@@ -3104,5 +3297,250 @@ mod tests {
       Some("pool-local")
     );
     assert_eq!(merged.proxy_pools.len(), 2);
+  }
+
+  fn webdav_decide(
+    method: &str,
+    status: u16,
+    current: &str,
+    next: &str,
+    followed: usize,
+  ) -> WebDavRedirectDecision {
+    webdav_redirect_decision(
+      method,
+      status,
+      &Url::parse(current).expect("current url"),
+      &Url::parse(next).expect("next url"),
+      followed,
+    )
+  }
+
+  #[test]
+  fn webdav_redirect_read_only_methods_follow_all_redirect_statuses() {
+    for method in ["GET", "HEAD", "PROPFIND", "OPTIONS"] {
+      for status in [301, 302, 303, 307, 308] {
+        assert_eq!(
+          webdav_decide(
+            method,
+            status,
+            "https://dav.example.com/dav/",
+            "https://dav.example.com/dav2/",
+            0
+          ),
+          WebDavRedirectDecision::Follow {
+            strip_authorization: false,
+            preserve_body: matches!(status, 307 | 308),
+          },
+          "{method} {status} 应同源跟随"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn webdav_redirect_write_methods_only_follow_307_308() {
+    for method in ["PUT", "MKCOL"] {
+      for status in [307, 308] {
+        assert_eq!(
+          webdav_decide(
+            method,
+            status,
+            "https://dav.example.com/dav/a.maam",
+            "https://dav.example.com/dav2/a.maam",
+            0
+          ),
+          WebDavRedirectDecision::Follow {
+            strip_authorization: false,
+            preserve_body: true,
+          },
+          "{method} {status} 应保留方法与请求体跟随"
+        );
+      }
+      // 301/302/303 绝不跟随：否则 PUT 会被转成 GET 造成假成功。
+      for status in [301, 302, 303] {
+        assert_eq!(
+          webdav_decide(
+            method,
+            status,
+            "https://dav.example.com/dav/a.maam",
+            "https://dav.example.com/dav2/a.maam",
+            0
+          ),
+          WebDavRedirectDecision::ReturnResponse,
+          "{method} {status} 不得跟随"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn webdav_redirect_non_redirect_and_unknown_method_return_response() {
+    for status in [200, 207, 300, 304, 404, 500] {
+      assert_eq!(
+        webdav_decide(
+          "GET",
+          status,
+          "https://dav.example.com/dav/",
+          "https://dav.example.com/dav2/",
+          0
+        ),
+        WebDavRedirectDecision::ReturnResponse
+      );
+    }
+    assert_eq!(
+      webdav_decide(
+        "DELETE",
+        307,
+        "https://dav.example.com/dav/a.maam",
+        "https://dav.example.com/dav2/a.maam",
+        0
+      ),
+      WebDavRedirectDecision::ReturnResponse
+    );
+  }
+
+  #[test]
+  fn webdav_redirect_rejects_downgrade_and_bad_targets() {
+    // https→http 降级：只读与写入都拒绝，哪怕同主机。
+    for method in ["GET", "PUT"] {
+      assert!(matches!(
+        webdav_decide(
+          method,
+          307,
+          "https://dav.example.com/dav/",
+          "http://dav.example.com/dav/",
+          0
+        ),
+        WebDavRedirectDecision::Reject(_)
+      ));
+    }
+    // 非 http(s) 目标拒绝。
+    assert!(matches!(
+      webdav_decide(
+        "GET",
+        302,
+        "https://dav.example.com/dav/",
+        "ftp://dav.example.com/dav/",
+        0
+      ),
+      WebDavRedirectDecision::Reject(_)
+    ));
+    // 目标 URL 内嵌凭据拒绝。
+    assert!(matches!(
+      webdav_decide(
+        "GET",
+        302,
+        "https://dav.example.com/dav/",
+        "https://user:pass@dav.example.com/dav2/",
+        0
+      ),
+      WebDavRedirectDecision::Reject(_)
+    ));
+    // http→https 升级允许跟随，但属跨源，要剥 Authorization。
+    assert_eq!(
+      webdav_decide(
+        "GET",
+        301,
+        "http://192.168.1.10:5005/dav/",
+        "https://192.168.1.10:5006/dav/",
+        0
+      ),
+      WebDavRedirectDecision::Follow {
+        strip_authorization: true,
+        preserve_body: false,
+      }
+    );
+  }
+
+  #[test]
+  fn webdav_redirect_cross_origin_strips_authorization() {
+    // 换主机、换端口都算跨源；显式写默认端口不算。
+    for next in [
+      "https://other.example.com/dav/",
+      "https://dav.example.com:8443/dav/",
+    ] {
+      assert_eq!(
+        webdav_decide("GET", 302, "https://dav.example.com/dav/", next, 0),
+        WebDavRedirectDecision::Follow {
+          strip_authorization: true,
+          preserve_body: false,
+        },
+        "{next} 应剥 Authorization"
+      );
+    }
+    assert_eq!(
+      webdav_decide(
+        "GET",
+        302,
+        "https://dav.example.com/dav/",
+        "https://dav.example.com:443/dav2/",
+        0
+      ),
+      WebDavRedirectDecision::Follow {
+        strip_authorization: false,
+        preserve_body: false,
+      }
+    );
+  }
+
+  #[test]
+  fn webdav_redirect_caps_at_five_hops() {
+    assert!(matches!(
+      webdav_decide(
+        "GET",
+        302,
+        "https://dav.example.com/dav/",
+        "https://dav.example.com/dav2/",
+        WEBDAV_MAX_REDIRECTS - 1
+      ),
+      WebDavRedirectDecision::Follow { .. }
+    ));
+    assert!(matches!(
+      webdav_decide(
+        "GET",
+        302,
+        "https://dav.example.com/dav/",
+        "https://dav.example.com/dav2/",
+        WEBDAV_MAX_REDIRECTS
+      ),
+      WebDavRedirectDecision::Reject(_)
+    ));
+  }
+
+  #[test]
+  fn webdav_redirect_headers_strip_auth_and_body_headers() {
+    let mut headers = HashMap::from([
+      ("Authorization".to_string(), "Basic abc".to_string()),
+      ("Cookie".to_string(), "sid=1".to_string()),
+      ("Content-Type".to_string(), "application/json".to_string()),
+      ("Depth".to_string(), "0".to_string()),
+    ]);
+    // 同源 307：全保留。
+    let mut same_origin = headers.clone();
+    webdav_headers_for_redirect(&mut same_origin, false, true);
+    assert_eq!(same_origin.len(), 4);
+    // 跨源且不保留请求体：Authorization/Cookie/Content-Type 去掉，Depth 留。
+    webdav_headers_for_redirect(&mut headers, true, false);
+    assert_eq!(
+      headers,
+      HashMap::from([("Depth".to_string(), "0".to_string())])
+    );
+  }
+
+  #[test]
+  fn webdav_response_limit_preserves_bundle_cap_semantics() {
+    // GET 成功：16MiB 包上限 + 1MiB 余量，超限报错中止而非截断。
+    assert_eq!(
+      webdav_response_body_limit("GET", 200),
+      (MAX_SYNC_BODY_BYTES + 1024 * 1024, true)
+    );
+    // 错误响应与非 GET：1MiB 截断上限，状态码照常交回调用方。
+    for (method, status) in [("GET", 401), ("GET", 404), ("PUT", 201), ("PROPFIND", 207)] {
+      assert_eq!(
+        webdav_response_body_limit(method, status),
+        (1024 * 1024, false),
+        "{method} {status}"
+      );
+    }
   }
 }
