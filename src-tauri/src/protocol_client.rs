@@ -44,6 +44,12 @@ pub enum ProtocolOutcome<T> {
     thread_url: Option<String>,
     reason: String,
   },
+  /// 被 WAF/风控拦截（403 HTML 挑战页，上游 v0.9.14）：请求确认
+  /// 未被服务端接受（或审批决定确认未提交），但回退网页/换号重发
+  /// 只会再撞同一节点。终止本轮并提示查节点；绝不清登录态/额度，
+  /// 与 NeedsAuth 严格区分。已发送后的轮询被拦不走这里，走
+  /// SentUnconfirmed（回复可能已在服务端）。
+  Blocked(String),
 }
 
 /// 一次有副作用请求（提问、审批决定）失败时，到底发出去没有。
@@ -120,6 +126,44 @@ pub fn classify_http_status_after_send(status: u16) -> SendCertainty {
     SendCertainty::NotSent
   } else {
     SendCertainty::MayHaveSent
+  }
+}
+
+/// 403 是否为 WAF/风控拦截页（上游 v0.9.5 Muse 侧已有、v0.9.14
+/// 推广到 Hark）：body 是 HTML/Cloudflare 挑战页才算。边界写死：
+/// 401 恒为登录失效；403 且 body HTML/WAF 文案才改判「查节点」；
+/// 403 JSON / 空 body / 未知文案一律保持 NeedsAuth，绝不把真登出
+/// 豁免掉。JSON 里即使带 cloudflare 字样也不豁免（先排除 JSON）。
+pub fn is_waf_403_body(body: &str) -> bool {
+  let trimmed = body.trim_start();
+  if trimmed.starts_with('{') || trimmed.starts_with('[') {
+    return false;
+  }
+  let low = trimmed.to_ascii_lowercase();
+  trimmed.starts_with('<')
+    || low.contains("<!doctype html")
+    || low.contains("<html")
+    || low.contains("just a moment")
+    || low.contains("cloudflare")
+    || low.contains("attention required")
+    || low.contains("captcha")
+    || low.contains("access denied")
+}
+
+/// 鉴权类响应分类：401 恒登出；403 看 body（WAF 页改判查节点，
+/// 其余保持登出）；其它状态不归这里管，返回 None 交调用方原路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthStatusClass {
+  NeedsAuth,
+  WafBlocked,
+}
+
+pub fn classify_auth_status(status: u16, body: &str) -> Option<AuthStatusClass> {
+  match status {
+    401 => Some(AuthStatusClass::NeedsAuth),
+    403 if is_waf_403_body(body) => Some(AuthStatusClass::WafBlocked),
+    403 => Some(AuthStatusClass::NeedsAuth),
+    _ => None,
   }
 }
 
@@ -395,6 +439,42 @@ mod tests {
     assert_eq!(list[0].kind, "image");
     assert_eq!(list[0].url, "https://cdn.example.com/a.png");
     assert_eq!(list[1].kind, "video");
+  }
+
+  #[test]
+  fn waf_403_classification_boundaries() {
+    // 401 恒登出，哪怕 body 是 HTML。
+    assert_eq!(
+      classify_auth_status(401, "<html>Just a moment</html>"),
+      Some(AuthStatusClass::NeedsAuth)
+    );
+    // 403 + HTML/WAF 页改判查节点。
+    for body in [
+      "<!DOCTYPE html><html>Just a moment...</html>",
+      "<html><head><title>Attention Required! | Cloudflare</title></head></html>",
+      "Access denied",
+    ] {
+      assert_eq!(
+        classify_auth_status(403, body),
+        Some(AuthStatusClass::WafBlocked),
+        "body {body}"
+      );
+    }
+    // 403 JSON / 空 / 未知文案保持登出，JSON 带 cloudflare 字样也不豁免。
+    for body in [
+      r#"{"error":"session expired"}"#,
+      r#"{"error":"cloudflare blocked"}"#,
+      "",
+      "forbidden",
+    ] {
+      assert_eq!(
+        classify_auth_status(403, body),
+        Some(AuthStatusClass::NeedsAuth),
+        "body {body}"
+      );
+    }
+    assert_eq!(classify_auth_status(200, "<html>ok</html>"), None);
+    assert_eq!(classify_auth_status(502, "<html>bad gateway</html>"), None);
   }
 
   #[test]

@@ -1,7 +1,7 @@
 use crate::protocol_client::{
   build_fresh_protocol_http_client, build_protocol_http_client, classify_http_status_after_send,
-  evict_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
-  ProtocolReply, ProtocolSendError, SendCertainty,
+  evict_protocol_http_client, fetch_media_as_data_url, is_waf_403_body, DirectUploadAttachment,
+  ProtocolOutcome, ProtocolReply, ProtocolSendError, SendCertainty,
 };
 use crate::storage::{
   DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail,
@@ -385,21 +385,6 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
 }
 
 
-/// 401/403 WAF 区分（上游 v0.9.5）：403 且 body 是 HTML/Cloudflare
-/// 挑战页 = 风控拦截（查代理节点），不是登录过期；误判方向是提示
-/// 查代理而非误报重登。401 恒为登录失效。
-fn is_waf_403_body(body: &str) -> bool {
-  let low = body.trim_start().to_ascii_lowercase();
-  low.starts_with('<')
-    || low.contains("<!doctype html")
-    || low.contains("<html")
-    || low.contains("just a moment")
-    || low.contains("cloudflare")
-    || low.contains("attention required")
-    || low.contains("captcha")
-    || low.contains("access denied")
-}
-
 pub async fn auth_check(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -762,6 +747,7 @@ pub async fn fetch_account_status(
 ) -> ProtocolOutcome<MuseAccountStatus> {
   match auth_check(proxy_url, cookie_header).await {
     ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
+    ProtocolOutcome::Blocked(msg) => return ProtocolOutcome::Blocked(msg),
     ProtocolOutcome::FallbackWebView(msg) => return ProtocolOutcome::FallbackWebView(msg),
     // 鉴权检查不发有副作用的请求，实际不会产生待确认；按回退处理保底。
     ProtocolOutcome::SentUnconfirmed { reason, .. } => {
@@ -2457,6 +2443,7 @@ async fn connect_muse_noise(
     let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt > 0).await {
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+      ProtocolOutcome::Blocked(m) => return ProtocolOutcome::Blocked(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
       // 取凭据不发提问，实际不会待确认；保底回退。
       ProtocolOutcome::SentUnconfirmed { reason, .. } => {
@@ -4665,6 +4652,7 @@ pub async fn send_and_stream_reply(
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::Blocked(m) => return ProtocolOutcome::Blocked(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
     // 建连在提问/审批决定发出之前，实际不会待确认；保底回退。
     ProtocolOutcome::SentUnconfirmed { reason, .. } => {
@@ -4732,7 +4720,9 @@ fn attach_muse_thread_url(
 /// 不在就明确报错——绝不像上游那样发送撞 404 后悄悄新建空会话再
 /// 重发一遍（提问可能已达服务端，重发会重复；新建空会话会丢群
 /// 上下文且用户无感知）。无绑定（或旧 https 绑定记录）时按标题
-/// find-or-create，成功后由调用方把 muse:// 绑定存回群记录。
+/// find-or-create，成功后立刻经 binding_tx 把 muse:// 绑定交
+/// 调用方落盘（上游 v0.9.14 即时落盘切片，不等回合结束）；
+/// 回合结束的 outcome 仍带 thread_url 兜底。
 /// 本函数所有 FallbackWebView 都发生在提问发出之前；群聊调用方
 /// 对 Muse 不再回退网页（网页只能进主聊），直接定版报错。
 #[allow(clippy::too_many_arguments)]
@@ -4745,6 +4735,7 @@ pub async fn send_group_session_stream_reply(
   prompt: &str,
   attachments: &[DirectUploadAttachment],
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  binding_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
@@ -4759,6 +4750,7 @@ pub async fn send_group_session_stream_reply(
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::Blocked(m) => return ProtocolOutcome::Blocked(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
     ProtocolOutcome::SentUnconfirmed { reason, .. } => {
       return ProtocolOutcome::FallbackWebView(reason)
@@ -4767,6 +4759,7 @@ pub async fn send_group_session_stream_reply(
   };
 
   let bound_sid = bound_thread_url.and_then(parse_muse_session_id_from_thread_url);
+  let had_bound_sid = bound_sid.is_some();
   let sid = if let Some(bound_sid) = bound_sid {
     // 只读预检：绑定会话已被删/归档到不可读时，在提问发出之前
     // 明确报错，让用户在群设置里重置会话；不自动新建、不重发。
@@ -4810,6 +4803,19 @@ pub async fn send_group_session_stream_reply(
       Err(err) => return ProtocolOutcome::FallbackWebView(err),
     }
   };
+
+  // ensure 出的新专属会话（或重置标记后新建）立刻回传绑定，
+  // 调用方守卫落盘；已有绑定不重复发。只发校验过的
+  // muse://session/<id>，绝不发主聊/网页 URL。
+  if !had_bound_sid {
+    if let Some(tx) = &binding_tx {
+      let url = format_muse_session_thread_url(&sid);
+      if parse_muse_session_id_from_thread_url(&url).is_some() {
+        let _ = tx.send(url);
+      }
+    }
+  }
+  drop(binding_tx);
 
   let res = send_on_connected_muse(
     &mut conn,
@@ -4952,6 +4958,7 @@ pub async fn resolve_approval_and_resume_in_session(
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::Blocked(m) => return ProtocolOutcome::Blocked(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
     // 建连在提问/审批决定发出之前，实际不会待确认；保底回退。
     ProtocolOutcome::SentUnconfirmed { reason, .. } => {
@@ -5496,6 +5503,7 @@ pub async fn sync_session_reply_or_approval(
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::Blocked(m) => return ProtocolOutcome::Blocked(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
     ProtocolOutcome::SentUnconfirmed { reason, .. } => {
       return ProtocolOutcome::FallbackWebView(reason)

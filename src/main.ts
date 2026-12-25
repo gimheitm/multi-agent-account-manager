@@ -56,6 +56,7 @@ type AccountDraft = {
   proxyTesting?: boolean;
   proxyTestResult?: ProxyTestResult | null;
   confirmClear?: boolean;
+  clearStillValid?: boolean;
   lightweightChat?: boolean;
   // 自定义头像草稿（仅账号设置弹窗）：undefined = 未动，"" = 恢复默认，data URL = 新头像
   customAvatarDraft?: string | null;
@@ -494,6 +495,14 @@ type ModalMode =
   | ({ kind: "add"; providerId: ProviderId } & AccountDraft)
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
   | { kind: "remove"; account: AccountRecord }
+  | {
+      kind: "clear-confirm";
+      account: AccountRecord;
+      /** confirm = 清理确认；still-valid = 探活拦截后等强制清理。 */
+      stage: "confirm" | "still-valid";
+      saving?: boolean;
+      error?: string;
+    }
   | {
       kind: "external-browser";
       account: AccountRecord;
@@ -3034,6 +3043,8 @@ async function setModal(next: ModalMode): Promise<void> {
     document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus({ preventScroll: true });
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
+  } else if (next.kind === "clear-confirm") {
+    document.querySelector<HTMLButtonElement>("#modal-cancel-btn")?.focus();
   } else if (next.kind === "external-browser") {
     // 不默认聚焦确认键，避免回车误开；先落取消。
     document.querySelector<HTMLButtonElement>("#modal-cancel-btn")?.focus();
@@ -3195,6 +3206,41 @@ async function callCommand(
     if (queued && modal.kind === "none") {
       void callCommand("switch_account", queued.args, queued.optimisticTarget);
     }
+  }
+}
+
+type ClearAccountResult = "cleared" | "still-valid" | "error";
+
+/// 清理登录缓存（上游 v0.9.14 探活拦截）：force=false 时后端先
+/// 只读探活，会话仍有效返回 SESSION_STILL_VALID 前缀错误，这里
+/// 转成 still-valid 让调用方给「仍然强制清理」逃生口；探不到
+/// 后端 fail-open 直接清。错误文案由调用方放进当前弹窗/通知。
+async function runClearAccountData(
+  providerId: ProviderId,
+  uuid: string,
+  force: boolean
+): Promise<{ result: ClearAccountResult; error?: string }> {
+  if (busy) return { result: "error", error: "正在处理其它操作，请稍后再试" };
+  busy = true;
+  saveScrollPosition();
+  try {
+    snapshot = await invoke<ManagerSnapshot>("clear_account_data", {
+      providerId,
+      uuid,
+      force,
+    });
+    syncViewModeFromSnapshot(snapshot);
+    return { result: "cleared" };
+  } catch (err) {
+    const text = String(err);
+    if (text.startsWith("SESSION_STILL_VALID:")) {
+      return { result: "still-valid", error: text.slice("SESSION_STILL_VALID:".length) };
+    }
+    return { result: "error", error: text };
+  } finally {
+    busy = false;
+    render();
+    restoreScrollPosition();
   }
 }
 
@@ -4032,7 +4078,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
           <div class="modal-footer">
-            ${!creating ? `<button id="modal-clear-data-btn" class="btn danger-outline left-action" type="button" ${saving ? "disabled" : ""}>${modal.confirmClear ? "确认清空？" : "清空登录缓存"}</button>` : ""}
+            ${!creating ? `<button id="modal-clear-data-btn" class="btn danger-outline left-action" type="button" ${saving ? "disabled" : ""}>${modal.clearStillValid ? "仍然强制清理" : modal.confirmClear ? "确认清空？" : "清空登录缓存"}</button>` : ""}
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>取消</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? (creating ? "创建中..." : "保存中...") : (creating ? "创建并打开" : "保存")}</button>
           </div>
@@ -4793,6 +4839,25 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()} ${directOverlay}" role="dialog" aria-modal="true">
         ${renderNativeDirectStageCard(state, accProvider, acc, true)}
+      </div>
+    `;
+  }
+  if (modal.kind === "clear-confirm") {
+    const saving = Boolean(modal.saving);
+    const stillValid = modal.stage === "still-valid";
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">${stillValid ? "会话仍然有效" : `清理「${escapeHtml(modal.account.alias)}」并重登`}</div>
+          <div class="modal-desc">${stillValid
+            ? "检测到该账号当前会话仍然有效（服务端校验通过），已拦截清理以免丢失登录态。如确认要切换账号或清理重登，可仍然强制清理。"
+            : "将清除该账号本机登录缓存（Cookie 与存储）并回到登录页，云端账号及历史对话不受影响。清理前会先只读校验会话，仍有效时会再拦一次。"}</div>
+          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>取消</button>
+            <button id="modal-confirm-btn" class="btn danger" type="button" ${saving ? "disabled" : ""}>${saving ? "清理中..." : stillValid ? "仍然强制清理" : "确认清理"}</button>
+          </div>
+        </div>
       </div>
     `;
   }
@@ -11141,11 +11206,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uuid = btn.dataset.reloginUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(btn, provider.id);
-      await callCommand(
-        "clear_account_data",
-        { providerId: targetPid, uuid },
-        { providerId: targetPid, uuid }
-      );
+      const acc = state.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid);
+      if (!acc) return;
+      // 清理不可逆：先确认弹窗，确认后后端探活拦截（上游 v0.9.14）。
+      await setModal({ kind: "clear-confirm", account: acc, stage: "confirm" });
     });
   });
 
@@ -11459,21 +11523,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     currentModal.error = undefined;
     currentModal.saving = true;
     render();
-    let cleared = false;
-    try {
-      cleared = await callCommand("clear_account_data", {
-        providerId: currentModal.account.providerId,
-        uuid: currentModal.account.uuid,
-      });
-    } finally {
-      currentModal.saving = false;
-      if (modal === currentModal && !cleared) {
-        currentModal.confirmClear = false;
-        render();
-      }
-    }
-    if (cleared && modal === currentModal) {
+    const { result, error } = await runClearAccountData(
+      currentModal.account.providerId,
+      currentModal.account.uuid,
+      Boolean(currentModal.clearStillValid)
+    );
+    currentModal.saving = false;
+    if (modal !== currentModal) return;
+    if (result === "cleared") {
       await setModal({ kind: "none" });
+    } else if (result === "still-valid") {
+      // 探活拦截：按钮切「仍然强制清理」逃生口，文案说明原因。
+      currentModal.clearStillValid = true;
+      currentModal.error = error;
+      render();
+    } else {
+      currentModal.confirmClear = false;
+      currentModal.clearStillValid = false;
+      currentModal.error = error;
+      render();
     }
   });
 
@@ -12643,6 +12711,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           snapshot = { ...snapshot, notice: String(err) };
           rerenderPreservingScroll();
         }
+      }
+    } else if (currentModal.kind === "clear-confirm") {
+      if (currentModal.saving) return;
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      const { result, error } = await runClearAccountData(
+        currentModal.account.providerId,
+        currentModal.account.uuid,
+        currentModal.stage === "still-valid"
+      );
+      if (modal !== currentModal) return;
+      currentModal.saving = false;
+      if (result === "cleared") {
+        await setModal({ kind: "none" });
+      } else if (result === "still-valid") {
+        currentModal.stage = "still-valid";
+        render();
+      } else {
+        currentModal.error = error;
+        render();
       }
     } else if (currentModal.kind === "remove") {
       await setModal({ kind: "none" });

@@ -1,7 +1,7 @@
 use crate::protocol_client::{
-  build_protocol_http_client, classify_http_send_error, classify_http_status_after_send,
-  fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome, ProtocolReply,
-  ProtocolSendError,
+  build_protocol_http_client, classify_auth_status, classify_http_send_error,
+  classify_http_status_after_send, fetch_media_as_data_url, AuthStatusClass,
+  DirectUploadAttachment, ProtocolOutcome, ProtocolReply, ProtocolSendError,
 };
 use crate::storage::{DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail};
 use base64::Engine as _;
@@ -73,6 +73,26 @@ fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   h
 }
 
+/// WAF 拦截统一文案：查节点，不是重登。
+fn hark_waf_blocked_message(what: &str) -> String {
+  format!("Hark {what}被风控拦截(403)，请检查代理节点后重试；登录态未清除")
+}
+
+/// 401/403 分类（上游 v0.9.14）：401 恒登出；403 且 body 是
+/// HTML/WAF 页改判 Blocked（查节点）；403 JSON/空/未知保持登出。
+/// 返回 None 表示不是鉴权类状态，调用方走原路径。调用方只在
+/// 401/403 时读 body 传进来，成功路径不额外消费响应。
+fn hark_auth_outcome<T>(status: u16, body: &str, what: &str) -> Option<ProtocolOutcome<T>> {
+  match classify_auth_status(status, body)? {
+    AuthStatusClass::WafBlocked => {
+      Some(ProtocolOutcome::Blocked(hark_waf_blocked_message(what)))
+    }
+    AuthStatusClass::NeedsAuth => {
+      Some(ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string()))
+    }
+  }
+}
+
 pub async fn check_session(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -92,12 +112,18 @@ pub async fn check_session(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 会话检查请求失败: {e}")),
   };
-  if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-  }
+  let status = resp.status().as_u16();
   let Ok(text) = resp.text().await else {
     return ProtocolOutcome::FallbackWebView("读取 Hark 会话响应失败".to_string());
   };
+  if let Some(outcome) = hark_auth_outcome(status, &text, "会话检查") {
+    return outcome;
+  }
+  if !(200..300).contains(&status) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Hark 会话检查返回 HTTP {status}，请检查代理节点或稍后重试"
+    ));
+  }
   let trimmed = text.trim();
   if trimmed == "null" || trimmed.is_empty() {
     return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
@@ -362,10 +388,16 @@ pub async fn fetch_account_status(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("请求 Hark 会话失败: {e}")),
   };
-  if sess_resp.status().as_u16() == 401 || sess_resp.status().as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-  }
+  let sess_status = sess_resp.status().as_u16();
   let sess_text = sess_resp.text().await.unwrap_or_default();
+  if let Some(outcome) = hark_auth_outcome(sess_status, &sess_text, "会话检查") {
+    return outcome;
+  }
+  if !(200..300).contains(&sess_status) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Hark 会话检查返回 HTTP {sess_status}，请检查代理节点或稍后重试"
+    ));
+  }
   let trimmed = sess_text.trim();
   if trimmed == "null" || trimmed.is_empty() {
     return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
@@ -398,10 +430,15 @@ pub async fn fetch_account_status(
     .await
   {
     let code = bill_resp.status().as_u16();
+    let bill_success = bill_resp.status().is_success();
     if code == 401 || code == 403 {
+      let bill_text = bill_resp.text().await.unwrap_or_default();
+      if let Some(outcome) = hark_auth_outcome(code, &bill_text, "额度查询") {
+        return outcome;
+      }
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }
-    if bill_resp.status().is_success() {
+    if bill_success {
       if let Ok(bill_val) = bill_resp.json::<Value>().await {
         if let Some((qt, qp, qd)) = parse_hark_billing_summary(&bill_val) {
           quota_text = qt;
@@ -1063,13 +1100,18 @@ async fn fetch_main_hark_conversation(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 获取主会话失败: {e}")),
   };
-  if main_resp.status().as_u16() == 401 || main_resp.status().as_u16() == 403 {
+  let main_status = main_resp.status().as_u16();
+  let main_success = main_resp.status().is_success();
+  if main_status == 401 || main_status == 403 {
+    let main_text = main_resp.text().await.unwrap_or_default();
+    if let Some(outcome) = hark_auth_outcome(main_status, &main_text, "获取主会话") {
+      return outcome;
+    }
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
-  if !main_resp.status().is_success() {
+  if !main_success {
     return ProtocolOutcome::FallbackWebView(format!(
-      "Hark 主会话返回 HTTP {}",
-      main_resp.status().as_u16()
+      "Hark 主会话返回 HTTP {main_status}"
     ));
   }
   let Ok(main_json) = main_resp.json::<Value>().await else {
@@ -1116,10 +1158,17 @@ async fn upload_hark_attachments(
       .await
       .map_err(|e| format!("Hark 申请上传签名失败: {e}"))?;
     let p_status = presign_resp.status().as_u16();
+    let p_success = presign_resp.status().is_success();
     if p_status == 401 || p_status == 403 {
-      return Err("NEEDS_AUTH:Hark 登录已过期".to_string());
+      let p_text = presign_resp.text().await.unwrap_or_default();
+      return Err(match classify_auth_status(p_status, &p_text) {
+        Some(AuthStatusClass::WafBlocked) => {
+          format!("WAF_BLOCKED:{}", hark_waf_blocked_message("申请上传签名"))
+        }
+        _ => "NEEDS_AUTH:Hark 登录已过期".to_string(),
+      });
     }
-    if !presign_resp.status().is_success() {
+    if !p_success {
       return Err(format!("Hark 上传签名返回 HTTP {p_status}"));
     }
     let pj = presign_resp
@@ -1192,10 +1241,24 @@ async fn upload_hark_attachments(
   Ok(out)
 }
 
-/// 单次 sync/poll。401/403 是登录失效，必须立刻上抛（调用方转
-/// NeedsAuth，绝不能当普通轮询失败吞掉后超时误报「已发送待确认」）；
-/// 其他非 2xx、网络错误、JSON 解析失败都只是这一轮没拿到数据，
-/// 返回 Ok(None) 让调用方按原节奏重试/继续（上游 v0.9.2）。
+/// 发送前（预轮询/审批预轮询）poll 错误转 outcome：登录失效
+/// NeedsAuth，WAF 拦截 Blocked 终止本轮（提问/决定确认未发，
+/// 不回退网页、不清登录态）。
+fn hark_pre_send_poll_outcome(err: &str) -> ProtocolOutcome<ProtocolReply> {
+  if let Some(rest) = err.strip_prefix("WAF_BLOCKED:") {
+    ProtocolOutcome::Blocked(rest.to_string())
+  } else {
+    let msg = err.strip_prefix("NEEDS_AUTH:").unwrap_or(err).to_string();
+    ProtocolOutcome::NeedsAuth(msg)
+  }
+}
+
+/// 单次 sync/poll。401 恒登录失效、403 JSON/空/未知同理，必须
+/// 立刻上抛 NEEDS_AUTH（绝不能当普通轮询失败吞掉后超时误报
+/// 「已发送待确认」）；403 HTML/WAF 页上抛 WAF_BLOCKED（查节点，
+/// 上游 v0.9.14），调用方按发送前/后分别终止本轮；其他非 2xx、
+/// 网络错误、JSON 解析失败都只是这一轮没拿到数据，返回 Ok(None)
+/// 让调用方按原节奏重试/继续（上游 v0.9.2）。
 async fn poll_hark_once(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -1220,10 +1283,17 @@ async fn poll_hark_once(
     Err(_) => return Ok(None),
   };
   let status = resp.status().as_u16();
+  let success = resp.status().is_success();
   if status == 401 || status == 403 {
-    return Err("NEEDS_AUTH:Hark 登录已过期".to_string());
+    let body = resp.text().await.unwrap_or_default();
+    return Err(match classify_auth_status(status, &body) {
+      Some(AuthStatusClass::WafBlocked) => {
+        format!("WAF_BLOCKED:{}", hark_waf_blocked_message("轮询"))
+      }
+      _ => "NEEDS_AUTH:Hark 登录已过期".to_string(),
+    });
   }
-  if !resp.status().is_success() {
+  if !success {
     return Ok(None);
   }
   Ok(resp.json::<Value>().await.ok())
@@ -1269,6 +1339,16 @@ async fn poll_hark_reply(
   while Instant::now() < idle_deadline && Instant::now() < hard_deadline {
     match poll_hark_once(client, cookie_header, cid, manager_id).await {
       Err(e) => {
+        // 提问已被服务端接受：WAF 拦轮询立刻终止本轮标待确认
+        // （不清登录态/额度、不无限重试到超时），回复可能已在
+        // 服务端，靠同步回复/前往查看；真登出仍 NeedsAuth。
+        if let Some(rest) = e.strip_prefix("WAF_BLOCKED:") {
+          return ProtocolOutcome::SentUnconfirmed {
+            partial_text: last_emitted.clone(),
+            thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+            reason: rest.to_string(),
+          };
+        }
         let msg = e.strip_prefix("NEEDS_AUTH:").unwrap_or(&e).to_string();
         return ProtocolOutcome::NeedsAuth(msg);
       }
@@ -1419,6 +1499,7 @@ pub async fn send_and_poll_reply(
     match fetch_main_hark_conversation(&client, cookie_header, tz).await {
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+      ProtocolOutcome::Blocked(m) => return ProtocolOutcome::Blocked(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
       // 取主会话在提问发出之前，实际不会待确认；保底回退。
       ProtocolOutcome::SentUnconfirmed { reason, .. } => {
@@ -1440,10 +1521,7 @@ pub async fn send_and_poll_reply(
   let mut pre_poll_ok = false;
   for _ in 0..2 {
     match poll_hark_once(&client, cookie_header, &cid, &manager_id).await {
-      Err(e) => {
-        let msg = e.strip_prefix("NEEDS_AUTH:").unwrap_or(&e).to_string();
-        return ProtocolOutcome::NeedsAuth(msg);
-      }
+      Err(e) => return hark_pre_send_poll_outcome(&e),
       Ok(Some(pre_json)) => {
         if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
           for fr in frames {
@@ -1477,6 +1555,7 @@ pub async fn send_and_poll_reply(
       cid = match fetch_main_hark_conversation(&client, cookie_header, tz).await {
         ProtocolOutcome::Ok(c) => c,
         ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+        ProtocolOutcome::Blocked(m) => return ProtocolOutcome::Blocked(m),
         ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
         // 同上：绑定会话被 4xx 明确拒绝后才走到这里，提问确认没发。
         ProtocolOutcome::SentUnconfirmed { reason, .. } => {
@@ -1493,10 +1572,7 @@ pub async fn send_and_poll_reply(
       before_ids.clear();
       pre_poll_ok = false;
       match poll_hark_once(&client, cookie_header, &cid, &manager_id).await {
-        Err(e) => {
-          let msg = e.strip_prefix("NEEDS_AUTH:").unwrap_or(&e).to_string();
-          return ProtocolOutcome::NeedsAuth(msg);
-        }
+        Err(e) => return hark_pre_send_poll_outcome(&e),
         Ok(Some(pre_json)) => {
           if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
             for fr in frames {
@@ -1524,6 +1600,9 @@ pub async fn send_and_poll_reply(
         Err(e) => {
           if let Some(rest) = e.strip_prefix("NEEDS_AUTH:") {
             return ProtocolOutcome::NeedsAuth(rest.to_string());
+          }
+          if let Some(rest) = e.strip_prefix("WAF_BLOCKED:") {
+            return ProtocolOutcome::Blocked(rest.to_string());
           }
           return ProtocolOutcome::FallbackWebView(e);
         }
@@ -1565,10 +1644,17 @@ pub async fn send_and_poll_reply(
       }
     };
     let status = send_resp.status().as_u16();
+    let send_success = send_resp.status().is_success();
     if status == 401 || status == 403 {
+      // 服务端明确拒绝（提问未被接受）：WAF 页改判查节点终止
+      // 本轮，不清登录态；JSON/空/未知保持登出。
+      let send_text = send_resp.text().await.unwrap_or_default();
+      if let Some(outcome) = hark_auth_outcome(status, &send_text, "发送") {
+        return outcome;
+      }
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }
-    if send_resp.status().is_success() {
+    if send_success {
       send_ok = true;
       break;
     }
@@ -1680,10 +1766,7 @@ pub async fn resolve_approval_and_resume_with_ignored(
   // 审批决定之前就返回 NeedsAuth，而不是等 tool-response 才暴露；
   // 决定尚未提交，用户重新登录后可安全重试审批。
   match poll_hark_once(&client, cookie_header, cid, &manager_id).await {
-    Err(e) => {
-      let msg = e.strip_prefix("NEEDS_AUTH:").unwrap_or(&e).to_string();
-      return ProtocolOutcome::NeedsAuth(msg);
-    }
+    Err(e) => return hark_pre_send_poll_outcome(&e),
     Ok(Some(pre_json)) => {
       if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
         for fr in frames {
@@ -1841,12 +1924,19 @@ pub async fn resolve_approval_and_resume_with_ignored(
     }
   }
   let status = resp.status().as_u16();
+  let resp_success = resp.status().is_success();
   if status == 401 || status == 403 {
+    // 决定被明确拒绝（未提交成功）：WAF 页改判查节点，不清
+    // 登录态，用户换节点后可重试审批；其余保持登出。
+    let resp_text = resp.text().await.unwrap_or_default();
+    if let Some(outcome) = hark_auth_outcome(status, &resp_text, "提交审批") {
+      return outcome;
+    }
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
   // 404/409/410 = 审批已被服务端处理/取消，按已解决继续轮询，
   // 不能回退网页重发（上游 v0.9.0）。
-  if !resp.status().is_success() && !matches!(status, 404 | 409 | 410) {
+  if !resp_success && !matches!(status, 404 | 409 | 410) {
     let snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
     return ProtocolOutcome::from_send_error(
       ProtocolSendError {

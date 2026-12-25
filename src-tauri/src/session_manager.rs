@@ -1285,8 +1285,20 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               cache: 'no-store',
               headers: { Accept: 'application/json' }
             });
-            if (r2 && (r2.status === 401 || r2.status === 403)) {
-              markAuthInvalid('auth_check_' + r2.status);
+            if (r2 && r2.status === 401) {
+              markAuthInvalid('auth_check_401');
+              return;
+            }
+            if (r2 && r2.status === 403) {
+              // WAF 挑战页是 HTML：风控拦截不是登录过期，不清额度
+              // 不判失效（上游 v0.9.14）。只对 HTML content-type
+              // 豁免，JSON/空/未知 403 仍判失效。
+              const r2ct = ((r2.headers && r2.headers.get('content-type')) || '').toLowerCase();
+              if (!r2ct.includes('text/html')) {
+                markAuthInvalid('auth_check_403');
+              } else {
+                authCheck.checkedAt = Date.now();
+              }
               return;
             }
             if (r2 && r2.ok) {
@@ -1743,7 +1755,10 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                   }
                 } else if (res.status === 403 && initHost.endsWith('muse.ai')) {
                   if (reqPath === '/api/auth/check') {
-                    markAuthInvalid('auth_check_403');
+                    // HTML 403 = WAF 挑战页，豁免（同上）；其余照判。
+                    if (!ct.toLowerCase().includes('text/html')) {
+                      markAuthInvalid('auth_check_403');
+                    }
                   } else if (ct.includes('json') && !skipBodyClone) {
                     res.clone().text().then((body) => {
                       if (/"type"\s*:\s*"checkpointRequired"|"error"\s*:\s*"Authentication required"|"invalidation"/i.test(body)) {
@@ -6440,6 +6455,15 @@ fn finalize_protocol_approval_outcome(
         reason: format!("审批续跑时登录失效: {reason}"),
       }
     }
+    // 原提问已发出、审批已提交过：续跑被 WAF 拦同样不能整轮
+    // 重发，标待确认保留正文（不清登录态，文案带查节点）。
+    crate::protocol_client::ProtocolOutcome::Blocked(reason) if rounds > 0 => {
+      crate::protocol_client::ProtocolOutcome::SentUnconfirmed {
+        partial_text: base_text,
+        thread_url: last_thread_url,
+        reason: format!("审批续跑被风控拦截: {reason}"),
+      }
+    }
     other => other,
   }
 }
@@ -11007,6 +11031,7 @@ impl SessionManager {
         }
         // 状态同步只读不发提问，实际不会待确认；与回退一样只报通知。
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err)
+        | crate::protocol_client::ProtocolOutcome::Blocked(err)
         | crate::protocol_client::ProtocolOutcome::SentUnconfirmed { reason: err, .. } => {
           let mut locked = self.inner.lock().await;
           if emit_notice {
@@ -11059,6 +11084,7 @@ impl SessionManager {
         }
         // 状态同步只读不发提问，实际不会待确认；与回退一样只报通知。
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err)
+        | crate::protocol_client::ProtocolOutcome::Blocked(err)
         | crate::protocol_client::ProtocolOutcome::SentUnconfirmed { reason: err, .. } => {
           let mut locked = self.inner.lock().await;
           if emit_notice {
@@ -11815,7 +11841,8 @@ impl SessionManager {
             )
             .await;
         }
-        crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(msg)
+        | crate::protocol_client::ProtocolOutcome::Blocked(msg) => {
           mgr
             .update_direct_reply(
               &app_handle,
@@ -12354,7 +12381,8 @@ impl SessionManager {
             )
             .await;
         }
-        crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(msg)
+        | crate::protocol_client::ProtocolOutcome::Blocked(msg) => {
           mgr
             .update_direct_reply(
               &app_handle,
@@ -12869,11 +12897,90 @@ impl SessionManager {
     }
   }
 
+  /// 清缓存前只读探活（上游 v0.9.14）：经账号代理校验会话是否
+  /// 仍有效。只读——不刷额度、不回写任何状态（Muse auth_check /
+  /// Hark get-session / Today /api/token 验会话，token 现造现弃
+  /// 不存储，与页面自身探针同一端点）。探不到（无 Cookie/代理
+  /// 解析失败/网络错误/超时/非 Ok）一律 false，调用方 fail-open
+  /// 放行清理，绝不因探活失败拦住用户。
+  async fn probe_account_session_still_valid(&self, app: &AppHandle, key: &AccountKey) -> bool {
+    if !key.provider_id.is_builtin() {
+      return false;
+    }
+    let proxy_url = {
+      let locked = self.inner.lock().await;
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      else {
+        return false;
+      };
+      if acc.auth_state != AuthState::Authenticated {
+        return false;
+      }
+      match Self::resolve_account_effective_proxy(&locked.store, acc) {
+        Ok(proxy) => proxy,
+        Err(_) => return false,
+      }
+    };
+    let cookie_header = self
+      .read_protocol_cookie_header_for_key(app, key)
+      .await
+      .unwrap_or_default();
+    if cookie_header.trim().is_empty() {
+      return false;
+    }
+    let probe = async {
+      if key.provider_id.is_muse() {
+        matches!(
+          crate::protocol_muse::auth_check(proxy_url.as_ref(), &cookie_header).await,
+          crate::protocol_client::ProtocolOutcome::Ok(_)
+        )
+      } else if key.provider_id.is_hark() {
+        matches!(
+          crate::protocol_hark::check_session(proxy_url.as_ref(), &cookie_header).await,
+          crate::protocol_client::ProtocolOutcome::Ok(_)
+        )
+      } else if key.provider_id.is_today() {
+        // Today 无 auth/check 端点：POST /api/token 靠 session
+        // cookie，200 = 会话有效（页面探针同法）。返回的 token
+        // 直接丢弃，不缓存不回写。
+        let Ok(client) =
+          crate::protocol_client::build_protocol_http_client(proxy_url.as_ref(), 10)
+        else {
+          return false;
+        };
+        let mut req = client
+          .post("https://todayai.cn/api/token")
+          .header(reqwest::header::CONTENT_TYPE, "application/json")
+          .header(reqwest::header::ACCEPT, "application/json")
+          .header(reqwest::header::ORIGIN, "https://todayai.cn")
+          .header(reqwest::header::REFERER, "https://todayai.cn/")
+          .json(&serde_json::json!({
+            "audience": "https://api.todayai.cn",
+            "expiresIn": 3600
+          }));
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(&cookie_header) {
+          req = req.header(reqwest::header::COOKIE, v);
+        }
+        matches!(req.send().await, Ok(resp) if resp.status().is_success())
+      } else {
+        false
+      }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), probe)
+      .await
+      .unwrap_or(false)
+  }
+
   pub async fn clear_account_data(
     self: &Arc<Self>,
     app: &AppHandle,
     raw_provider: &str,
     raw_uuid: &str,
+    force: bool,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -12881,6 +12988,15 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
+
+    // 探活拦截：会话仍有效时先拦下（误清丢登录态），前端据
+    // SESSION_STILL_VALID 前缀给「仍然强制清理」逃生口，force
+    // 时跳过探活直接清。探活失败 fail-open，不拦。
+    if !force && self.probe_account_session_still_valid(app, &key).await {
+      return Err(
+        "SESSION_STILL_VALID:检测到该账号当前会话仍然有效（服务端校验通过），已拦截清理以免丢失登录态；如确认要清理重登，请点击「仍然强制清理」。".to_string(),
+      );
+    }
 
     self.invalidate_windows_protocol_cookie_cache(&key);
     self.invalidate_sync_cookie_cache(&key);
@@ -13329,7 +13445,8 @@ impl SessionManager {
         self.invalidate_windows_protocol_cookie_cache(&key);
         Err(msg)
       }
-      crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(msg)
+      | crate::protocol_client::ProtocolOutcome::Blocked(msg) => Err(msg),
       // 伴侣出错即停任务、不会自动重试这一步；文案说明请求可能已执行，
       // 免得用户以为没发出去又手动再跑一遍。
       crate::protocol_client::ProtocolOutcome::SentUnconfirmed { reason, .. } => {
@@ -23564,6 +23681,24 @@ impl SessionManager {
     member_key: &AccountKey,
     thread_url: String,
   ) {
+    self
+      .save_group_thread_url_binding_guarded(app, group_id, member_key, thread_url, None)
+      .await;
+  }
+
+  /// 带守卫的绑定落盘（上游 v0.9.14 即时落盘切片）：expected 为
+  /// Some(回合开始时的绑定) 时，只有当前绑定仍等于它（或已是
+  /// 要存的新值）才写；回合中途用户重置会话留下的
+  /// muse://session-reset/<ts> 标记绝不被本轮旧结果覆盖。
+  /// expected=None 表示不守卫（网页路径等既有调用）。
+  async fn save_group_thread_url_binding_guarded(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    thread_url: String,
+    expected_current: Option<Option<&str>>,
+  ) {
     let Ok(parsed_url) = Url::parse(&thread_url) else {
       return;
     };
@@ -23593,6 +23728,16 @@ impl SessionManager {
       else {
         return;
       };
+      if let Some(expected) = expected_current {
+        let current = g
+          .thread_bindings
+          .iter()
+          .find(|tb| &tb.member == member_key)
+          .map(|tb| tb.thread_url.as_str());
+        if current != expected && current != Some(thread_url.as_str()) {
+          return;
+        }
+      }
       if let Some(existing) = g
         .thread_bindings
         .iter_mut()
@@ -24851,7 +24996,29 @@ impl SessionManager {
       } else {
         format!("叠号群聊 · {group_name}（{group_short_id}）")
       };
-      crate::protocol_muse::send_group_session_stream_reply(
+      // 即时落盘（上游 v0.9.14 切片）：ensure 出专属会话后立刻
+      // 经通道存绑定，不等回合结束——长回合中途被杀也不丢绑定、
+      // 不会再建新会话。守卫防覆盖回合中途的用户重置标记。
+      let (bind_tx, mut bind_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+      let mgr_bind = Arc::clone(self);
+      let app_bind = app.clone();
+      let gid_bind = group_id.to_string();
+      let key_bind = member_key.clone();
+      let expected_bind = bound_thread_url.clone();
+      let bind_handle = tauri::async_runtime::spawn(async move {
+        while let Some(new_url) = bind_rx.recv().await {
+          mgr_bind
+            .save_group_thread_url_binding_guarded(
+              &app_bind,
+              &gid_bind,
+              &key_bind,
+              new_url,
+              Some(expected_bind.as_deref()),
+            )
+            .await;
+        }
+      });
+      let outcome = crate::protocol_muse::send_group_session_stream_reply(
         &member_key.uuid,
         &muse_group_title,
         bound_thread_url.as_deref(),
@@ -24860,8 +25027,11 @@ impl SessionManager {
         &prompt,
         &upload_attachments,
         Some(prog_tx.clone()),
+        Some(bind_tx),
       )
-      .await
+      .await;
+      let _ = bind_handle.await;
+      outcome
     };
     let outcome = auto_resolve_protocol_approvals(
       &member_key.provider_id,
@@ -24908,7 +25078,13 @@ impl SessionManager {
         let muse_followup_media_count = reply.media.len();
         if let Some(new_thread_url) = reply.thread_url {
           self
-            .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
+            .save_group_thread_url_binding_guarded(
+              app,
+              group_id,
+              member_key,
+              new_thread_url,
+              Some(bound_thread_url.as_deref()),
+            )
             .await;
         }
         if !reply.media.is_empty() {
@@ -24974,9 +25150,22 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsApproval {
         partial_text,
+        thread_url,
         approval,
-        ..
       } => {
+        // 专属会话绑定不能丢（上游 v0.9.14）：审批挂起期间绑定
+        // 已落盘，下一轮/续跑都进同一会话；守卫防覆盖重置标记。
+        if let Some(new_thread_url) = thread_url {
+          self
+            .save_group_thread_url_binding_guarded(
+              app,
+              group_id,
+              member_key,
+              new_thread_url,
+              Some(bound_thread_url.as_deref()),
+            )
+            .await;
+        }
         let err_msg = if self.auto_approve.load(Ordering::SeqCst)
           && is_dangerous_protocol_approval(&approval)
         {
@@ -25014,7 +25203,13 @@ impl SessionManager {
         );
         if let Some(new_thread_url) = thread_url {
           self
-            .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
+            .save_group_thread_url_binding_guarded(
+              app,
+              group_id,
+              member_key,
+              new_thread_url,
+              Some(bound_thread_url.as_deref()),
+            )
             .await;
         }
         // Error 状态自带现成的「重试 / 同步回复 / 前往查看」入口，且不新增
@@ -25036,6 +25231,27 @@ impl SessionManager {
               "{}可先点「同步回复」或「前往查看」。",
               crate::protocol_client::sent_unconfirmed_message(&reason)
             ))),
+            true,
+          )
+          .await;
+        Some(GroupMemberTurnOutcome::SentNoResend)
+      }
+      crate::protocol_client::ProtocolOutcome::Blocked(reason) => {
+        eprintln!(
+          "[protocol] {:?} {} -> Blocked: {}",
+          member_key.provider_id, member_key.uuid, reason
+        );
+        // WAF 拦截：提问确认未被接受，但不回退网页、不自动选号
+        // 换号重发（同一节点大概率再撞），定版 Error 等查节点后
+        // 手动重试；登录态/额度不动。
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            None,
+            Some(Some(reason)),
             true,
           )
           .await;

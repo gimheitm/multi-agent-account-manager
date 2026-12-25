@@ -2306,6 +2306,77 @@ pub async fn test_webdav_connection(
   })
 }
 
+/// 祖先目录深度上限：配置路径再深也只建这么多层，防异常深路径
+/// 一次打出几十个 MKCOL。
+const WEBDAV_MAX_ANCESTOR_DIRS: usize = 8;
+
+/// 需要逐层 MKCOL 的祖先目录（上游 v0.9.14）：full_url 的每一层
+/// 父目录，从浅到深。只建配置路径内/以下的目录——不建根目录，
+/// 首段 dav/webdav 是服务商固定根（坚果云等），跳过不建；深度
+/// 超上限时只保留最深的上限层（浅层多半已存在）。
+fn webdav_ancestor_dir_urls(full_url: &str) -> Vec<String> {
+  let Ok(parsed) = Url::parse(full_url) else {
+    return Vec::new();
+  };
+  let segments: Vec<&str> = parsed
+    .path()
+    .split('/')
+    .filter(|seg| !seg.is_empty())
+    .collect();
+  if segments.len() <= 1 {
+    return Vec::new();
+  }
+  let dir_segments = &segments[..segments.len() - 1];
+  let mut out = Vec::new();
+  let mut acc = String::new();
+  for (idx, seg) in dir_segments.iter().enumerate() {
+    acc.push('/');
+    acc.push_str(seg);
+    if idx == 0 && (seg.eq_ignore_ascii_case("dav") || seg.eq_ignore_ascii_case("webdav")) {
+      continue;
+    }
+    let mut dir_url = parsed.clone();
+    dir_url.set_path(&format!("{acc}/"));
+    out.push(dir_url.to_string());
+  }
+  if out.len() > WEBDAV_MAX_ANCESTOR_DIRS {
+    out.drain(..out.len() - WEBDAV_MAX_ANCESTOR_DIRS);
+  }
+  out
+}
+
+fn is_webdav_root_dir_url(dir_url: &str) -> bool {
+  let Ok(parsed) = Url::parse(dir_url) else {
+    return false;
+  };
+  let trimmed = parsed.path().trim_matches('/');
+  trimmed.is_empty()
+    || trimmed.eq_ignore_ascii_case("dav")
+    || trimmed.eq_ignore_ascii_case("webdav")
+}
+
+/// 逐层 MKCOL 祖先目录：201 建成、405 已存在都继续下一层；
+/// 401/403 立停并报认证失败（再试 PUT 也只会同样失败）；
+/// 其余状态继续（最后一层失败由重试 PUT 的状态码定版诊断）。
+async fn ensure_webdav_parent_dirs(
+  app: &tauri::AppHandle,
+  full_url: &str,
+  username: &str,
+  password: &str,
+) -> Result<(), String> {
+  let mkcol_headers = build_webdav_headers(username, password, None);
+  for dir_url in webdav_ancestor_dir_urls(full_url) {
+    if let Ok((status, _)) =
+      webdav_http_request(app, "MKCOL", &dir_url, mkcol_headers.clone(), None).await
+    {
+      if status == 401 || status == 403 {
+        return Err("WebDAV 认证失败，请检查账号或应用密码".to_string());
+      }
+    }
+  }
+  Ok(())
+}
+
 pub async fn upload_webdav_bundle(
   app: &tauri::AppHandle,
   raw_url: &str,
@@ -2316,30 +2387,54 @@ pub async fn upload_webdav_bundle(
 ) -> Result<String, String> {
   let (base_dir_url, clean_filename, full_url) = normalize_webdav_target(raw_url, raw_filename)?;
   let headers = build_webdav_headers(username, password, Some("application/json; charset=utf-8"));
-  #[cfg_attr(target_os = "android", allow(unused_mut))]
   let (mut status, _) =
     webdav_http_request(app, "PUT", &full_url, headers.clone(), Some(encrypted_json.clone())).await?;
-  #[cfg(not(target_os = "android"))]
-  if status == 409 || status == 404 {
-    let mkcol_headers = build_webdav_headers(username, password, None);
-    let _ = webdav_http_request(app, "MKCOL", &base_dir_url, mkcol_headers.clone(), None).await;
-    if let Some((sub_parent, _)) = clean_filename.rsplit_once('/') {
-      if let Ok(base_parsed) = Url::parse(&base_dir_url) {
-        if let Ok(sub_url) = base_parsed.join(&format!("{sub_parent}/")) {
-          let _ = webdav_http_request(app, "MKCOL", sub_url.as_str(), mkcol_headers, None).await;
-        }
-      }
-    }
+  // 祖先目录缺失（404/409）或根目录拒写（405）：逐层 MKCOL 后
+  // 重试一次。桌面与 Android 共用（mobile HTTP 通道同样支持
+  // MKCOL），不再像旧版只建基目录+一级、Android 无兜底。
+  // PUT/MKCOL 重定向仍只跟 307/308（#86 语义不动）。
+  if matches!(status, 404 | 405 | 409) && !webdav_ancestor_dir_urls(&full_url).is_empty() {
+    ensure_webdav_parent_dirs(app, &full_url, username, password).await?;
     (status, _) = webdav_http_request(app, "PUT", &full_url, headers, Some(encrypted_json)).await?;
   }
-  #[cfg(target_os = "android")]
-  let _ = (base_dir_url, clean_filename);
   match status {
     200..=299 => Ok(full_url),
     401 | 403 => Err("WebDAV 认证失败，请检查账号或应用密码".to_string()),
     404 | 409 => Err(format!(
       "远端目录不存在（HTTP {status}），请先在 WebDAV 网盘中创建对应目录"
     )),
+    405 => {
+      // 405 诊断（上游 v0.9.14）：先 PROPFIND 看目标是不是已
+      // 存在的目录（文件名填成了目录名），再看是不是根目录拒写。
+      let mut propfind_headers = build_webdav_headers(username, password, None);
+      propfind_headers.insert("Depth".to_string(), "0".to_string());
+      let is_collection = match webdav_http_request(
+        app,
+        "PROPFIND",
+        &full_url,
+        propfind_headers,
+        None,
+      )
+      .await
+      {
+        Ok((207, body)) => {
+          let lower = body.to_ascii_lowercase();
+          lower.contains("collection>")
+            || lower.contains("collection/>")
+            || lower.contains("collection />")
+        }
+        _ => false,
+      };
+      if is_collection {
+        Err(format!(
+          "上传到 WebDAV 失败（HTTP 405）：远端路径「{clean_filename}」是已存在的目录，请将目录填在 WebDAV 地址中，文件名填具体文件（如 maam-sync.maam）"
+        ))
+      } else if is_webdav_root_dir_url(&base_dir_url) && !clean_filename.contains('/') {
+        Err("上传到 WebDAV 失败（HTTP 405）：根目录不允许直接写入文件，请在 WebDAV 地址末尾加上子目录（如 …/dav/diehao/）".to_string())
+      } else {
+        Err("上传到 WebDAV 失败（HTTP 405）：服务端拒绝写入该路径，请检查 WebDAV 地址是否包含独立子目录（如 /dav/diehao/）以及账号写权限".to_string())
+      }
+    }
     _ => Err(format!("上传到 WebDAV 失败（HTTP {status}）")),
   }
 }
@@ -3297,6 +3392,36 @@ mod tests {
       Some("pool-local")
     );
     assert_eq!(merged.proxy_pools.len(), 2);
+  }
+
+  #[test]
+  fn webdav_ancestor_dirs_and_root_detection() {
+    assert_eq!(
+      webdav_ancestor_dir_urls("https://dav.jianguoyun.com/dav/a/b/maam-sync.maam"),
+      vec![
+        "https://dav.jianguoyun.com/dav/a/",
+        "https://dav.jianguoyun.com/dav/a/b/",
+      ]
+    );
+    assert!(webdav_ancestor_dir_urls("https://dav.jianguoyun.com/dav/maam-sync.maam").is_empty());
+    assert!(webdav_ancestor_dir_urls("https://example.com/maam-sync.maam").is_empty());
+    assert_eq!(
+      webdav_ancestor_dir_urls("https://example.com/x/y/maam-sync.maam"),
+      vec!["https://example.com/x/", "https://example.com/x/y/"]
+    );
+    // 深度上限：只保留最深的 8 层。
+    let deep = format!(
+      "https://example.com/{}/maam-sync.maam",
+      (1..=12).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/")
+    );
+    let dirs = webdav_ancestor_dir_urls(&deep);
+    assert_eq!(dirs.len(), WEBDAV_MAX_ANCESTOR_DIRS);
+    assert!(dirs[0].ends_with("/d5/"));
+    assert!(dirs[7].ends_with("/d12/"));
+    assert!(is_webdav_root_dir_url("https://dav.jianguoyun.com/dav/"));
+    assert!(is_webdav_root_dir_url("https://example.com/WebDAV/"));
+    assert!(is_webdav_root_dir_url("https://example.com/"));
+    assert!(!is_webdav_root_dir_url("https://dav.jianguoyun.com/dav/diehao/"));
   }
 
   fn webdav_decide(

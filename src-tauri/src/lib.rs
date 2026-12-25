@@ -1093,11 +1093,14 @@ async fn clear_account_data(
   webview: tauri::Webview,
   provider_id: String,
   uuid: String,
+  force: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以清理账号缓存".to_string());
   }
-  mgr.clear_account_data(&app, &provider_id, &uuid).await
+  mgr
+    .clear_account_data(&app, &provider_id, &uuid, force.unwrap_or(false))
+    .await
 }
 
 #[tauri::command]
