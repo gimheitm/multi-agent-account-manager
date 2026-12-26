@@ -1796,53 +1796,135 @@ impl MuseNoiseConn {
         return None;
       }
     };
-    let arr = val
-      .get("pending_approvals")
-      .or_else(|| val.get("pending"))
-      .or_else(|| val.get("approvals"))
-      .or_else(|| val.get("items"))
-      .or_else(|| {
-        val.get("data").and_then(|d| {
-          d.get("pending_approvals")
-            .or_else(|| d.get("pending"))
-            .or_else(|| d.get("approvals"))
-        })
-      })
-      .and_then(|v| v.as_array())
-      .or_else(|| val.as_array())?;
-    for raw_item in arr {
-      // 上游 v0.9.5 解析放宽：条目可被 approval 字段包裹；状态判定
-      // 改终态黑名单，未知状态当 pending；aid 字段多别名。
-      let item = raw_item.get("approval").unwrap_or(raw_item);
-      let st = item
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("pending")
-        .trim()
-        .to_ascii_lowercase();
-      if is_muse_terminal_approval_status(&st) {
-        continue;
+    select_pending_muse_approval(&val, ignored_ids, clean_sid)
+  }
+}
+
+/// /approvals 响应里所有审批条目（上游 v0.9.15 review 型审批）：
+/// 旧四键之外加 pending_reviews/reviews/task_approvals，顶层与
+/// data 下都收，全部合并而不是取第一个出现的键——review 卡常与
+/// 普通审批并存于不同键，只取一键会漏。条目可被
+/// approval/review/task_approval 包裹。
+fn muse_approval_items(val: &Value) -> Vec<&Value> {
+  const KEYS: [&str; 7] = [
+    "pending_approvals",
+    "pending",
+    "approvals",
+    "items",
+    "pending_reviews",
+    "reviews",
+    "task_approvals",
+  ];
+  let mut out: Vec<&Value> = Vec::new();
+  for holder in [Some(val), val.get("data")].into_iter().flatten() {
+    for key in KEYS {
+      if let Some(arr) = holder.get(key).and_then(|v| v.as_array()) {
+        out.extend(arr.iter());
       }
-      let aid = muse_approval_id_of(item)
-        .or_else(|| muse_approval_id_of(raw_item))
-        .unwrap_or_default();
-      if aid.is_empty() || ignored_ids.contains(&aid) {
-        continue;
+    }
+  }
+  if out.is_empty() {
+    if let Some(arr) = val.as_array() {
+      out.extend(arr.iter());
+    }
+  }
+  out
+}
+
+fn muse_approval_unwrap(raw_item: &Value) -> &Value {
+  raw_item
+    .get("approval")
+    .or_else(|| raw_item.get("review"))
+    .or_else(|| raw_item.get("task_approval"))
+    .unwrap_or(raw_item)
+}
+
+/// 条目关联的全部会话号：review 型审批常挂子任务会话，本会话号
+/// 在 parent/root/thread 字段里。收集全了才能精确匹配；不做
+/// 上游的跨会话兜底（allow_newly_appeared_any_session），群聊
+/// 里误抓别的会话的卡比漏卡更糟。
+fn muse_approval_session_ids(item: &Value, raw_item: &Value) -> Vec<String> {
+  const KEYS: [&str; 16] = [
+    "session_id",
+    "sessionId",
+    "conversation_id",
+    "conversationId",
+    "parent_session_id",
+    "parentSessionId",
+    "root_session_id",
+    "rootSessionId",
+    "thread_id",
+    "threadId",
+    "parent_thread_id",
+    "root_thread_id",
+    "child_session_id",
+    "subagent_session_id",
+    "task_session_id",
+    "origin_session_id",
+  ];
+  let mut out: Vec<String> = Vec::new();
+  let mut push = |v: Option<&str>| {
+    if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
+      if !out.iter().any(|x| x == v) {
+        out.push(v.to_string());
       }
-      // 群聊专属会话只认本会话的审批：审批条目带了会话号且
-      // 不等就跳过，避免把主聊/别的旁聊的审批误抓进群回合。
-      // 条目没带会话号时保持旧行为（服务端不保证都带）。
-      if let Some(sid) = clean_sid {
-        if let Some(item_sid) = muse_approval_session_of(item) {
-          if item_sid != sid {
-            continue;
-          }
+    }
+  };
+  for holder in [item, raw_item] {
+    for key in KEYS {
+      push(holder.get(key).and_then(|v| v.as_str()));
+    }
+    for key in ["session_ids", "sessionIds"] {
+      if let Some(arr) = holder.get(key).and_then(|v| v.as_array()) {
+        for v in arr {
+          push(v.as_str());
         }
       }
-      return Some(build_muse_approval_request(item, aid));
     }
-    None
+    for key in ["session", "thread", "parent_session", "root_session"] {
+      if let Some(obj) = holder.get(key) {
+        push(obj.get("id").and_then(|v| v.as_str()));
+        push(obj.get("session_id").and_then(|v| v.as_str()));
+      }
+    }
   }
+  out
+}
+
+fn select_pending_muse_approval(
+  val: &Value,
+  ignored_ids: &HashSet<String>,
+  clean_sid: Option<&str>,
+) -> Option<DirectApprovalRequest> {
+  for raw_item in muse_approval_items(val) {
+    let item = muse_approval_unwrap(raw_item);
+    let st = ["status", "state", "review_state", "reviewState"]
+      .iter()
+      .find_map(|k| item.get(k).and_then(|v| v.as_str()))
+      .unwrap_or("pending")
+      .trim()
+      .to_ascii_lowercase();
+    if is_muse_terminal_approval_status(&st) {
+      continue;
+    }
+    let aid = muse_approval_id_of(item)
+      .or_else(|| muse_approval_id_of(raw_item))
+      .unwrap_or_default();
+    if aid.is_empty() || ignored_ids.contains(&aid) {
+      continue;
+    }
+    // 群聊专属会话只认本会话的审批：条目带了会话号且没有一个
+    // 等于本会话就跳过，避免把主聊/别的旁聊的审批误抓进群回合。
+    // 条目没带会话号时保持旧行为（服务端不保证都带）。
+    if let Some(sid) = clean_sid {
+      let sids = muse_approval_session_ids(item, raw_item);
+      if !sids.is_empty() && !sids.iter().any(|x| x == sid) {
+        continue;
+      }
+    }
+    return Some(build_muse_approval_request(item, aid));
+  }
+  None
 }
 
 /// 终态黑名单（上游 v0.9.5）：未知状态一律当 pending，不漏审批。
@@ -1863,11 +1945,23 @@ fn is_muse_terminal_approval_status(st: &str) -> bool {
       | "canceled"
       | "completed"
       | "failed"
+      | "superseded"
+      | "withdrawn"
+      | "closed"
+      | "merged"
   )
 }
 
 fn muse_approval_id_of(item: &Value) -> Option<String> {
-  ["approval_id", "approvalId", "id", "request_id"]
+  [
+    "approval_id",
+    "approvalId",
+    "review_id",
+    "reviewId",
+    "task_approval_id",
+    "id",
+    "request_id",
+  ]
     .iter()
     .find_map(|k| item.get(k).and_then(|v| v.as_str()))
     .map(str::trim)
@@ -1896,13 +1990,20 @@ fn extract_embedded_muse_approval(
       candidates.push(v);
     }
   }
-  for key in ["approvals", "pending_approvals", "actions"] {
+  for key in [
+    "approvals",
+    "pending_approvals",
+    "actions",
+    "pending_reviews",
+    "reviews",
+    "task_approvals",
+  ] {
     if let Some(arr) = payload.get(key).and_then(|v| v.as_array()) {
       candidates.extend(arr.iter());
     }
   }
   for cand in candidates {
-    let item = cand.get("approval").unwrap_or(cand);
+    let item = muse_approval_unwrap(cand);
     let st = item
       .get("status")
       .and_then(|v| v.as_str())
@@ -2429,13 +2530,100 @@ async fn upload_muse_attachments(
   Ok(items)
 }
 
+/// Noise 握手失败分类：机密实例是终态（重试没用，直接回退网页），
+/// 其余（Msg1/2/3 发送读取解密失败、超时、首帧异常）整轮重试。
+enum NoiseHandshakeErr {
+  Retry(String),
+  Confidential,
+}
+
+/// 在已连上的 WS 上跑完 XX 握手。Msg2 等待期间跳过 Ping/Text/Pong
+/// 等非 Binary 帧（上游 v0.9.12：旧版只认第一帧，Ping 先到就整轮
+/// 失败降级网页），Ping 回 Pong 保活；总时限 15 秒不变。
+async fn muse_noise_handshake(
+  mut ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+) -> Result<MuseNoiseConn, NoiseHandshakeErr> {
+  let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
+  let keypair = builder
+    .generate_keypair()
+    .map_err(|e| NoiseHandshakeErr::Retry(format!("Noise 密钥生成失败: {e}")))?;
+  let mut hs = builder
+    .local_private_key(&keypair.private)
+    .build_initiator()
+    .map_err(|e| NoiseHandshakeErr::Retry(format!("Noise 初始化失败: {e}")))?;
+
+  let mut buf = vec![0u8; 65535];
+  let len1 = hs
+    .write_message(&[], &mut buf)
+    .map_err(|e| NoiseHandshakeErr::Retry(format!("Noise Msg1 失败: {e}")))?;
+  ws.send(Message::Binary(buf[..len1].to_vec().into()))
+    .await
+    .map_err(|_| NoiseHandshakeErr::Retry("Muse Noise Msg1 发送失败".to_string()))?;
+
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+  let msg2 = loop {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+      return Err(NoiseHandshakeErr::Retry(
+        "Muse Noise Msg2 读取超时".to_string(),
+      ));
+    }
+    match tokio::time::timeout(deadline - now, ws.next()).await {
+      Ok(Some(Ok(Message::Binary(b)))) => break b,
+      Ok(Some(Ok(Message::Ping(payload)))) => {
+        let _ = ws.send(Message::Pong(payload)).await;
+      }
+      Ok(Some(Ok(Message::Text(_)))) | Ok(Some(Ok(Message::Pong(_)))) => {}
+      _ => {
+        return Err(NoiseHandshakeErr::Retry(
+          "Muse Noise Msg2 读取失败".to_string(),
+        ))
+      }
+    }
+  };
+  let len2 = hs
+    .read_message(&msg2, &mut buf)
+    .map_err(|e| NoiseHandshakeErr::Retry(format!("Noise Msg2 解密失败: {e}")))?;
+  let payload2 = &buf[..len2];
+  if payload2.windows(12).any(|w| w == b"confidential") {
+    return Err(NoiseHandshakeErr::Confidential);
+  }
+
+  let len3 = hs
+    .write_message(&[], &mut buf)
+    .map_err(|e| NoiseHandshakeErr::Retry(format!("Noise Msg3 失败: {e}")))?;
+  ws.send(Message::Binary(buf[..len3].to_vec().into()))
+    .await
+    .map_err(|_| NoiseHandshakeErr::Retry("Muse Noise Msg3 发送失败".to_string()))?;
+
+  let transport = hs
+    .into_stateless_transport_mode()
+    .map_err(|e| NoiseHandshakeErr::Retry(format!("Noise 切换传输态失败: {e}")))?;
+
+  Ok(MuseNoiseConn {
+    ws,
+    transport,
+    send_nonce: 0,
+    recv_nonce: 0,
+    assemblies: HashMap::new(),
+    next_stream_id: 2,
+    sub_line_buf: String::new(),
+    queued_sub_lines: VecDeque::new(),
+    chat_stream_watch: None,
+  })
+}
+
+/// 整轮重试（上游 v0.9.12）：取凭据→WS 连接→Noise 握手算一轮，
+/// 共 3 轮，轮间 800ms、凭据强制刷新、网关地址首轮用凭据里的、
+/// 后续轮回退默认网关（与旧 WS 重试语义一致）。全程在发送提问
+/// 之前，不触碰 sent-unconfirmed 不重发语义；NeedsAuth/Blocked/
+/// 机密实例是终态不重试。
 async fn connect_muse_noise(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseNoiseConn> {
-  let mut connected_ws = None;
-  let mut last_ws_err = None;
+  let mut last_err: Option<String> = None;
   for attempt in 0..3 {
     if attempt > 0 {
       tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2459,7 +2647,7 @@ async fn connect_muse_noise(
       url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap()
     };
     let Some(ws_host) = ws_url.host_str().map(ToString::to_string) else {
-      last_ws_err = Some("Muse 网关地址缺少主机名".to_string());
+      last_err = Some("Muse 网关地址缺少主机名".to_string());
       continue;
     };
     let ws_port = ws_url.port_or_known_default().unwrap_or(443);
@@ -2477,92 +2665,42 @@ async fn connect_muse_noise(
     let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
       Ok(s) => s,
       Err(e) => {
-        last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
+        last_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
         continue;
       }
     };
 
-    match tokio::time::timeout(
+    let ws = match tokio::time::timeout(
       Duration::from_secs(12),
       tokio_tungstenite::client_async_tls(ws_url.as_str(), tcp_stream),
     )
     .await
     {
-      Ok(Ok((ws, _))) => {
-        connected_ws = Some(ws);
-        break;
-      }
+      Ok(Ok((ws, _))) => ws,
       Ok(Err(e)) => {
-        last_ws_err = Some(format!("Muse Noise WS 连接失败: {e}"));
+        last_err = Some(format!("Muse Noise WS 连接失败: {e}"));
+        continue;
       }
       Err(_) => {
-        last_ws_err = Some("Muse Noise WS 连接超时".to_string());
+        last_err = Some("Muse Noise WS 连接超时".to_string());
+        continue;
+      }
+    };
+
+    match muse_noise_handshake(ws).await {
+      Ok(conn) => return ProtocolOutcome::Ok(conn),
+      Err(NoiseHandshakeErr::Confidential) => {
+        return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string())
+      }
+      Err(NoiseHandshakeErr::Retry(msg)) => {
+        last_err = Some(msg);
       }
     }
   }
 
-  let Some(mut ws) = connected_ws else {
-    return ProtocolOutcome::FallbackWebView(
-      last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string()),
-    );
-  };
-
-  let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
-  let keypair = match builder.generate_keypair() {
-    Ok(kp) => kp,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 密钥生成失败: {e}")),
-  };
-  let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
-    Ok(h) => h,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 初始化失败: {e}")),
-  };
-
-  let mut buf = vec![0u8; 65535];
-  let len1 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len1].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg1 发送失败".to_string());
-  }
-
-  let msg2 = match tokio::time::timeout(Duration::from_secs(15), ws.next()).await {
-    Ok(Some(Ok(Message::Binary(b)))) => b,
-    _ => return ProtocolOutcome::FallbackWebView("Muse Noise Msg2 读取失败".to_string()),
-  };
-  let len2 = match hs.read_message(&msg2, &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg2 解密失败: {e}")),
-  };
-  let payload2 = &buf[..len2];
-  if payload2.windows(12).any(|w| w == b"confidential") {
-    return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string());
-  }
-
-  let len3 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg3 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len3].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg3 发送失败".to_string());
-  }
-
-  let transport = match hs.into_stateless_transport_mode() {
-    Ok(t) => t,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 切换传输态失败: {e}")),
-  };
-
-  ProtocolOutcome::Ok(MuseNoiseConn {
-    ws,
-    transport,
-    send_nonce: 0,
-    recv_nonce: 0,
-    assemblies: HashMap::new(),
-    next_stream_id: 2,
-    sub_line_buf: String::new(),
-    queued_sub_lines: VecDeque::new(),
-    chat_stream_watch: None,
-  })
+  ProtocolOutcome::FallbackWebView(
+    last_err.unwrap_or_else(|| "Muse Noise 连接失败".to_string()),
+  )
 }
 
 fn is_muse_idle_activity(code: &str) -> bool {
@@ -5057,17 +5195,13 @@ pub async fn resolve_approval_and_resume_in_session(
       .map(|(_, v)| v);
     let mut fresh: Option<DirectApprovalRequest> = None;
     if let Some(val) = &pending {
-      let arr = val
-        .get("pending_approvals")
-        .or_else(|| val.get("pending"))
-        .or_else(|| val.get("approvals"))
-        .or_else(|| val.get("items"))
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-      if let Some(arr) = arr {
-        for raw_item in arr {
-          let item = raw_item.get("approval").unwrap_or(raw_item);
-          if muse_approval_id_of(item).as_deref() == Some(clean_aid) {
+      let items = muse_approval_items(val);
+      if !items.is_empty() {
+        for raw_item in items {
+          let item = muse_approval_unwrap(raw_item);
+          if muse_approval_id_of(item).as_deref() == Some(clean_aid)
+            || muse_approval_id_of(raw_item).as_deref() == Some(clean_aid)
+          {
             fresh = Some(build_muse_approval_request(item, clean_aid.to_string()));
             break;
           }
@@ -5642,6 +5776,47 @@ mod tests {
     });
     let req = build_muse_approval_request(&item, "ap-1".to_string());
     assert_eq!(req.conversation_id.as_deref(), Some("sess-9"));
+  }
+
+  #[test]
+  fn muse_review_approval_recognized_with_exact_session_match() {
+    // review 卡挂子任务会话，本会话在 parent_session_id；与普通
+    // 审批键并存时两键都收。跨会话兜底不做：会话号全不匹配就跳过。
+    let val = serde_json::json!({
+      "pending_approvals": [],
+      "pending_reviews": [{
+        "review": {
+          "review_id": "rv-1",
+          "status": "pending_review",
+          "session_id": "child-1",
+          "parent_session_id": "sess-main",
+          "decision_options": [{ "kind": "allow_once" }, { "kind": "deny" }]
+        }
+      }],
+      "task_approvals": [{
+        "task_approval_id": "ta-1",
+        "review_state": "awaiting_review",
+        "session_ids": ["other-1", "sess-main"],
+        "decision_options": [{ "kind": "allow_once" }]
+      }]
+    });
+    let req = select_pending_muse_approval(&val, &HashSet::new(), Some("sess-main"))
+      .expect("review card recognized");
+    assert_eq!(req.approval_id, "rv-1");
+    // 本会话不在任何关联号里：不误抓。
+    assert!(select_pending_muse_approval(&val, &HashSet::new(), Some("sess-else")).is_none());
+    // 终态 review 跳过，落到 task_approvals。
+    let val2 = serde_json::json!({
+      "reviews": [{ "review_id": "rv-2", "status": "superseded", "session_id": "sess-main" }],
+      "task_approvals": [{
+        "task_approval_id": "ta-2",
+        "session_id": "sess-main",
+        "decision_options": [{ "kind": "allow_once" }]
+      }]
+    });
+    let req2 = select_pending_muse_approval(&val2, &HashSet::new(), Some("sess-main"))
+      .expect("task approval recognized");
+    assert_eq!(req2.approval_id, "ta-2");
   }
 
   #[test]

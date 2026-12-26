@@ -15907,7 +15907,20 @@ impl SessionManager {
           let app_handle = app.clone();
           tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(850)).await;
-            if let Some(probe) = Self::eval_identity_probe(&wv, false).await {
+            // 静默同步登出复探（上游 v0.9.12）：首探 logged_out 先等
+            // 1.5 秒复探再落状态，探针一闪（页面跳转/瞬时 401）不误踢
+            // 登录态。复探仍 logged_out 才走下面登出分支；复探转
+            // is_auth/page_error 按复探结果处理；复探无结果本轮不落
+            // 状态，等下一轮静默同步再判。
+            let first_probe = Self::eval_identity_probe(&wv, false).await;
+            let probe = match first_probe {
+              Some(p) if p.logged_out && !p.is_auth => {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                Self::eval_identity_probe(&wv, false).await
+              }
+              other => other,
+            };
+            if let Some(probe) = probe {
               if probe.is_auth {
                 let resolved_identity = if !probe.email.is_empty() {
                   Some(probe.email)

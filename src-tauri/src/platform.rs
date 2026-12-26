@@ -551,11 +551,26 @@ pub fn format_account_proxy(proxy: &url::Url) -> String {
   }
 }
 
+/// 账号视图统一启动参数（上游 v0.9.15 防后台节流三件）：warm/后台
+/// 账号页的定时器与审批 watcher 不被 Chromium 后台节流拖慢。
+/// 必须恒定挂到所有账号视图（含无代理、Cookie 临时页、探测页——
+/// 它们共用同一 profile，参数不一致会让 WebView2 环境选项冲突）。
+/// 注意 wry：一旦设了 additional_browser_args 就忽略 proxy_config，
+/// 所以代理必须内嵌 --proxy-server，不能再走 builder.proxy_url，
+/// 否则代理会被静默丢掉。effective 经本地桥后无凭据（https/socks5/
+/// 带凭据 http 都已桥成本地 http），内嵌不泄凭据。
+#[cfg(windows)]
+pub const WINDOWS_ACCOUNT_BROWSER_ARGS: &str =
+  "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+   --disable-background-timer-throttling \
+   --disable-renderer-backgrounding \
+   --disable-backgrounding-occluded-windows \
+   --autoplay-policy=no-user-gesture-required";
+
 #[cfg(windows)]
 pub fn windows_proxy_browser_args(proxy: &url::Url) -> String {
   format!(
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
-     --autoplay-policy=no-user-gesture-required --proxy-server={}",
+    "{WINDOWS_ACCOUNT_BROWSER_ARGS} --proxy-server={}",
     format_account_proxy(proxy)
   )
 }
@@ -567,15 +582,11 @@ pub fn with_windows_account_proxy(
   app_id: &str,
 ) -> Result<tauri::webview::WebviewBuilder<tauri::Wry>, String> {
   let Some(proxy) = proxy else {
-    return Ok(builder);
+    return Ok(builder.additional_browser_args(WINDOWS_ACCOUNT_BROWSER_ARGS));
   };
   check_windows_proxy_overrides(app_id)?;
   let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)?;
-  Ok(if effective.port().is_some() {
-    builder.proxy_url(effective)
-  } else {
-    builder.additional_browser_args(&windows_proxy_browser_args(&effective))
-  })
+  Ok(builder.additional_browser_args(&windows_proxy_browser_args(&effective)))
 }
 
 #[cfg(windows)]
@@ -4701,6 +4712,15 @@ mod tests {
     assert!(args80.contains("--proxy-server=http://proxy.local:80"));
     assert!(args80.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
     assert!(args80.contains("--autoplay-policy=no-user-gesture-required"));
+    for arg in [
+      "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
+    ] {
+      assert!(args80.contains(arg), "missing {arg}");
+      assert!(WINDOWS_ACCOUNT_BROWSER_ARGS.contains(arg), "missing {arg}");
+    }
+    assert!(!WINDOWS_ACCOUNT_BROWSER_ARGS.contains("--proxy-server"));
 
     let ipv6 = parse_account_proxy("http://[::1]:7890").unwrap().unwrap();
     assert!(windows_proxy_browser_args(&ipv6).contains("--proxy-server=http://[::1]:7890"));
