@@ -947,6 +947,19 @@ systemDarkQuery.addEventListener("change", () => {
 });
 
 let snapshot: ManagerSnapshot | null = null;
+// 本地粘性提示：后端 manager-state-changed 会整份覆盖 snapshot，
+// 直接写 snapshot.notice 会一闪而过；本地提示独立存放、定时消失。
+let localNotice: string | null = null;
+let localNoticeTimer: number | null = null;
+function showLocalNotice(text: string): void {
+  localNotice = text;
+  if (localNoticeTimer !== null) window.clearTimeout(localNoticeTimer);
+  localNoticeTimer = window.setTimeout(() => {
+    localNotice = null;
+    localNoticeTimer = null;
+    if (snapshot) render();
+  }, 10000);
+}
 let modal: ModalMode = { kind: "none" };
 let optimisticSwitching: AccountKey | null = null;
 let busy = false;
@@ -5139,10 +5152,11 @@ function renderAccountRowHtml(
 }
 
 function renderNoticeBarHtml(state: ManagerSnapshot): string {
-  return state.notice
+  const notice = localNotice ?? state.notice;
+  return notice
     ? `
       <div class="notice-bar">
-        <span>${escapeHtml(state.notice)}</span>
+        <span>${escapeHtml(notice)}</span>
         <button id="dismiss-notice-btn" class="notice-close" type="button" title="关闭提示">✕</button>
       </div>
     `
@@ -11072,6 +11086,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   }
 
   document.querySelector("#dismiss-notice-btn")?.addEventListener("click", async () => {
+    if (localNotice !== null) {
+      localNotice = null;
+      if (localNoticeTimer !== null) {
+        window.clearTimeout(localNoticeTimer);
+        localNoticeTimer = null;
+      }
+      render();
+      return;
+    }
     await callCommand("dismiss_notice");
   });
 
@@ -11196,14 +11219,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ev.stopPropagation();
       const uuid = btn.dataset.hiddenBrowserUuid;
       if (!uuid) return;
+      showLocalNotice("正在隐藏打开浏览器…");
+      render();
       try {
         const message = await invoke<string>("open_hidden_external_browser", {
           providerId: "muse",
           uuid,
         });
-        if (snapshot) snapshot = { ...snapshot, notice: message };
+        showLocalNotice(message);
       } catch (err) {
-        if (snapshot) snapshot = { ...snapshot, notice: `隐藏打开浏览器失败：${String(err)}` };
+        showLocalNotice(`隐藏打开浏览器失败：${String(err)}`);
       }
       render();
     });
