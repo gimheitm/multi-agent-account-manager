@@ -162,27 +162,14 @@ impl TaskbarHider {
       if self.hidden.contains_key(&raw) {
         continue;
       }
+      // 对照结论（2026-12-27 #103 真机仍黑）：去掉 hide/show 后仍黑，
+      // 黑屏源头是改 exstyle（TOOLWINDOW）本身惊动 Chrome 合成器。
+      // 改为只 DeleteTab 摘任务栏按钮，绝不碰 exstyle/可见性；
+      // 每 tick 重摘防激活把按钮加回。Alt-Tab 仍可见（可接受）。
       unsafe {
         let orig = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let next = (orig | WS_EX_TOOLWINDOW.0 as isize)
-          & !(WS_EX_APPWINDOW.0 as isize);
-        // 绝不 hide/show（2026-12-27 真机：normal 前台窗口 hide/show
-        // 改样式后内容整片黑，合成器不再出帧，强制重绘无效）。
-        // 只 SetWindowLong + SWP_FRAMECHANGED，任务栏按钮靠
-        // ITaskbarList::DeleteTab 删除，不惊动窗口可见性。
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-        let applied = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) == next;
-        let _ = SetWindowPos(
-          hwnd,
-          None,
-          0,
-          0,
-          0,
-          0,
-          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-        eprintln!("[hidden-browser] hide(no hide/show) applied={applied} tab_deleted={tab_deleted} hwnd={raw:#x} iconic={} visible={}", IsIconic(hwnd).as_bool(), IsWindowVisible(hwnd).as_bool());
-        if applied {
+        eprintln!("[hidden-browser] hide(delete-tab only) tab_deleted={tab_deleted} hwnd={raw:#x} iconic={} visible={} toolwindow={}", IsIconic(hwnd).as_bool(), IsWindowVisible(hwnd).as_bool(), orig & (WS_EX_TOOLWINDOW.0 as isize) != 0);
+        if tab_deleted {
           self.hidden.insert(raw, orig);
         } else {
           failures += 1;
@@ -228,19 +215,14 @@ impl Drop for TaskbarHider {
         if owner_pid != pid {
           continue; // HWND 已被别的进程复用，绝不误改。
         }
-        // 恢复：清掉我们加的 TOOLWINDOW（上次崩溃残留的也一并清）。
-        // 同样不 hide/show（防黑屏），AddTab 把任务栏按钮加回。
-        let restore = orig & !(WS_EX_TOOLWINDOW.0 as isize);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restore);
-        let _ = SetWindowPos(
-          hwnd,
-          None,
-          0,
-          0,
-          0,
-          0,
-          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        // 恢复：清掉旧版残留的 TOOLWINDOW（若有）并 AddTab 加回按钮。
+        // 本版从不改 exstyle；仅当残留 TOOLWINDOW 时才还原一次。
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if cur & (WS_EX_TOOLWINDOW.0 as isize) != 0 {
+          let restore = orig & !(WS_EX_TOOLWINDOW.0 as isize);
+          SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restore);
+          let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
         let added = taskbar_tab(hwnd, true);
         eprintln!("[hidden-browser] restore(no hide/show) tab_added={added} hwnd={raw:#x} iconic={}", IsIconic(hwnd).as_bool());
       }
@@ -344,21 +326,13 @@ fn chrome_windows_of(pid: u32) -> Vec<isize> {
 }
 
 
-  /// 该端口 Chrome 的窗口是否已是 TOOLWINDOW（任务栏已藏）。
+  /// 该端口 Chrome 窗口是否存在（DeleteTab 无可查状态，守护 tick
+  /// 持续摘按钮；窗口在即视为已进入隐藏守护）。
   pub fn is_hidden(port: u16) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::*;
     let Some(pid) = pid_listening_on(port) else {
       return false;
     };
-    let hwnds = chrome_windows_of(pid);
-    !hwnds.is_empty()
-      && hwnds.iter().all(|raw| {
-        let hwnd = HWND(*raw as *mut core::ffi::c_void);
-        unsafe {
-          GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW.0 as isize) != 0
-        }
-      })
+    !chrome_windows_of(pid).is_empty()
   }
 
   /// 把该端口 Chrome 的窗口带到前台（最小化则还原）。
