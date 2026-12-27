@@ -38,9 +38,6 @@ pub struct LaunchRequest {
   pub cookies: Vec<ImportedCookieSpec>,
   /// true = 用户已确认重启：先优雅关闭旧实例再正常启动重注 Cookie。
   pub restart: bool,
-  /// true = 隐藏打开：Chrome 以最小化启动，任务栏藏好后才带前台，
-  /// 避免窗口先闪现再被藏（2026-12-27 Boss 真机反馈）。
-  pub hidden_start: bool,
 }
 
 /// 只探活不启动的请求：session 层在读 Cookie/关内页之前先问，
@@ -342,7 +339,7 @@ fn pac_data_url(script: &str) -> String {
   )
 }
 
-fn build_launch_args(profile_dir: &Path, pac_url: &str, hidden_start: bool) -> Vec<String> {
+fn build_launch_args(profile_dir: &Path, pac_url: &str) -> Vec<String> {
   let mut args = vec![
     format!("--user-data-dir={}", profile_dir.display()),
     "--remote-debugging-address=127.0.0.1".to_string(),
@@ -373,11 +370,10 @@ fn build_launch_args(profile_dir: &Path, pac_url: &str, hidden_start: bool) -> V
     "--disable-backgrounding-occluded-windows".to_string(),
     "--enable-gpu-rasterization".to_string(),
   ];
-  if hidden_start {
-    // 先最小化启动：注 Cookie/导航都在后台完成，守护藏好任务栏后
-    // 才还原带前台，窗口不闪现。普通外部浏览器不带此参数。
-    args.push("--start-minimized".to_string());
-  }
+  // 隐藏打开也正常启动（2026-12-27 真机根治黑屏）：--start-minimized
+  // 让窗口从未在 normal 状态出过帧，最小化状态改 TOOLWINDOW 样式后
+  // 还原，Chrome 合成器整片黑且强制重绘救不回。正常可见启动、normal
+  // 状态改样式，代价只是任务栏图标闪现不到一秒。
   args.push("about:blank".to_string());
   args
 }
@@ -439,7 +435,7 @@ fn launch_fingerprint(
 fn current_launch_fingerprint(system_proxy: &SystemProxy) -> String {
   // profile 路径与 PAC URL 在归一化时被剔除，用占位值即可，
   // 保证指纹与账号/profile/桥端口无关。
-  let args = build_launch_args(Path::new("profile"), "pac", false);
+  let args = build_launch_args(Path::new("profile"), "pac");
   launch_fingerprint(
     PROXY_DOMAINS,
     &args,
@@ -1395,7 +1391,7 @@ mod imp {
     };
     let pac_url = pac_data_url(&build_pac_script(&proxy_authority, system_authority));
     let mut child = Command::new(&exe)
-      .args(build_launch_args(&profile_dir, &pac_url, request.hidden_start))
+      .args(build_launch_args(&profile_dir, &pac_url))
       .stdin(Stdio::null())
       .stdout(Stdio::null())
       .stderr(Stdio::null())
@@ -1607,7 +1603,7 @@ mod tests {
   #[test]
   fn launch_flags() {
     let pac = pac_data_url(&build_pac_script("127.0.0.1:18080", Some("127.0.0.1:7890")));
-    let args = build_launch_args(Path::new(r"C:\fake\profile"), &pac, false);
+    let args = build_launch_args(Path::new(r"C:\fake\profile"), &pac);
     assert!(args
       .iter()
       .any(|a| a.starts_with("--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,")));
@@ -1628,14 +1624,9 @@ mod tests {
     assert!(args.iter().any(|a| a == "--disk-cache-size=268435456"));
     assert_eq!(args.last().map(String::as_str), Some("about:blank"));
     assert!(!args.iter().any(|a| a == "--start-minimized"));
-    // 隐藏打开：最小化启动，且指纹与普通打开一致（不互相判 stale）。
-    let hidden = build_launch_args(Path::new(r"C:\fake\profile"), &pac, true);
-    assert!(hidden.iter().any(|a| a == "--start-minimized"));
-    assert_eq!(hidden.last().map(String::as_str), Some("about:blank"));
-    assert_eq!(
-      launch_fingerprint(PROXY_DOMAINS, &args, "0.3.0", "proxy"),
-      launch_fingerprint(PROXY_DOMAINS, &hidden, "0.3.0", "proxy")
-    );
+    // 隐藏打开与普通打开同一套参数（正常启动防黑屏），指纹天然一致。
+    let hidden = build_launch_args(Path::new(r"C:\fake\profile"), &pac);
+    assert_eq!(args, hidden);
   }
 
   #[test]
@@ -1832,13 +1823,11 @@ mod tests {
     let args_a = build_launch_args(
       Path::new(r"C:\Users\a\profile"),
       &pac_data_url(&build_pac_script("127.0.0.1:1111", Some("127.0.0.1:7890"))),
-      false,
     );
     // profile 路径、账号桥端口、系统代理 authority 都变：指纹不翻。
     let args_b = build_launch_args(
       Path::new(r"D:\other\profile"),
       &pac_data_url(&build_pac_script("127.0.0.1:2222", Some("127.0.0.1:9999"))),
-      false,
     );
     let fp_a = launch_fingerprint(PROXY_DOMAINS, &args_a, "0.3.0", "proxy");
     let fp_b = launch_fingerprint(PROXY_DOMAINS, &args_b, "0.3.0", "proxy");

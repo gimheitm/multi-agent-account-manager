@@ -9684,7 +9684,6 @@ impl SessionManager {
         proxy,
         cookies,
         restart,
-        hidden_start: hidden_mode,
       })
       .await?;
       Ok(Self::external_browser_result(outcome))
@@ -9728,7 +9727,7 @@ impl SessionManager {
 
   /// 隐藏打开浏览器（2026-12-27 Boss 决定，替代远程画面）：
   /// 走外部浏览器启动流程（Cookie 注入一份/分流），但不关叠号
-  /// 内账号页；Chrome 最小化启动，藏好任务栏再带前台。
+  /// 内账号页；Chrome 正常启动，normal 状态藏任务栏再带前台。
   pub async fn open_hidden_external_browser(
     &self,
     app: &AppHandle,

@@ -49,12 +49,9 @@ pub async fn ensure_hidden_and_front(
     .await
     .ok_or_else(|| "外部浏览器未运行，无法隐藏任务栏".to_string())?;
   let already = is_guarded(uuid);
-  if !imp::is_hidden(port) {
-    // 先最小化再藏任务栏：改样式的 hide/show 在最小化状态下不可见，
-    // 藏好后才带前台，窗口不闪现（新启动已是 --start-minimized，
-    // 这里主要覆盖普通方式已打开的实例）。
-    imp::minimize(port);
-  }
+  // 全程 normal 状态且不 hide/show（2026-12-27 真机根治黑屏）：
+  // 不最小化启动，守护只改 exstyle + DeleteTab 后带前台。
+  eprintln!("[hidden-browser] ensure port={port} already_guarded={already} windows={:?}", imp::window_states(port));
   if !already {
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     registry()
@@ -88,17 +85,7 @@ pub async fn ensure_hidden_and_front(
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
   }
   imp::bring_to_front(port);
-  // 黑屏修复（2026-12-27 真机）：--start-minimized 启动 + 最小化状态
-  // hide/show 改样式后，SW_RESTORE 带前台 Chrome 合成器可能不重绘，
-  // 窗口整片黑。带前台后强制重绘，并延迟再补两次（页面/扩展侧边栏
-  // 后到时同样触发）。
-  imp::force_repaint(port);
-  tokio::spawn(async move {
-    for delay in [350u64, 900] {
-      tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-      imp::force_repaint(port);
-    }
-  });
+  eprintln!("[hidden-browser] fronted port={port} windows={:?}", imp::window_states(port));
   Ok(if imp::is_hidden(port) {
     "已隐藏打开浏览器：窗口在前台，任务栏不占图标；切号后点该账号按钮带回".to_string()
   } else {
@@ -121,9 +108,9 @@ mod imp {
 /// 任务栏隐藏（2026-12-27 Boss 明确目标：不要太多任务栏图标切换）。
 /// 按 CDP 监听端口反查浏览器进程 PID（该 profile 独占端口），只动
 /// 该 PID 的顶层 Chrome 窗口，绝不误伤 Boss 自己的 Chrome：
-/// exstyle 加 WS_EX_TOOLWINDOW、去 WS_EX_APPWINDOW，窗口保持
-/// normal/minimized 状态，screencast 出帧不受影响（hide/show 只
-/// 在改样式瞬间闪一下）。stop/账号清理时 Drop 恢复样式；
+/// exstyle 加 WS_EX_TOOLWINDOW、去 WS_EX_APPWINDOW，全程不
+/// hide/show（真机黑屏根源），任务栏按钮靠 DeleteTab 摘除。
+/// stop/账号清理时 Drop 恢复样式；
 /// 恢复前核 PID 防 HWND 被复用误改别的窗口。
 pub struct TaskbarHider {
   port: u16,
@@ -169,23 +156,22 @@ impl TaskbarHider {
     }
     let mut failures = 0;
     for raw in hwnds {
+      let hwnd = HWND(raw as *mut core::ffi::c_void);
+      // 每 tick 都 DeleteTab：shell 可能在窗口激活/新标签时把按钮加回。
+      let tab_deleted = taskbar_tab(hwnd, false);
       if self.hidden.contains_key(&raw) {
         continue;
       }
-      let hwnd = HWND(raw as *mut core::ffi::c_void);
       unsafe {
         let orig = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next = (orig | WS_EX_TOOLWINDOW.0 as isize)
           & !(WS_EX_APPWINDOW.0 as isize);
-        let was_minimized = IsIconic(hwnd).as_bool();
-        // 改 exstyle 后任务栏要 hide/show 一轮才刷新按钮。
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        // 绝不 hide/show（2026-12-27 真机：normal 前台窗口 hide/show
+        // 改样式后内容整片黑，合成器不再出帧，强制重绘无效）。
+        // 只 SetWindowLong + SWP_FRAMECHANGED，任务栏按钮靠
+        // ITaskbarList::DeleteTab 删除，不惊动窗口可见性。
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
         let applied = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) == next;
-        let _ = ShowWindow(
-          hwnd,
-          if was_minimized { SW_SHOWMINNOACTIVE } else { SW_SHOWNA },
-        );
         let _ = SetWindowPos(
           hwnd,
           None,
@@ -195,6 +181,7 @@ impl TaskbarHider {
           0,
           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        eprintln!("[hidden-browser] hide(no hide/show) applied={applied} tab_deleted={tab_deleted} hwnd={raw:#x} iconic={} visible={}", IsIconic(hwnd).as_bool(), IsWindowVisible(hwnd).as_bool());
         if applied {
           self.hidden.insert(raw, orig);
         } else {
@@ -205,8 +192,10 @@ impl TaskbarHider {
     if failures > 0 {
       self.notify_fail("Chrome 任务栏图标隐藏失败，图标可能还在");
       false
+    } else if self.hidden.is_empty() {
+      false
     } else {
-      if !self.hidden.is_empty() && !self.notified_ok {
+      if !self.notified_ok {
         self.notified_ok = true;
         eprintln!("[hidden-browser] taskbar button hidden ({} window(s))", self.hidden.len());
       }
@@ -240,14 +229,9 @@ impl Drop for TaskbarHider {
           continue; // HWND 已被别的进程复用，绝不误改。
         }
         // 恢复：清掉我们加的 TOOLWINDOW（上次崩溃残留的也一并清）。
+        // 同样不 hide/show（防黑屏），AddTab 把任务栏按钮加回。
         let restore = orig & !(WS_EX_TOOLWINDOW.0 as isize);
-        let was_minimized = IsIconic(hwnd).as_bool();
-        let _ = ShowWindow(hwnd, SW_HIDE);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restore);
-        let _ = ShowWindow(
-          hwnd,
-          if was_minimized { SW_SHOWMINNOACTIVE } else { SW_SHOWNA },
-        );
         let _ = SetWindowPos(
           hwnd,
           None,
@@ -257,7 +241,35 @@ impl Drop for TaskbarHider {
           0,
           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        let added = taskbar_tab(hwnd, true);
+        eprintln!("[hidden-browser] restore(no hide/show) tab_added={added} hwnd={raw:#x} iconic={}", IsIconic(hwnd).as_bool());
       }
+    }
+  }
+}
+
+
+/// ITaskbarList 删/加任务栏按钮：不 hide/show 窗口，shell 侧直接
+/// 摘按钮，Chrome 合成器不受惊动。COM 每调用现建现弃（tick 0.9s
+/// 一次，量级可忽略），失败只回 false 由日志暴露。
+fn taskbar_tab(hwnd: windows::Win32::Foundation::HWND, add: bool) -> bool {
+  use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+  };
+  use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+  unsafe {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let list: ITaskbarList = match CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
+      Ok(list) => list,
+      Err(_) => return false,
+    };
+    if list.HrInit().is_err() {
+      return false;
+    }
+    if add {
+      list.AddTab(hwnd).is_ok()
+    } else {
+      list.DeleteTab(hwnd).is_ok()
     }
   }
 }
@@ -349,23 +361,6 @@ fn chrome_windows_of(pid: u32) -> Vec<isize> {
       })
   }
 
-  /// 把该端口 Chrome 的窗口最小化（藏任务栏前的静默步骤）。
-  pub fn minimize(port: u16) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    let Some(pid) = pid_listening_on(port) else {
-      return;
-    };
-    for raw in chrome_windows_of(pid) {
-      let hwnd = HWND(raw as *mut core::ffi::c_void);
-      unsafe {
-        if !IsIconic(hwnd).as_bool() {
-          let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-        }
-      }
-    }
-  }
-
   /// 把该端口 Chrome 的窗口带到前台（最小化则还原）。
   pub fn bring_to_front(port: u16) {
     use windows::Win32::Foundation::HWND;
@@ -386,28 +381,32 @@ fn chrome_windows_of(pid: u32) -> Vec<isize> {
       }
     }
   }
-  /// 强制重绘：InvalidateRect + RedrawWindow 全子窗 + 尺寸微调 1px 再
-  /// 还原，逼 Chrome 合成器重新出帧（最小化/hide-show 后黑屏修复）。
-  pub fn force_repaint(port: u16) {
+  /// 窗口状态快照（日志用，不记页面内容）。
+  pub fn window_states(port: u16) -> Vec<String> {
     use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::Graphics::Gdi::{InvalidateRect, RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW};
     use windows::Win32::UI::WindowsAndMessaging::*;
-    let Some(pid) = pid_listening_on(port) else { return };
-    for raw in chrome_windows_of(pid) {
-      let hwnd = HWND(raw as *mut core::ffi::c_void);
-      unsafe {
-        if IsIconic(hwnd).as_bool() { continue; }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_ok() {
-          let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-          if w > 2 && h > 2 {
-            let _ = SetWindowPos(hwnd, None, 0, 0, w - 1, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-          }
+    let Some(pid) = pid_listening_on(port) else {
+      return vec!["no-pid".to_string()];
+    };
+    chrome_windows_of(pid)
+      .iter()
+      .map(|raw| {
+        let hwnd = HWND(*raw as *mut core::ffi::c_void);
+        unsafe {
+          let mut rect = RECT::default();
+          let _ = GetWindowRect(hwnd, &mut rect);
+          format!(
+            "hwnd={raw:#x} iconic={} visible={} toolwindow={} rect={}x{}@{},{}",
+            IsIconic(hwnd).as_bool(),
+            IsWindowVisible(hwnd).as_bool(),
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW.0 as isize) != 0,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            rect.left,
+            rect.top
+          )
         }
-        let _ = InvalidateRect(Some(hwnd), None, true);
-        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-      }
-    }
+      })
+      .collect()
   }
 }
