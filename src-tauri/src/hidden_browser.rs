@@ -61,7 +61,10 @@ pub async fn ensure_hidden_and_front(
     let uuid_owned = uuid.to_string();
     tokio::spawn(async move {
       let mut hider = imp::TaskbarHider::new(port);
-      let mut tick = tokio::time::interval(std::time::Duration::from_millis(900));
+      // 最小差异（2026-12-27 #104 仍黑）：先让 Chrome 稳定出帧，
+      // 延迟 3s 才首次 DeleteTab；守护降频 3s 重摘。
+      tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+      let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
       tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
       loop {
         tokio::select! {
@@ -77,20 +80,10 @@ pub async fn ensure_hidden_and_front(
       let _ = uuid_owned;
     });
   }
-  // 等守护把图标藏掉再带前台（已藏则立即），免得闪一下任务栏按钮。
-  for _ in 0..30 {
-    if imp::is_hidden(port) {
-      break;
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-  }
+  // 不等隐藏、不最小化：与普通打开同流程，窗口稳定后守护再摘按钮。
   imp::bring_to_front(port);
   eprintln!("[hidden-browser] fronted port={port} windows={:?}", imp::window_states(port));
-  Ok(if imp::is_hidden(port) {
-    "已隐藏打开浏览器：窗口在前台，任务栏不占图标；切号后点该账号按钮带回".to_string()
-  } else {
-    "浏览器已打开并带到前台，但任务栏图标暂未藏掉（守护任务会继续重试）".to_string()
-  })
+  Ok("已隐藏打开浏览器：窗口在前台，任务栏图标数秒内隐藏；切号后点该账号按钮带回".to_string())
 }
 
 #[cfg(not(windows))]
@@ -149,7 +142,10 @@ impl TaskbarHider {
       self.hidden.clear();
       self.pid = Some(pid);
     }
-    let hwnds = chrome_windows_of(pid);
+    // 只动可见窗口：隐藏的辅助窗口绝不碰（Show 出来就是黑窗口）。
+    let hwnds: Vec<isize> = chrome_windows_of(pid).into_iter().filter(|raw| unsafe {
+      IsWindowVisible(HWND(*raw as *mut core::ffi::c_void)).as_bool()
+    }).collect();
     if hwnds.is_empty() {
       self.notify_fail("没找到该账号 Chrome 窗口，任务栏图标可能还在");
       return false;
@@ -335,7 +331,9 @@ fn chrome_windows_of(pid: u32) -> Vec<isize> {
     !chrome_windows_of(pid).is_empty()
   }
 
-  /// 把该端口 Chrome 的窗口带到前台（最小化则还原）。
+  /// 把该端口 Chrome 的可见主窗口带到前台。绝不对隐藏窗口
+  /// ShowWindow（2026-12-27 黑窗口根源：辅助窗口被 Show 出来
+  /// 盖住正常窗口，标题空白、内容黑）；非最小化不发 ShowWindow。
   pub fn bring_to_front(port: u16) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -345,10 +343,11 @@ fn chrome_windows_of(pid: u32) -> Vec<isize> {
     for raw in chrome_windows_of(pid) {
       let hwnd = HWND(raw as *mut core::ffi::c_void);
       unsafe {
+        if !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+          continue;
+        }
         if IsIconic(hwnd).as_bool() {
           let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-          let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
