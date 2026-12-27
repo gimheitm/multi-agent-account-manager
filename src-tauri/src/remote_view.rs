@@ -381,6 +381,217 @@ mod imp {
     }
   }
 
+  /// 任务栏隐藏（2026-12-27 Boss 明确目标：不要太多任务栏图标切换）。
+  /// 按 CDP 监听端口反查浏览器进程 PID（该 profile 独占端口），只动
+  /// 该 PID 的顶层 Chrome 窗口，绝不误伤 Boss 自己的 Chrome：
+  /// exstyle 加 WS_EX_TOOLWINDOW、去 WS_EX_APPWINDOW，窗口保持
+  /// normal/minimized 状态，screencast 出帧不受影响（hide/show 只
+  /// 在改样式瞬间闪一下）。退出远程/会话结束 Drop 恢复样式；
+  /// 恢复前核 PID 防 HWND 被复用误改别的窗口。
+  struct TaskbarHider {
+    port: u16,
+    pid: Option<u32>,
+    hidden: HashMap<isize, isize>, // hwnd -> 原 exstyle
+    attempts: u32,
+    notified_fail: bool,
+    notified_ok: bool,
+  }
+
+  impl TaskbarHider {
+    fn new(port: u16) -> Self {
+      Self {
+        port,
+        pid: None,
+        hidden: HashMap::new(),
+        attempts: 0,
+        notified_fail: false,
+        notified_ok: false,
+      }
+    }
+
+    fn tick(&mut self, app: &AppHandle, uuid: &str) {
+      use windows::Win32::Foundation::HWND;
+      use windows::Win32::UI::WindowsAndMessaging::*;
+      self.attempts += 1;
+      let pid = match pid_listening_on(self.port) {
+        Some(pid) => pid,
+        None => {
+          self.notify_fail(app, uuid, "没找到远程 Chrome 进程，任务栏图标可能还在");
+          return;
+        }
+      };
+      if self.pid != Some(pid) {
+        // 浏览器重启换了进程：旧 HWND 记录作废（窗口已随旧进程消失）。
+        self.hidden.clear();
+        self.pid = Some(pid);
+      }
+      let hwnds = chrome_windows_of(pid);
+      if hwnds.is_empty() {
+        self.notify_fail(app, uuid, "没找到远程 Chrome 窗口，任务栏图标可能还在");
+        return;
+      }
+      let mut failures = 0;
+      for raw in hwnds {
+        if self.hidden.contains_key(&raw) {
+          continue;
+        }
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        unsafe {
+          let orig = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+          let next = (orig | WS_EX_TOOLWINDOW.0 as isize)
+            & !(WS_EX_APPWINDOW.0 as isize);
+          let was_minimized = IsIconic(hwnd).as_bool();
+          // 改 exstyle 后任务栏要 hide/show 一轮才刷新按钮。
+          let _ = ShowWindow(hwnd, SW_HIDE);
+          SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+          let applied = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) == next;
+          let _ = ShowWindow(
+            hwnd,
+            if was_minimized { SW_SHOWMINNOACTIVE } else { SW_SHOWNA },
+          );
+          let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+          );
+          if applied {
+            self.hidden.insert(raw, orig);
+          } else {
+            failures += 1;
+          }
+        }
+      }
+      if failures > 0 {
+        self.notify_fail(app, uuid, "远程 Chrome 任务栏图标隐藏失败，图标可能还在");
+      } else if !self.hidden.is_empty() && !self.notified_ok {
+        self.notified_ok = true;
+        eprintln!("[remote-view] taskbar button hidden ({} window(s))", self.hidden.len());
+        emit_state(app, uuid, json!({ "notice": "远程 Chrome 已从任务栏隐藏" }));
+      }
+    }
+
+    fn notify_fail(&mut self, app: &AppHandle, uuid: &str, message: &str) {
+      // 窗口刚启动可能还没建好：重试约 9 秒仍失败才提示，不刷屏。
+      if self.attempts >= 10 && !self.notified_fail {
+        self.notified_fail = true;
+        eprintln!("[remote-view] taskbar hide failed: {message}");
+        emit_state(app, uuid, json!({ "error": message }));
+      }
+    }
+  }
+
+  impl Drop for TaskbarHider {
+    fn drop(&mut self) {
+      use windows::Win32::Foundation::HWND;
+      use windows::Win32::UI::WindowsAndMessaging::*;
+      let Some(pid) = self.pid else { return };
+      for (raw, orig) in self.hidden.drain() {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        unsafe {
+          if !IsWindow(Some(hwnd)).as_bool() {
+            continue; // Chrome 已关，样式随窗口消失。
+          }
+          let mut owner_pid = 0u32;
+          GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+          if owner_pid != pid {
+            continue; // HWND 已被别的进程复用，绝不误改。
+          }
+          // 恢复：清掉我们加的 TOOLWINDOW（上次崩溃残留的也一并清）。
+          let restore = orig & !(WS_EX_TOOLWINDOW.0 as isize);
+          let was_minimized = IsIconic(hwnd).as_bool();
+          let _ = ShowWindow(hwnd, SW_HIDE);
+          SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restore);
+          let _ = ShowWindow(
+            hwnd,
+            if was_minimized { SW_SHOWMINNOACTIVE } else { SW_SHOWNA },
+          );
+          let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+          );
+        }
+      }
+    }
+  }
+
+  /// CDP 端口的监听进程 PID：profile 独占随机端口，借此锁定该
+  /// profile 的浏览器主进程，不按窗口标题/类名猜（会误伤日常 Chrome）。
+  fn pid_listening_on(port: u16) -> Option<u32> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    unsafe {
+      let mut size = 0u32;
+      // AF_INET = 2；先探大小再取表。
+      GetExtendedTcpTable(None, &mut size, false, 2, TCP_TABLE_OWNER_PID_LISTENER, 0);
+      if size == 0 {
+        return None;
+      }
+      let mut buf = vec![0u8; size as usize];
+      let rc = GetExtendedTcpTable(
+        Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+        &mut size,
+        false,
+        2,
+        TCP_TABLE_OWNER_PID_LISTENER,
+        0,
+      );
+      if rc != 0 {
+        return None;
+      }
+      let count = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
+      let rows = std::slice::from_raw_parts(
+        buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID,
+        count,
+      );
+      rows
+        .iter()
+        .find(|row| u16::from_be(row.dwLocalPort as u16) == port)
+        .map(|row| row.dwOwningPid)
+    }
+  }
+
+  /// 该 PID 的顶层 Chrome 窗口（无 owner、Chrome_WidgetWin 类）。
+  fn chrome_windows_of(pid: u32) -> Vec<isize> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    struct Ctx {
+      pid: u32,
+      out: Vec<isize>,
+    }
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+      let ctx = &mut *(lparam.0 as *mut Ctx);
+      let mut owner_pid = 0u32;
+      GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+      if owner_pid != ctx.pid {
+        return BOOL(1);
+      }
+      if GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null()) {
+        return BOOL(1);
+      }
+      let mut class = [0u16; 64];
+      let len = GetClassNameW(hwnd, &mut class);
+      let name = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+      if name.starts_with("Chrome_WidgetWin") {
+        ctx.out.push(hwnd.0 as isize);
+      }
+      BOOL(1)
+    }
+    let mut ctx = Ctx { pid, out: Vec::new() };
+    unsafe {
+      let _ = EnumWindows(Some(collect), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.out
+  }
+
   fn push_frame(
     frame_tx: &tokio::sync::watch::Sender<Option<std::sync::Arc<Vec<u8>>>>,
     seq: &mut u64,
@@ -508,6 +719,7 @@ mod imp {
     let mut streaming_since = std::time::Instant::now();
     let mut fallback_stage: u8 = 0; // 0 无 1 focus 仿真+重启推流 2 移出屏幕外
     let mut window_id_known: Option<u64> = None;
+    let mut taskbar = TaskbarHider::new(port);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // 先拿标签页列表，attach 后由 Attach 响应驱动后续初始化。
@@ -583,6 +795,8 @@ mod imp {
           }
         }
         _ = poll.tick() => {
+          // 任务栏隐藏：每轮复查，新弹窗/新窗口也一并藏（切号 pause 期间同样保持隐藏）。
+          taskbar.tick(app, uuid);
           if streaming && low_quality
             && last_motion.elapsed() > Duration::from_millis(700)
             && last_quality_switch.elapsed() > Duration::from_millis(800)
