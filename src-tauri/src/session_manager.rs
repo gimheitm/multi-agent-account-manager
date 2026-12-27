@@ -9748,6 +9748,24 @@ impl SessionManager {
     })
   }
 
+  /// 关闭隐藏浏览器（2026-12-27 Boss 问窗口藏了咋关）：停守护恢复
+  /// 任务栏样式，优雅关闭该账号 Chrome。
+  pub async fn close_hidden_external_browser(
+    &self,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<String, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    crate::hidden_browser::stop(&uuid);
+    // 等守护 Drop 恢复样式一轮 tick。
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let app_data_dir = self.inner.lock().await.app_data_dir.clone();
+    let account_key = format!("{}:{}", provider_id.as_str(), uuid);
+    crate::external_browser::close_account_browser(&account_key, &app_data_dir, &uuid).await?;
+    Ok("已关闭隐藏浏览器".to_string())
+  }
+
   pub async fn copy_account_cookie(
     &self,
     app: &AppHandle,

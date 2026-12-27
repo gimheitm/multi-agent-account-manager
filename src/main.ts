@@ -6532,7 +6532,8 @@ function renderDesktopStageArea(
             ${
               activeAcc.providerId === "muse" && state.platform === "windows"
                 ? `<button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-external-browser-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="外部浏览器打开" aria-label="外部浏览器打开">${ICON_BROWSER_WINDOW}</button>
-                   <button class="wx-hdr-btn icon-only" data-hidden-browser-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="隐藏打开浏览器：该账号 Chrome 藏任务栏打开，点按钮带前台，切号互不占任务栏" aria-label="隐藏打开浏览器">${ICON_BROWSER_HIDDEN}</button>`
+                   <button class="wx-hdr-btn icon-only" data-hidden-browser-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="隐藏打开浏览器：该账号 Chrome 藏任务栏打开，点按钮带前台，切号互不占任务栏" aria-label="隐藏打开浏览器">${ICON_BROWSER_HIDDEN}</button>
+                   <button class="wx-hdr-btn icon-only" data-close-hidden-browser-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="关闭隐藏浏览器：关掉该账号藏任务栏的 Chrome" aria-label="关闭隐藏浏览器">✕</button>`
                 : ""
             }
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? "收起详情面板" : "展开详情面板"}">${ICON_MORE_DOTS}</button>
@@ -11230,6 +11231,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         showLocalNotice(message);
       } catch (err) {
         showLocalNotice(`隐藏打开浏览器失败：${String(err)}`);
+      }
+      render();
+    });
+  });
+
+
+  document.querySelectorAll<HTMLElement>("[data-close-hidden-browser-uuid]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const uuid = btn.dataset.closeHiddenBrowserUuid;
+      if (!uuid) return;
+      showLocalNotice("正在关闭隐藏浏览器…");
+      render();
+      try {
+        const message = await invoke<string>("close_hidden_external_browser", { providerId: "muse", uuid });
+        showLocalNotice(message);
+      } catch (err) {
+        showLocalNotice(`关闭隐藏浏览器失败：${String(err)}`);
       }
       render();
     });

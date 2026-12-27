@@ -550,6 +550,19 @@ async fn open_hidden_external_browser(
 }
 
 #[tauri::command]
+async fn close_hidden_external_browser(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以关闭隐藏浏览器".to_string());
+  }
+  mgr.close_hidden_external_browser(&provider_id, &uuid).await
+}
+
+#[tauri::command]
 async fn import_account_cookies(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -2073,6 +2086,7 @@ pub fn run() {
       copy_account_cookie,
       open_account_external_browser,
       open_hidden_external_browser,
+      close_hidden_external_browser,
       import_account_cookies,
       reopen_hark_browser_login,
       cancel_hark_browser_waiting,

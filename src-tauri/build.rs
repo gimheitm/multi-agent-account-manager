@@ -18,6 +18,7 @@ const APP_COMMANDS: &[&str] = &[
   "copy_account_cookie",
   "open_account_external_browser",
   "open_hidden_external_browser",
+  "close_hidden_external_browser",
   "remote_view_control",
   "import_account_cookies",
   "reopen_hark_browser_login",

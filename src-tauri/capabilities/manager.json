@@ -16,6 +16,7 @@
     "allow-copy-account-cookie",
     "allow-open-account-external-browser",
     "allow-open-hidden-external-browser",
+    "allow-close-hidden-external-browser",
     "allow-remote-view-control",
     "allow-import-account-cookies",
     "allow-reopen-hark-browser-login",

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-close-hidden-external-browser"
+description = "Enables the close_hidden_external_browser command without any pre-configured scope."
+commands.allow = ["close_hidden_external_browser"]
+
+[[permission]]
+identifier = "deny-close-hidden-external-browser"
+description = "Denies the close_hidden_external_browser command without any pre-configured scope."
+commands.deny = ["close_hidden_external_browser"]

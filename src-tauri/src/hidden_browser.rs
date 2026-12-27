@@ -88,6 +88,17 @@ pub async fn ensure_hidden_and_front(
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
   }
   imp::bring_to_front(port);
+  // 黑屏修复（2026-12-27 真机）：--start-minimized 启动 + 最小化状态
+  // hide/show 改样式后，SW_RESTORE 带前台 Chrome 合成器可能不重绘，
+  // 窗口整片黑。带前台后强制重绘，并延迟再补两次（页面/扩展侧边栏
+  // 后到时同样触发）。
+  imp::force_repaint(port);
+  tokio::spawn(async move {
+    for delay in [350u64, 900] {
+      tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+      imp::force_repaint(port);
+    }
+  });
   Ok(if imp::is_hidden(port) {
     "已隐藏打开浏览器：窗口在前台，任务栏不占图标；切号后点该账号按钮带回".to_string()
   } else {
@@ -372,6 +383,30 @@ fn chrome_windows_of(pid: u32) -> Vec<isize> {
         }
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+      }
+    }
+  }
+  /// 强制重绘：InvalidateRect + RedrawWindow 全子窗 + 尺寸微调 1px 再
+  /// 还原，逼 Chrome 合成器重新出帧（最小化/hide-show 后黑屏修复）。
+  pub fn force_repaint(port: u16) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{InvalidateRect, RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let Some(pid) = pid_listening_on(port) else { return };
+    for raw in chrome_windows_of(pid) {
+      let hwnd = HWND(raw as *mut core::ffi::c_void);
+      unsafe {
+        if IsIconic(hwnd).as_bool() { continue; }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+          let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+          if w > 2 && h > 2 {
+            let _ = SetWindowPos(hwnd, None, 0, 0, w - 1, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+          }
+        }
+        let _ = InvalidateRect(Some(hwnd), None, true);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
       }
     }
   }
