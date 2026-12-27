@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -1021,10 +1021,20 @@ struct ClientSession {
   user_step_waiters: Arc<StdMutex<HashMap<String, oneshot::Sender<String>>>>,
   active_cancels: Arc<StdMutex<HashMap<String, oneshot::Sender<()>>>>,
   takeover_senders: Arc<StdMutex<HashMap<String, watch::Sender<bool>>>>,
+  // 任务中继：叠号面板发起的任务把 task_* 事件镜像回叠号前端
+  relay_app: Arc<StdMutex<Option<AppHandle>>>,
 }
 
 impl ClientSession {
   fn send_json(&self, val: serde_json::Value) -> bool {
+    if let Ok(g) = self.relay_app.lock() {
+      if let Some(app) = g.as_ref() {
+        let t = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if t.starts_with("task_") || t == "approval_request" || t == "user_intervention_required" {
+          let _ = app.emit("relay-task-event", val.clone());
+        }
+      }
+    }
     self.ws_tx.send(val.to_string()).is_ok()
   }
 
@@ -1107,6 +1117,7 @@ pub struct BrowserBridgeRuntime {
   config: StdMutex<BrowserBridgeConfig>,
   running: AtomicBool,
   active_sessions: Arc<StdMutex<HashSet<u64>>>,
+  sessions: Arc<StdMutex<HashMap<u64, Arc<ClientSession>>>>,
   next_session_id: AtomicU64,
   last_error: StdMutex<Option<String>>,
   server_stop: StdMutex<Option<oneshot::Sender<()>>>,
@@ -1124,6 +1135,7 @@ impl BrowserBridgeRuntime {
       config: StdMutex::new(config),
       running: AtomicBool::new(false),
       active_sessions: Arc::new(StdMutex::new(HashSet::new())),
+      sessions: Arc::new(StdMutex::new(HashMap::new())),
       next_session_id: AtomicU64::new(1),
       last_error: StdMutex::new(None),
       server_stop: StdMutex::new(None),
@@ -1432,7 +1444,11 @@ impl BrowserBridgeRuntime {
       user_step_waiters: Arc::new(StdMutex::new(HashMap::new())),
       active_cancels: Arc::new(StdMutex::new(HashMap::new())),
       takeover_senders: Arc::new(StdMutex::new(HashMap::new())),
+      relay_app: Arc::new(StdMutex::new(None)),
     });
+    if let Ok(mut map) = self.sessions.lock() {
+      map.insert(session_id, Arc::clone(&session));
+    }
 
     let mut shutdown_rx = self.shutdown_tx.subscribe();
     loop {
@@ -1622,7 +1638,44 @@ impl BrowserBridgeRuntime {
         let _ = tx.send(());
       }
     }
+    if let Ok(mut map) = self.sessions.lock() {
+      map.remove(&session_id);
+    }
     write_handle.abort();
+  }
+
+  /// 任务中继实验：叠号面板发起，当前账号 Muse 决策、自有桥接扩展在后台 Chrome 执行，
+  /// task_* 事件镜像回叠号前端（relay-task-event）。官方 Muse 扩展无外部任务注入 API，
+  /// 故执行侧用自有桥接扩展（debugger 权限），与官方扩展并存互不干扰。
+  pub fn relay_task(
+    self: &Arc<Self>,
+    mgr: Arc<SessionManager>,
+    app: AppHandle,
+    account_uuid: String,
+    goal: String,
+  ) -> Result<String, String> {
+    let goal = goal.trim().to_string();
+    if goal.is_empty() { return Err("任务内容为空".into()); }
+    let session = {
+      let map = self.sessions.lock().map_err(|_| "桥接状态异常".to_string())?;
+      match map.len() {
+        0 => return Err("没有已连接的桥接扩展：先在该账号外部 Chrome 里装好叠号桥接扩展并配对".into()),
+        1 => Arc::clone(map.values().next().unwrap()),
+        n => return Err(format!("有 {n} 个桥接扩展同时连接，实验版暂无法按账号区分，先只留当前账号那个")),
+      }
+    };
+    if let Ok(mut g) = session.relay_app.lock() { *g = Some(app.clone()); }
+    let cfg = self.config.lock().map(|g| g.clone()).unwrap_or_default();
+    let task_id = format!("relay-{}", Uuid::new_v4().hyphenated());
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    if let Ok(mut map) = session.active_cancels.lock() {
+      map.insert(task_id.clone(), cancel_tx);
+    }
+    let tid = task_id.clone();
+    tauri::async_runtime::spawn(async move {
+      run_universal_react_loop(session, mgr, app, tid, ProviderId::muse(), account_uuid, goal, None, true, cfg, cancel_rx).await;
+    });
+    Ok(task_id)
   }
 }
 

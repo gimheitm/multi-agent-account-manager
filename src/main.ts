@@ -958,6 +958,14 @@ const remoteSockets = new Map<string, WebSocket>();
 const remoteStats = new Map<string, { frames: number; lastAt: number; wsState: string; since: number }>();
 const remoteNotice = new Map<string, string>();
 let remoteFrameSeq = 0;
+const relayLog: string[] = [];
+void listen<Record<string, unknown>>("relay-task-event", (ev) => {
+  const p = ev.payload; const t = String(p.type ?? "");
+  const text = String(p.text ?? p.summary ?? p.error ?? p.message ?? "");
+  if (text) relayLog.push(text.slice(0, 300));
+  const el = document.querySelector<HTMLElement>("[data-relay-result]");
+  if (el) el.textContent = (t === "task_done" ? "完成：" : t === "task_error" ? "失败：" : "执行中…") + (relayLog[relayLog.length - 1] ?? "");
+});
 let remoteFrameTs = 0;
 
 function connectRemoteSocket(uuid: string, wsUrl: string): void {
@@ -6602,7 +6610,7 @@ function renderDesktopStageArea(
               <button class="wx-hdr-btn" data-remote-exit type="button" title="退出远程画面，外部 Chrome 继续后台运行">退出远程</button>
               <button class="wx-hdr-btn" data-remote-close-browser type="button" title="关闭该账号的外部 Chrome">关闭浏览器</button>
             </div>
-            <div class="remote-view-screen" data-remote-screen tabindex="0">
+            <div class="remote-view-relay"><input data-relay-input type="text" placeholder="任务中继：让 Muse 在后台浏览器执行，如 打开淘宝搜索…" /><button class="wx-hdr-btn" data-relay-send type="button">中继执行</button><span data-relay-result></span></div><div class="remote-view-screen" data-remote-screen tabindex="0">
               <canvas class="remote-view-canvas" data-remote-canvas></canvas>
               ${remoteError.get(fakeActive.uuid) ? `<div class="remote-view-error">${escapeHtml(remoteError.get(fakeActive.uuid) ?? "")}</div>` : remoteOpening.has(fakeActive.uuid) ? `<div class="remote-view-error">远程画面开启中…</div>` : ""}
               <div class="remote-view-status" data-remote-status></div>
@@ -6675,7 +6683,7 @@ function renderDesktopStageArea(
                      <button class="wx-hdr-btn" data-remote-exit type="button" title="退出远程画面，外部 Chrome 继续后台运行">退出远程</button>
                      <button class="wx-hdr-btn" data-remote-close-browser type="button" title="关闭该账号的外部 Chrome">关闭浏览器</button>
                    </div>
-                   <div class="remote-view-screen" data-remote-screen tabindex="0">
+                   <div class="remote-view-relay"><input data-relay-input type="text" placeholder="任务中继：让 Muse 在后台浏览器执行，如 打开淘宝搜索…" /><button class="wx-hdr-btn" data-relay-send type="button">中继执行</button><span data-relay-result></span></div><div class="remote-view-screen" data-remote-screen tabindex="0">
                      <canvas class="remote-view-canvas" data-remote-canvas></canvas>
                      ${remoteError.get(activeAcc.uuid) ? `<div class="remote-view-error">${escapeHtml(remoteError.get(activeAcc.uuid) ?? "")}</div>` : remoteOpening.has(activeAcc.uuid) ? `<div class="remote-view-error">远程画面开启中…</div>` : ""}
                      <div class="remote-view-status" data-remote-status></div>
@@ -11362,6 +11370,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
 
+  document.querySelectorAll<HTMLElement>("[data-relay-send]").forEach((btn) => {
+    btn.onclick = async () => {
+      const input = document.querySelector<HTMLInputElement>("[data-relay-input]");
+      const goal = input?.value.trim() ?? "";
+      const uuid = remoteShowingUuid ?? "";
+      const el = document.querySelector<HTMLElement>("[data-relay-result]");
+      if (!goal || !uuid) return;
+      relayLog.length = 0;
+      if (el) el.textContent = "已发送，执行中…";
+      try { await invoke<string>("relay_browser_task", { accountUuid: uuid, goal }); }
+      catch (e) { if (el) el.textContent = String(e); }
+    };
+  });
   document.querySelectorAll<HTMLElement>("[data-remote-view-uuid]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();

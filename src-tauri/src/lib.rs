@@ -1198,6 +1198,28 @@ async fn get_browser_bridge_status(
 }
 
 #[tauri::command]
+async fn relay_browser_task(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  account_uuid: String,
+  goal: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发起任务中继".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    mgr.relay_browser_task(&app, account_uuid, goal)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, account_uuid, goal);
+    Err("仅桌面端支持任务中继".to_string())
+  }
+}
+
+#[tauri::command]
 async fn update_browser_bridge_config(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -2115,6 +2137,7 @@ pub fn run() {
       trigger_quota_sync,
       update_app_settings,
       get_browser_bridge_status,
+      relay_browser_task,
       update_browser_bridge_config,
       open_browser_extension_dir,
       select_group_chat,

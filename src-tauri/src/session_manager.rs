@@ -13716,6 +13716,16 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  pub(crate) fn relay_browser_task(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account_uuid: String,
+    goal: String,
+  ) -> Result<String, String> {
+    self.browser_bridge.relay_task(Arc::clone(self), app.clone(), account_uuid, goal)
+  }
+
+  #[cfg(desktop)]
   pub(crate) async fn update_browser_bridge_config(
     self: &Arc<Self>,
     app: &AppHandle,

@@ -8217,3 +8217,6 @@ button.proxy-status-icon {
   width: 10px; height: 20px; margin-left: -5px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='20' viewBox='0 0 10 20'%3E%3Cpath d='M2 2 H8 M5 2 V18 M2 18 H8' stroke='%23111' stroke-width='2.4'/%3E%3Cpath d='M2 2 H8 M5 2 V18 M2 18 H8' stroke='%23fff' stroke-width='1'/%3E%3C/svg%3E");
 }
+.remote-view-relay{display:flex;gap:6px;align-items:center;padding:6px 8px}
+.remote-view-relay input{flex:1;min-width:0}
+.remote-view-relay span{font-size:12px;opacity:.85;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
