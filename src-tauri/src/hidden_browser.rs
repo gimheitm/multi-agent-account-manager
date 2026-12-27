@@ -2,8 +2,9 @@
 
 // 隐藏打开浏览器（2026-12-27 Boss 决定，替代远程画面实验）：
 // 按账号打开外部 Chrome（启动/Cookie 注入/分流复用 external_browser），
-// 窗口藏任务栏（WS_EX_TOOLWINDOW），点按钮把该账号窗口带前台。
-// 每账号一份守护任务：每 0.9s 复查，新弹窗/新窗口一并藏；
+// 窗口藏任务栏（只 DeleteTab 摘按钮，不碰 exstyle/可见性，
+// 改样式/hide-show 都会惊动 Chrome 合成器出黑窗口），点按钮带前台。
+// 每账号一份守护任务：窗口一出现立刻摘，之后快速复查新窗口；
 // 切账号各开各的、互不占任务栏。按 CDP 端口锁 PID，只动该
 // profile 的 Chrome，绝不误伤 Boss 自己的 Chrome。日志不记页面内容。
 
@@ -11,10 +12,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-static REGISTRY: OnceLock<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
-  OnceLock::new();
+struct GuardEntry {
+  port: u16,
+  gen: u64,
+  stop_tx: tokio::sync::watch::Sender<bool>,
+}
 
-fn registry() -> &'static Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>> {
+static REGISTRY: OnceLock<Mutex<HashMap<String, GuardEntry>>> = OnceLock::new();
+static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn registry() -> &'static Mutex<HashMap<String, GuardEntry>> {
   REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -27,14 +34,14 @@ pub fn is_guarded(uuid: &str) -> bool {
     .contains_key(uuid)
 }
 
-/// 停掉该账号的隐藏守护并恢复任务栏样式（删账号/清缓存/同步覆盖时）。
+/// 停掉该账号的隐藏守护并恢复任务栏按钮（删账号/清缓存/同步覆盖时）。
 pub fn stop(uuid: &str) {
-  if let Some(tx) = registry()
+  if let Some(entry) = registry()
     .lock()
     .unwrap_or_else(|e| e.into_inner())
     .remove(uuid)
   {
-    let _ = tx.send(true);
+    let _ = entry.stop_tx.send(true);
   }
 }
 
@@ -48,42 +55,68 @@ pub async fn ensure_hidden_and_front(
   let (port, _path, _profile) = crate::external_browser::cdp_endpoint(app_data_dir, uuid)
     .await
     .ok_or_else(|| "外部浏览器未运行，无法隐藏任务栏".to_string())?;
-  let already = is_guarded(uuid);
-  // 全程 normal 状态且不 hide/show（2026-12-27 真机根治黑屏）：
-  // 不最小化启动，守护只改 exstyle + DeleteTab 后带前台。
-  eprintln!("[hidden-browser] ensure port={port} already_guarded={already} windows={:?}", imp::window_states(port));
-  if !already {
-    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-    registry()
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .insert(uuid.to_string(), stop_tx);
+  // 注册表决策全程持锁、无 await：并发点两次不会起双守护；
+  // 端口变了（Chrome 重开换端口）停旧守护换新，旧守护盯死端口
+  // 导致新窗口没人摘的问题不再发生。
+  let spawn = {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    match reg.get(uuid) {
+      Some(entry) if entry.port == port => None,
+      _ => {
+        if let Some(old) = reg.remove(uuid) {
+          let _ = old.stop_tx.send(true);
+        }
+        let gen = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        reg.insert(uuid.to_string(), GuardEntry { port, gen, stop_tx });
+        Some((gen, stop_rx))
+      }
+    }
+  };
+  eprintln!("[hidden-browser] ensure port={port} spawn_guard={} windows={:?}", spawn.is_some(), imp::window_states(port));
+  if let Some((gen, mut stop_rx)) = spawn {
     let uuid_owned = uuid.to_string();
     tokio::spawn(async move {
       let mut hider = imp::TaskbarHider::new(port);
-      // 最小差异（2026-12-27 #104 仍黑）：先让 Chrome 稳定出帧，
-      // 延迟 3s 才首次 DeleteTab；守护降频 3s 重摘。
-      tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-      let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
-      tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+      // 窗口一出现立刻摘：先 100ms 快轮询到首次摘成（最多约 15s），
+      // 之后 800ms 复查，新弹窗/新窗口也快速摘。stop 全程可响应，
+      // 不再有初始延迟睡死的问题。
+      let fast_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+      let mut first_done = false;
       loop {
-        tokio::select! {
-          _ = tick.tick() => { hider.tick(); }
-          _ = stop_rx.changed() => break,
-        }
         if *stop_rx.borrow() {
           break;
         }
+        if hider.tick() {
+          first_done = true;
+        }
+        if hider.port_dead() {
+          break; // Chrome 已关：退出并删注册表，重开时新建守护。
+        }
+        let wait = if !first_done && tokio::time::Instant::now() < fast_deadline {
+          std::time::Duration::from_millis(100)
+        } else {
+          std::time::Duration::from_millis(800)
+        };
+        tokio::select! {
+          _ = tokio::time::sleep(wait) => {}
+          _ = stop_rx.changed() => break,
+        }
       }
-      // hider Drop 恢复样式；注册表只删自己这份（stop 已删则无操作）。
-      drop(hider);
-      let _ = uuid_owned;
+      drop(hider); // Drop 恢复任务栏按钮。
+      // 只删自己这份（gen 对上才删，stop/换守护已处理则无操作）。
+      let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+      if reg.get(&uuid_owned).map(|e| e.gen) == Some(gen) {
+        reg.remove(&uuid_owned);
+      }
     });
   }
-  // 不等隐藏、不最小化：与普通打开同流程，窗口稳定后守护再摘按钮。
+  // 窗口多半已存在：同步先摘一次再带前台，不等守护下一拍，
+  // 避免图标先弹出、回叠号后才消失。
+  imp::delete_tabs_now(port);
   imp::bring_to_front(port);
   eprintln!("[hidden-browser] fronted port={port} windows={:?}", imp::window_states(port));
-  Ok("已隐藏打开浏览器：窗口在前台，任务栏图标数秒内隐藏；切号后点该账号按钮带回".to_string())
+  Ok("已隐藏打开浏览器：窗口在前台，任务栏不占图标；切号后点该账号按钮带回".to_string())
 }
 
 #[cfg(not(windows))]
@@ -101,15 +134,16 @@ mod imp {
 /// 任务栏隐藏（2026-12-27 Boss 明确目标：不要太多任务栏图标切换）。
 /// 按 CDP 监听端口反查浏览器进程 PID（该 profile 独占端口），只动
 /// 该 PID 的顶层 Chrome 窗口，绝不误伤 Boss 自己的 Chrome：
-/// exstyle 加 WS_EX_TOOLWINDOW、去 WS_EX_APPWINDOW，全程不
-/// hide/show（真机黑屏根源），任务栏按钮靠 DeleteTab 摘除。
-/// stop/账号清理时 Drop 恢复样式；
+/// 只 DeleteTab 摘任务栏按钮，绝不碰 exstyle/可见性（改样式/
+/// hide-show 都会惊动 Chrome 合成器出黑窗口，真机已证）。
+/// stop/账号清理时 Drop AddTab 恢复按钮；
 /// 恢复前核 PID 防 HWND 被复用误改别的窗口。
 pub struct TaskbarHider {
   port: u16,
   pid: Option<u32>,
   hidden: HashMap<isize, isize>, // hwnd -> 原 exstyle
-  attempts: u32,
+  started: std::time::Instant,
+  no_pid_streak: u32,
   notified_fail: bool,
   notified_ok: bool,
 }
@@ -120,7 +154,8 @@ impl TaskbarHider {
       port,
       pid: None,
       hidden: HashMap::new(),
-      attempts: 0,
+      started: std::time::Instant::now(),
+      no_pid_streak: 0,
       notified_fail: false,
       notified_ok: false,
     }
@@ -129,14 +164,15 @@ impl TaskbarHider {
   pub fn tick(&mut self) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::*;
-    self.attempts += 1;
     let pid = match pid_listening_on(self.port) {
       Some(pid) => pid,
       None => {
+        self.no_pid_streak += 1;
         self.notify_fail("没找到该账号 Chrome 进程，任务栏图标可能还在");
         return false;
       }
     };
+    self.no_pid_streak = 0;
     if self.pid != Some(pid) {
       // 浏览器重启换了进程：旧 HWND 记录作废（窗口已随旧进程消失）。
       self.hidden.clear();
@@ -186,9 +222,14 @@ impl TaskbarHider {
     }
   }
 
+  /// CDP 端口连续探不到进程：Chrome 已关，守护该退出删注册表。
+  pub fn port_dead(&self) -> bool {
+    self.no_pid_streak >= 12
+  }
+
   fn notify_fail(&mut self, message: &str) {
-    // 窗口刚启动可能还没建好：重试约 9 秒仍失败才记日志，不刷屏。
-    if self.attempts >= 10 && !self.notified_fail {
+    // 窗口刚启动可能还没建好：10 秒后仍失败才记日志，不刷屏。
+    if self.started.elapsed() >= std::time::Duration::from_secs(10) && !self.notified_fail {
       self.notified_fail = true;
       eprintln!("[hidden-browser] taskbar hide failed: {message}");
     }
@@ -228,8 +269,8 @@ impl Drop for TaskbarHider {
 
 
 /// ITaskbarList 删/加任务栏按钮：不 hide/show 窗口，shell 侧直接
-/// 摘按钮，Chrome 合成器不受惊动。COM 每调用现建现弃（tick 0.9s
-/// 一次，量级可忽略），失败只回 false 由日志暴露。
+/// 摘按钮，Chrome 合成器不受惊动。COM 每调用现建现弃（守护
+/// 快轮询 100ms/复查 800ms，量级可忽略），失败只回 false 由日志暴露。
 fn taskbar_tab(hwnd: windows::Win32::Foundation::HWND, add: bool) -> bool {
   use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -331,22 +372,53 @@ fn chrome_windows_of(pid: u32) -> Vec<isize> {
     !chrome_windows_of(pid).is_empty()
   }
 
-  /// 把该端口 Chrome 的可见主窗口带到前台。绝不对隐藏窗口
-  /// ShowWindow（2026-12-27 黑窗口根源：辅助窗口被 Show 出来
-  /// 盖住正常窗口，标题空白、内容黑）；非最小化不发 ShowWindow。
-  pub fn bring_to_front(port: u16) {
+  /// 同步摘一次该端口 Chrome 可见窗口的任务栏按钮（ensure 时
+  /// 先摘再带前台，图标不先弹出）。
+  pub fn delete_tabs_now(port: u16) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     let Some(pid) = pid_listening_on(port) else {
       return;
     };
     for raw in chrome_windows_of(pid) {
       let hwnd = HWND(raw as *mut core::ffi::c_void);
+      if unsafe { IsWindowVisible(hwnd).as_bool() } {
+        let _ = taskbar_tab(hwnd, false);
+      }
+    }
+  }
+
+  /// 把该端口 Chrome 的可见主窗口带到前台。不可见窗口一律跳过
+  /// （2026-12-27 黑窗口根源：隐藏辅助窗口被 Show 出来盖住正常
+  /// 窗口；DeleteTab 不隐藏窗口，真窗口没理由不可见，最小化时
+  /// IsWindowVisible 仍为 true）。多可见窗口只选一个：优先非
+  /// 最小化、面积最大，避免 EnumWindows 任意序最后一个胜出。
+  pub fn bring_to_front(port: u16) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let Some(pid) = pid_listening_on(port) else {
+      return;
+    };
+    let mut best: Option<(bool, i64, isize)> = None; // (非最小化, 面积, hwnd)
+    for raw in chrome_windows_of(pid) {
+      let hwnd = HWND(raw as *mut core::ffi::c_void);
       unsafe {
-        if !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() {
           continue;
         }
-        if IsIconic(hwnd).as_bool() {
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let area = (rect.right - rect.left) as i64 * (rect.bottom - rect.top) as i64;
+        let cand = (!IsIconic(hwnd).as_bool(), area, raw);
+        if best.map(|b| (cand.0, cand.1) > (b.0, b.1)).unwrap_or(true) {
+          best = Some(cand);
+        }
+      }
+    }
+    if let Some((not_iconic, _area, raw)) = best {
+      let hwnd = HWND(raw as *mut core::ffi::c_void);
+      unsafe {
+        if !not_iconic {
           let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let _ = BringWindowToTop(hwnd);
