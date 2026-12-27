@@ -947,6 +947,74 @@ systemDarkQuery.addEventListener("change", () => {
 });
 
 let snapshot: ManagerSnapshot | null = null;
+// CDP 远程画面实验版：每账号一份会话，切走停推流保活，切回恢复。
+const remoteSessions = new Set<string>();
+let remoteShowingUuid: string | null = null;
+const remoteLastFrame = new Map<string, ArrayBuffer>();
+const remoteSockets = new Map<string, WebSocket>();
+let remoteFrameSeq = 0;
+let remoteFrameTs = 0;
+
+function connectRemoteSocket(uuid: string, wsUrl: string): void {
+  if (!wsUrl) return;
+  const existing = remoteSockets.get(uuid);
+  if (existing && existing.readyState <= WebSocket.OPEN && existing.url === wsUrl) return;
+  existing?.close();
+  const ws = new WebSocket(wsUrl);
+  ws.binaryType = "arraybuffer";
+  ws.onmessage = (ev) => {
+    const buf = ev.data as ArrayBuffer;
+    if (buf.byteLength <= 16) return;
+    const view = new DataView(buf);
+    remoteFrameSeq = Number(view.getBigUint64(0, true));
+    remoteFrameTs = view.getFloat64(8, true);
+    // 真机测延迟：控制台读 window.__remoteFrame {seq, ts, recvAt}，
+    // ts 为 CDP metadata 时间戳（秒），与 recvAt 对比估帧龄。
+    (window as unknown as Record<string, unknown>).__remoteFrame = {
+      seq: remoteFrameSeq,
+      ts: remoteFrameTs,
+      recvAt: performance.now(),
+    };
+    remoteLastFrame.set(uuid, buf);
+    if (remoteShowingUuid === uuid) void drawRemoteFrame(buf);
+  };
+  remoteSockets.set(uuid, ws);
+}
+
+async function drawRemoteFrame(buf: ArrayBuffer): Promise<void> {
+  const canvas = document.querySelector<HTMLCanvasElement>("[data-remote-canvas]");
+  if (!canvas) return;
+  const blob = new Blob([buf.slice(16)], { type: "image/jpeg" });
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const screen = canvas.parentElement;
+    const w = screen?.clientWidth ?? bitmap.width;
+    const h = screen?.clientHeight ?? bitmap.height;
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(w * dpr)) canvas.width = Math.round(w * dpr);
+    if (canvas.height !== Math.round(h * dpr)) canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext("2d");
+    ctx?.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+  } catch {
+    // 单帧解码失败丢弃，下一帧自然覆盖。
+  }
+}
+const remoteUrl = new Map<string, string>();
+let remoteResizeObserver: ResizeObserver | null = null;
+
+async function remoteControl(
+  uuid: string,
+  action: string,
+  payload: Record<string, unknown> = {}
+): Promise<string> {
+  return invoke<string>("remote_view_control", {
+    providerId: "muse",
+    uuid,
+    action,
+    payload,
+  });
+}
 let modal: ModalMode = { kind: "none" };
 let optimisticSwitching: AccountKey | null = null;
 let busy = false;
@@ -6516,7 +6584,8 @@ function renderDesktopStageArea(
             <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="刷新网页">${ICON_REFRESH}</button>
             ${
               activeAcc.providerId === "muse" && state.platform === "windows"
-                ? `<button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-external-browser-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="外部浏览器打开" aria-label="外部浏览器打开">${ICON_BROWSER_WINDOW}</button>`
+                ? `<button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-external-browser-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="外部浏览器打开" aria-label="外部浏览器打开">${ICON_BROWSER_WINDOW}</button>
+                   <button class="wx-hdr-btn ${remoteShowingUuid === activeAcc.uuid ? "active" : ""}" data-remote-view-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="远程画面（实验）：外部 Chrome 后台运行，画面嵌在叠号里，扩展照常可用">${remoteSessions.has(activeAcc.uuid) ? "远程画面中" : "远程画面"}</button>`
                 : ""
             }
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? "收起详情面板" : "展开详情面板"}">${ICON_MORE_DOTS}</button>
@@ -6524,7 +6593,25 @@ function renderDesktopStageArea(
           </div>
         </header>
         <div class="wx-stage-split">
-          <div class="wx-webview-mount-hole"></div>
+          ${
+            remoteShowingUuid === activeAcc.uuid
+              ? `<div class="remote-view-panel" data-remote-panel="${escapeHtml(activeAcc.uuid)}">
+                   <div class="remote-view-bar">
+                     <button class="wx-hdr-btn icon-only" data-remote-nav="back" type="button" title="后退">←</button>
+                     <button class="wx-hdr-btn icon-only" data-remote-nav="forward" type="button" title="前进">→</button>
+                     <button class="wx-hdr-btn icon-only" data-remote-nav="reload" type="button" title="刷新">${ICON_REFRESH}</button>
+                     <input class="remote-view-url" data-remote-url type="text" spellcheck="false" value="${escapeHtml(remoteUrl.get(activeAcc.uuid) ?? "")}" placeholder="输入网址或搜索词，回车跳转" />
+                     <button class="wx-hdr-btn" data-remote-exit type="button" title="退出远程画面，外部 Chrome 继续后台运行">退出远程</button>
+                     <button class="wx-hdr-btn" data-remote-close-browser type="button" title="关闭该账号的外部 Chrome">关闭浏览器</button>
+                   </div>
+                   <div class="remote-view-screen" data-remote-screen tabindex="0">
+                     <canvas class="remote-view-canvas" data-remote-canvas></canvas>
+                     <div class="remote-view-cursor" data-remote-cursor></div>
+                     <textarea class="remote-view-ime" data-remote-ime aria-hidden="true"></textarea>
+                   </div>
+                 </div>`
+              : `<div class="wx-webview-mount-hole"></div>`
+          }
           ${drawerOpen ? renderDesktopDetailDrawer(state, provider, false) : ""}
         </div>
       </main>
@@ -8235,6 +8322,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ? null
         : { providerId: targetPid, uuid }
     );
+    if (ok && remoteSessions.has(uuid)) {
+      // 切回有远程会话的账号：藏内页、恢复推流，画面原样回来。
+      if (remoteShowingUuid && remoteShowingUuid !== uuid) {
+        void remoteControl(remoteShowingUuid, "pause").catch(() => {});
+      }
+      remoteShowingUuid = uuid;
+      void remoteControl(uuid, "show")
+        .then((raw) => connectRemoteSocket(uuid, (JSON.parse(raw) as { wsUrl?: string }).wsUrl ?? ""))
+        .catch(() => {});
+      render();
+    } else if (ok && remoteShowingUuid && remoteShowingUuid !== uuid) {
+      void remoteControl(remoteShowingUuid, "pause").catch(() => {});
+      remoteShowingUuid = null;
+    }
     if (ok && isMobilePlatform(state.platform)) {
       const refreshed = snapshot?.accounts.find(
         (a) => a.providerId === targetPid && a.uuid === uuid
@@ -11187,6 +11288,174 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+
+  document.querySelectorAll<HTMLElement>("[data-remote-view-uuid]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const uuid = btn.dataset.remoteViewUuid;
+      if (!uuid) return;
+      if (remoteShowingUuid === uuid) {
+        remoteShowingUuid = null;
+        void remoteControl(uuid, "pause").catch(() => {});
+        render();
+        return;
+      }
+      try {
+        const screen = document.querySelector<HTMLElement>(".wx-webview-mount-hole");
+        const rect = screen?.getBoundingClientRect();
+        const raw = await remoteControl(uuid, "open", {
+          width: Math.round(rect?.width ?? 1280),
+          height: Math.round((rect?.height ?? 800) - 44),
+          scale: window.devicePixelRatio || 1,
+        });
+        const parsed = JSON.parse(raw) as { message?: string; wsUrl?: string };
+        remoteSessions.add(uuid);
+        remoteShowingUuid = uuid;
+        connectRemoteSocket(uuid, parsed.wsUrl ?? "");
+        if (snapshot && parsed.message) snapshot = { ...snapshot, notice: parsed.message };
+      } catch (err) {
+        if (snapshot) snapshot = { ...snapshot, notice: String(err) };
+      }
+      render();
+    });
+  });
+
+  const remotePanel = document.querySelector<HTMLElement>("[data-remote-panel]");
+  if (remotePanel && remoteShowingUuid) {
+    const uuid = remoteShowingUuid;
+    const screenEl = remotePanel.querySelector<HTMLElement>("[data-remote-screen]");
+    const imeEl = remotePanel.querySelector<HTMLTextAreaElement>("[data-remote-ime]");
+    const urlEl = remotePanel.querySelector<HTMLInputElement>("[data-remote-url]");
+    const sendInput = (payload: Record<string, unknown>) => {
+      void remoteControl(uuid, "input", payload).catch(() => {});
+    };
+    const modifiers = (e: MouseEvent | KeyboardEvent) =>
+      (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+    const pos = (e: MouseEvent) => {
+      const r = screenEl!.getBoundingClientRect();
+      return { x: Math.round(e.clientX - r.left), y: Math.round(e.clientY - r.top) };
+    };
+    const buttonName = (b: number) => (b === 2 ? "right" : b === 1 ? "middle" : "left");
+    const cursorEl = remotePanel.querySelector<HTMLElement>("[data-remote-cursor]");
+    let pendingMove: Record<string, unknown> | null = null;
+    let moveRaf = 0;
+    screenEl?.addEventListener("mousemove", (e) => {
+      // 本地光标立即跟随，不等回帧，消除指针延迟感。
+      if (cursorEl) {
+        const r = screenEl.getBoundingClientRect();
+        cursorEl.style.transform = `translate(${e.clientX - r.left}px, ${e.clientY - r.top}px)`;
+        cursorEl.style.opacity = "1";
+      }
+      pendingMove = { kind: "mouse", type: "mouseMoved", ...pos(e), buttons: e.buttons, modifiers: modifiers(e) };
+      if (!moveRaf) {
+        moveRaf = requestAnimationFrame(() => {
+          moveRaf = 0;
+          if (pendingMove) sendInput(pendingMove);
+          pendingMove = null;
+        });
+      }
+    });
+    screenEl?.addEventListener("mouseleave", () => {
+      if (cursorEl) cursorEl.style.opacity = "0";
+    });
+    screenEl?.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      imeEl?.focus();
+      sendInput({ kind: "mouse", type: "mousePressed", ...pos(e), button: buttonName(e.button), buttons: e.buttons, clickCount: e.detail || 1, modifiers: modifiers(e) });
+    });
+    screenEl?.addEventListener("mouseup", (e) => {
+      sendInput({ kind: "mouse", type: "mouseReleased", ...pos(e), button: buttonName(e.button), buttons: e.buttons, clickCount: e.detail || 1, modifiers: modifiers(e) });
+    });
+    let wheelAcc = { x: 0, y: 0, px: 0, py: 0, mods: 0 };
+    let wheelRaf = 0;
+    screenEl?.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const p = pos(e);
+      wheelAcc.x += e.deltaX;
+      wheelAcc.y += e.deltaY;
+      wheelAcc.px = p.x;
+      wheelAcc.py = p.y;
+      wheelAcc.mods = modifiers(e);
+      if (!wheelRaf) {
+        wheelRaf = requestAnimationFrame(() => {
+          wheelRaf = 0;
+          sendInput({ kind: "mouse", type: "mouseWheel", x: wheelAcc.px, y: wheelAcc.py, deltaX: wheelAcc.x, deltaY: wheelAcc.y, modifiers: wheelAcc.mods });
+          wheelAcc = { x: 0, y: 0, px: 0, py: 0, mods: 0 };
+        });
+      }
+    }, { passive: false });
+    screenEl?.addEventListener("contextmenu", (e) => e.preventDefault());
+    let composing = false;
+    imeEl?.addEventListener("compositionstart", () => { composing = true; });
+    imeEl?.addEventListener("compositionend", (e) => {
+      composing = false;
+      if (e.data) sendInput({ kind: "text", text: e.data });
+      if (imeEl) imeEl.value = "";
+    });
+    imeEl?.addEventListener("keydown", (e) => {
+      if (composing || e.isComposing) return;
+      e.preventDefault();
+      const text = e.key.length === 1 && !e.ctrlKey && !e.metaKey ? e.key : "";
+      sendInput({ kind: "key", type: text ? "char" : "keyDown", key: e.key, code: e.code, text, keyCode: e.keyCode, modifiers: modifiers(e), repeat: e.repeat });
+    });
+    imeEl?.addEventListener("keyup", (e) => {
+      if (composing || e.isComposing) return;
+      sendInput({ kind: "key", type: "keyUp", key: e.key, code: e.code, text: "", keyCode: e.keyCode, modifiers: modifiers(e) });
+    });
+    urlEl?.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      void remoteControl(uuid, "navigate", { action: "goto", url: urlEl.value }).catch(() => {});
+      imeEl?.focus();
+    });
+    remotePanel.querySelectorAll<HTMLElement>("[data-remote-nav]").forEach((b) => {
+      b.addEventListener("click", () => {
+        void remoteControl(uuid, "navigate", { action: b.dataset.remoteNav }).catch(() => {});
+      });
+    });
+    remotePanel.querySelector<HTMLElement>("[data-remote-exit]")?.addEventListener("click", async () => {
+      remoteShowingUuid = null;
+      void remoteControl(uuid, "close").catch(() => {});
+      remoteSessions.delete(uuid);
+      remoteSockets.get(uuid)?.close();
+      remoteSockets.delete(uuid);
+      render();
+    });
+    remotePanel.querySelector<HTMLElement>("[data-remote-close-browser]")?.addEventListener("click", async () => {
+      remoteShowingUuid = null;
+      remoteSessions.delete(uuid);
+      remoteLastFrame.delete(uuid);
+      remoteSockets.get(uuid)?.close();
+      remoteSockets.delete(uuid);
+      try {
+        const msg = await remoteControl(uuid, "close_browser");
+        if (snapshot && msg) snapshot = { ...snapshot, notice: msg };
+      } catch (err) {
+        if (snapshot) snapshot = { ...snapshot, notice: String(err) };
+      }
+      render();
+    });
+    const lastFrame = remoteLastFrame.get(uuid);
+    if (lastFrame) void drawRemoteFrame(lastFrame);
+    if (screenEl) {
+      remoteResizeObserver?.disconnect();
+      let resizeTimer: number | undefined;
+      remoteResizeObserver = new ResizeObserver(() => {
+        window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(() => {
+          const r = screenEl.getBoundingClientRect();
+          if (r.width > 50 && r.height > 50 && remoteShowingUuid === uuid) {
+            void remoteControl(uuid, "resize", {
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+              scale: window.devicePixelRatio || 1,
+            }).catch(() => {});
+          }
+        }, 250);
+      });
+      remoteResizeObserver.observe(screenEl);
+    }
+  }
+
   document.querySelectorAll<HTMLElement>("[data-external-browser-uuid]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -12880,6 +13149,32 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  await listen<{ uuid: string; url?: string; ended?: boolean; error?: string }>(
+    "remote-view-state",
+    (event) => {
+      const { uuid, url, ended, error } = event.payload;
+      if (url) {
+        remoteUrl.set(uuid, url);
+        if (remoteShowingUuid === uuid) {
+          const urlEl = document.querySelector<HTMLInputElement>("[data-remote-url]");
+          if (urlEl && document.activeElement !== urlEl) urlEl.value = url;
+        }
+      }
+      if (ended && remoteSessions.has(uuid)) {
+        remoteSessions.delete(uuid);
+        remoteSockets.get(uuid)?.close();
+        remoteSockets.delete(uuid);
+        if (remoteShowingUuid === uuid) remoteShowingUuid = null;
+        if (snapshot) {
+          snapshot = {
+            ...snapshot,
+            notice: error ?? "远程画面会话已结束（外部 Chrome 可能已关闭）",
+          };
+        }
+        render();
+      }
+    }
+  );
   await listen<DownloadNoticeEvent>("download-event", (event) => {
     downloadToast = event.payload;
     clearDownloadToastTimer();

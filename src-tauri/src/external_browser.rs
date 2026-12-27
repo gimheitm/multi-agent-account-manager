@@ -363,6 +363,12 @@ fn build_launch_args(profile_dir: &Path, pac_url: &str) -> Vec<String> {
     // 真机尚未做 WebRTC leak test 验证。
     "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
     "--disk-cache-size=268435456".to_string(),
+    // 远程画面实验版：窗口最小化/被遮挡时也保持渲染与定时器节奏，
+    // 否则 screencast 帧率会被后台节流压到近乎停更。
+    "--disable-background-timer-throttling".to_string(),
+    "--disable-renderer-backgrounding".to_string(),
+    "--disable-backgrounding-occluded-windows".to_string(),
+    "--enable-gpu-rasterization".to_string(),
     "about:blank".to_string(),
   ]
 }
@@ -1264,7 +1270,7 @@ mod imp {
   /// 退出，超时兜底 kill；另一个浏览器 profile 里探活到的旧
   /// 实例同样 CDP 关闭（无子进程句柄，关不掉就报错提示手动关，
   /// 绝不双启动）。清注册表后调用方正常启动。
-  async fn close_existing(
+  pub async fn close_existing(
     account_key: &str,
     app_data_dir: &Path,
     safe_uuid: &str,
@@ -1304,6 +1310,31 @@ mod imp {
       }
     }
     Ok(())
+  }
+
+
+  pub async fn cdp_endpoint(
+    app_data_dir: &Path,
+    uuid: &str,
+  ) -> Option<(u16, String, PathBuf)> {
+    let safe_uuid = sanitize_uuid(uuid)?;
+    for kind in [CHROME, EDGE] {
+      let profile_dir = profile_dir_for(app_data_dir, kind, &safe_uuid);
+      let Ok(text) = std::fs::read_to_string(profile_dir.join("DevToolsActivePort"))
+      else {
+        continue;
+      };
+      let Some((port, path)) = parse_devtools_active_port(&text) else {
+        continue;
+      };
+      // 真连通才算数，避免旧端口文件误认。
+      if let Ok(mut cdp) = Cdp::connect(port, &path).await {
+        if cdp.call("Target.getTargets", json!({})).await.is_ok() {
+          return Some((port, path, profile_dir));
+        }
+      }
+    }
+    None
   }
 
   pub async fn launch(request: LaunchRequest) -> Result<LaunchOutcome, String> {
@@ -1394,6 +1425,45 @@ mod imp {
       system_proxy_unsupported: matches!(system_proxy, SystemProxy::Unsupported),
     })
   }
+}
+
+
+/// 远程画面用：找该账号正在跑的外部浏览器 CDP 端点（127.0.0.1 随机端口）。
+#[cfg(windows)]
+pub async fn cdp_endpoint(
+  app_data_dir: &Path,
+  uuid: &str,
+) -> Option<(u16, String, PathBuf)> {
+  imp::cdp_endpoint(app_data_dir, uuid).await
+}
+
+#[cfg(not(windows))]
+pub async fn cdp_endpoint(
+  _app_data_dir: &Path,
+  _uuid: &str,
+) -> Option<(u16, String, PathBuf)> {
+  None
+}
+
+/// 远程画面「关闭浏览器」：优雅关闭该账号外部浏览器并清注册表。
+#[cfg(windows)]
+pub async fn close_account_browser(
+  account_key: &str,
+  app_data_dir: &Path,
+  uuid: &str,
+) -> Result<(), String> {
+  let safe_uuid =
+    sanitize_uuid(uuid).ok_or_else(|| "账号 uuid 无效".to_string())?;
+  imp::close_existing(account_key, app_data_dir, &safe_uuid).await
+}
+
+#[cfg(not(windows))]
+pub async fn close_account_browser(
+  _account_key: &str,
+  _app_data_dir: &Path,
+  _uuid: &str,
+) -> Result<(), String> {
+  Err("外部浏览器仅支持 Windows".to_string())
 }
 
 #[cfg(test)]

@@ -9706,6 +9706,118 @@ impl SessionManager {
     }
   }
 
+  /// CDP 远程画面实验版统一入口。open 先走外部浏览器启动流程
+  /// （含 Cookie 注入/分流/关内页），再挂 screencast；pause/resume
+  /// 只停/恢复推流，Chrome 保活；close 停会话，close_browser 连
+  /// Chrome 一起关。
+  pub async fn remote_view_control(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    action: &str,
+    payload: serde_json::Value,
+  ) -> Result<String, String> {
+    use crate::remote_view::RemoteCommand;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    match action {
+      "open" => {
+        if !crate::remote_view::is_active(&uuid) {
+          // 已开着直接挂画面；没开走完整启动（stale 时提示先处理）。
+          let outcome = self
+            .open_account_external_browser(app, raw_provider, &uuid, false)
+            .await?;
+          if outcome.status == "stale" {
+            return Err(outcome.message);
+          }
+        }
+        let app_data_dir = self.inner.lock().await.app_data_dir.clone();
+        let width = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
+        let height = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
+        let scale = payload.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let ws_url =
+          crate::remote_view::start(app.clone(), uuid, app_data_dir, width, height, scale)
+            .await?;
+        Ok(serde_json::json!({
+          "message": "远程画面已开启（实验版）：外部 Chrome 已最小化到后台，扩展照常运行",
+          "wsUrl": ws_url,
+        })
+        .to_string())
+      }
+      "show" => {
+        // 切回有远程会话的账号：藏起内页 webview（免得盖住面板），恢复推流。
+        {
+          let mut locked = self.inner.lock().await;
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.account_key.uuid == uuid)
+          {
+            let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.hide_foreground_slot(app, next_seq, &mut locked).await;
+            Self::apply_desktop_layout_locked(app, &locked);
+          }
+        }
+        crate::remote_view::send(&uuid, RemoteCommand::Resume)?;
+        Ok(serde_json::json!({
+          "wsUrl": crate::remote_view::ws_url(&uuid).unwrap_or_default(),
+        })
+        .to_string())
+      }
+      "pause" => {
+        crate::remote_view::send(&uuid, RemoteCommand::Pause)?;
+        Ok("已暂停推流，远程浏览器保活".to_string())
+      }
+      "resume" => {
+        crate::remote_view::send(&uuid, RemoteCommand::Resume)?;
+        Ok("远程画面已恢复".to_string())
+      }
+      "resize" => {
+        let width = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
+        let height = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
+        let scale = payload.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        crate::remote_view::send(&uuid, RemoteCommand::Resize { width, height, scale })?;
+        Ok(String::new())
+      }
+      "input" => {
+        crate::remote_view::send(&uuid, RemoteCommand::Input(payload))?;
+        Ok(String::new())
+      }
+      "navigate" => {
+        let nav_action = payload
+          .get("action")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        let url = payload
+          .get("url")
+          .and_then(|v| v.as_str())
+          .map(str::to_string);
+        crate::remote_view::send(
+          &uuid,
+          RemoteCommand::Navigate { action: nav_action, url },
+        )?;
+        Ok(String::new())
+      }
+      "close" => {
+        crate::remote_view::stop(&uuid);
+        Ok("已退出远程画面，外部 Chrome 继续后台运行".to_string())
+      }
+      "close_browser" => {
+        crate::remote_view::stop(&uuid);
+        let app_data_dir = self.inner.lock().await.app_data_dir.clone();
+        crate::external_browser::close_account_browser(
+          &format!("muse:{uuid}"),
+          &app_data_dir,
+          &uuid,
+        )
+        .await?;
+        Ok("远程浏览器已关闭".to_string())
+      }
+      _ => Err("未知远程画面操作".to_string()),
+    }
+  }
+
   pub async fn copy_account_cookie(
     &self,
     app: &AppHandle,

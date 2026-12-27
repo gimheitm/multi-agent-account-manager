@@ -15,6 +15,7 @@ mod protocol_muse;
 mod providers;
 mod proxy_bridge;
 mod proxy_pool;
+mod remote_view;
 mod session_manager;
 mod site_adapters;
 mod storage;
@@ -530,6 +531,31 @@ async fn open_account_external_browser(
   }
   mgr
     .open_account_external_browser(&app, &provider_id, &uuid, restart.unwrap_or(false))
+    .await
+}
+
+
+#[tauri::command]
+async fn remote_view_control(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  action: String,
+  payload: Option<serde_json::Value>,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以控制远程画面".to_string());
+  }
+  mgr
+    .remote_view_control(
+      &app,
+      &provider_id,
+      &uuid,
+      &action,
+      payload.unwrap_or(serde_json::Value::Null),
+    )
     .await
 }
 
@@ -2055,6 +2081,7 @@ pub fn run() {
       migrate_existing_proxies_to_pool,
       copy_account_cookie,
       open_account_external_browser,
+      remote_view_control,
       import_account_cookies,
       reopen_hark_browser_login,
       cancel_hark_browser_waiting,
