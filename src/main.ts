@@ -950,6 +950,8 @@ let snapshot: ManagerSnapshot | null = null;
 // CDP 远程画面实验版：每账号一份会话，切走停推流保活，切回恢复。
 const remoteSessions = new Set<string>();
 let remoteShowingUuid: string | null = null;
+const remoteError = new Map<string, string>();
+const remoteOpening = new Set<string>();
 const remoteLastFrame = new Map<string, ArrayBuffer>();
 const remoteSockets = new Map<string, WebSocket>();
 let remoteFrameSeq = 0;
@@ -6545,6 +6547,45 @@ function renderDesktopStageArea(
     state.conflicts.length === 0;
   const winControls = renderWindowsCaptionControls(state.platform);
 
+  // 远程画面面板独立于账号选中态：外部浏览器启动会退前台清掉
+  // active_slot，面板若只挂在 webview 舞台分支里主区会回空状态。
+  if (!isGroupsView && remoteShowingUuid) {
+    const remoteAcc = state.accounts.find((a) => a.uuid === remoteShowingUuid);
+    if (remoteAcc && remoteAcc.uuid !== activeAcc?.uuid) {
+      const fakeActive = remoteAcc;
+      return `
+      <main class="wx-stage wx-stage-webview">
+        <header class="wx-stage-header" data-wx-drag="1">
+          <div class="wx-stage-title-wrap">
+            ${renderDesktopPaneToggleGroup()}
+            <span class="wx-stage-title">${escapeHtml(fakeActive.alias)}</span>
+            <span class="wx-brand-tag">远程画面</span>
+          </div>
+          <div class="wx-stage-actions">${winControls}</div>
+        </header>
+        <div class="wx-stage-split">
+          <div class="remote-view-panel" data-remote-panel="${escapeHtml(fakeActive.uuid)}">
+            <div class="remote-view-bar">
+              <button class="wx-hdr-btn icon-only" data-remote-nav="back" type="button" title="后退">←</button>
+              <button class="wx-hdr-btn icon-only" data-remote-nav="forward" type="button" title="前进">→</button>
+              <button class="wx-hdr-btn icon-only" data-remote-nav="reload" type="button" title="刷新">${ICON_REFRESH}</button>
+              <input class="remote-view-url" data-remote-url type="text" spellcheck="false" value="${escapeHtml(remoteUrl.get(fakeActive.uuid) ?? "")}" placeholder="输入网址或搜索词，回车跳转" />
+              <button class="wx-hdr-btn" data-remote-exit type="button" title="退出远程画面，外部 Chrome 继续后台运行">退出远程</button>
+              <button class="wx-hdr-btn" data-remote-close-browser type="button" title="关闭该账号的外部 Chrome">关闭浏览器</button>
+            </div>
+            <div class="remote-view-screen" data-remote-screen tabindex="0">
+              <canvas class="remote-view-canvas" data-remote-canvas></canvas>
+              ${remoteError.get(fakeActive.uuid) ? `<div class="remote-view-error">${escapeHtml(remoteError.get(fakeActive.uuid) ?? "")}</div>` : remoteOpening.has(fakeActive.uuid) ? `<div class="remote-view-error">远程画面开启中…</div>` : ""}
+              <div class="remote-view-cursor" data-remote-cursor></div>
+              <textarea class="remote-view-ime" data-remote-ime aria-hidden="true"></textarea>
+            </div>
+          </div>
+          ${drawerOpen ? renderDesktopDetailDrawer(state, provider, false) : ""}
+        </div>
+      </main>`;
+    }
+  }
+
   if (isWebViewStage && activeAcc) {
     const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
     const quotaState = resolveQuotaState(activeAcc);
@@ -6606,6 +6647,7 @@ function renderDesktopStageArea(
                    </div>
                    <div class="remote-view-screen" data-remote-screen tabindex="0">
                      <canvas class="remote-view-canvas" data-remote-canvas></canvas>
+                     ${remoteError.get(activeAcc.uuid) ? `<div class="remote-view-error">${escapeHtml(remoteError.get(activeAcc.uuid) ?? "")}</div>` : remoteOpening.has(activeAcc.uuid) ? `<div class="remote-view-error">远程画面开启中…</div>` : ""}
                      <div class="remote-view-cursor" data-remote-cursor></div>
                      <textarea class="remote-view-ime" data-remote-ime aria-hidden="true"></textarea>
                    </div>
@@ -11300,8 +11342,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
         return;
       }
+      remoteShowingUuid = uuid;
+      remoteError.delete(uuid);
+      remoteOpening.add(uuid);
+      render();
       try {
-        const screen = document.querySelector<HTMLElement>(".wx-webview-mount-hole");
+        const screen = document.querySelector<HTMLElement>(".wx-webview-mount-hole, [data-remote-screen]");
         const rect = screen?.getBoundingClientRect();
         const raw = await remoteControl(uuid, "open", {
           width: Math.round(rect?.width ?? 1280),
@@ -11310,11 +11356,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
         const parsed = JSON.parse(raw) as { message?: string; wsUrl?: string };
         remoteSessions.add(uuid);
-        remoteShowingUuid = uuid;
         connectRemoteSocket(uuid, parsed.wsUrl ?? "");
         if (snapshot && parsed.message) snapshot = { ...snapshot, notice: parsed.message };
       } catch (err) {
-        if (snapshot) snapshot = { ...snapshot, notice: String(err) };
+        // 失败也留在面板内报错，不回空状态页。
+        remoteError.set(uuid, `远程画面开启失败：${String(err)}`);
+        console.error("[remote-view] open failed", err);
+      } finally {
+        remoteOpening.delete(uuid);
       }
       render();
     });
@@ -13164,7 +13213,7 @@ async function bootstrap(): Promise<void> {
         remoteSessions.delete(uuid);
         remoteSockets.get(uuid)?.close();
         remoteSockets.delete(uuid);
-        if (remoteShowingUuid === uuid) remoteShowingUuid = null;
+        if (remoteShowingUuid === uuid && error) remoteError.set(uuid, `远程画面已结束：${error}`);
         if (snapshot) {
           snapshot = {
             ...snapshot,

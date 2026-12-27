@@ -8182,3 +8182,17 @@ button.proxy-status-icon {
   border: none;
   outline: none;
 }
+.remote-view-error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  color: #f5f5f5;
+  background: rgba(17, 17, 17, 0.85);
+  font-size: 14px;
+  z-index: 3;
+  pointer-events: none;
+}

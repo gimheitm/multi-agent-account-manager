@@ -432,7 +432,7 @@ mod imp {
     Screenshot,
     History(String),
     WindowForTarget,
-    Ignore,
+    MinimizeCheck(u64, u8),
   }
 
   pub async fn run(
@@ -474,6 +474,7 @@ mod imp {
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<RemoteCommand>,
     frame_tx: &tokio::sync::watch::Sender<Option<std::sync::Arc<Vec<u8>>>>,
   ) -> Result<(), String> {
+    eprintln!("[remote-view] connecting cdp port {port}");
     let url = format!("ws://127.0.0.1:{port}{path}");
     let (ws, _) = tokio::time::timeout(
       Duration::from_secs(3),
@@ -498,6 +499,8 @@ mod imp {
     let mut last_motion = std::time::Instant::now() - Duration::from_secs(10);
     let mut last_quality_switch = std::time::Instant::now() - Duration::from_secs(10);
     let mut poll = tokio::time::interval(Duration::from_millis(900));
+    let mut minimize_window: Option<u64> = None;
+    let mut minimize_tries: u8 = 0;
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // 先拿标签页列表，attach 后由 Attach 响应驱动后续初始化。
@@ -580,6 +583,18 @@ mod imp {
             start_screencast(&mut client, *width, *height, *scale, false).await?;
             screenshot(&mut client, &mut pending).await?;
           }
+          // 最小化未验证成功就重试（最多 5 次），失败明确提示不静默。
+          if let Some(window_id) = minimize_window {
+            if minimize_tries < 5 {
+              minimize_tries += 1;
+              let id = client.send_call(
+                "Browser.setWindowBounds",
+                json!({ "windowId": window_id, "bounds": { "windowState": "minimized" } }),
+                false,
+              ).await?;
+              pending.insert(id, Pending::MinimizeCheck(window_id, minimize_tries));
+            }
+          }
           let id = client.send_call("Target.getTargets", json!({}), false).await?;
           pending.insert(id, Pending::Targets);
         }
@@ -618,8 +633,8 @@ mod imp {
           let Some(kind) = pending.remove(&id) else { continue };
           let result = value.get("result").cloned().unwrap_or(Value::Null);
           match kind {
-            Pending::Ignore => {}
             Pending::Attach(target_id) => {
+              eprintln!("[remote-view] attached target");
               client.session_id = result
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -640,13 +655,43 @@ mod imp {
               }
             }
             Pending::WindowForTarget => {
-              if let Some(window_id) = result.get("windowId").cloned() {
-                let id = client.send_call(
-                  "Browser.setWindowBounds",
-                  json!({ "windowId": window_id, "bounds": { "windowState": "minimized" } }),
-                  false,
-                ).await?;
-                pending.insert(id, Pending::Ignore);
+              match result.get("windowId").and_then(Value::as_u64) {
+                Some(window_id) => {
+                  eprintln!("[remote-view] minimize window {window_id}");
+                  minimize_window = Some(window_id);
+                  minimize_tries = 1;
+                  let id = client.send_call(
+                    "Browser.setWindowBounds",
+                    json!({ "windowId": window_id, "bounds": { "windowState": "minimized" } }),
+                    false,
+                  ).await?;
+                  pending.insert(id, Pending::MinimizeCheck(window_id, 1));
+                }
+                None => {
+                  eprintln!("[remote-view] getWindowForTarget no windowId: {result}");
+                  emit_state(app, uuid, json!({
+                    "error": "没找到外部 Chrome 窗口，无法最小化（画面仍可看）"
+                  }));
+                }
+              }
+            }
+            Pending::MinimizeCheck(window_id, tries) => {
+              let _ = window_id;
+              if value.get("error").is_none() {
+                // 请求已被 Chrome 接受；再验一次状态由 poll 重试兜底，
+                // 连续接受两次后停重试避免每 0.9s 刷最小化。
+                if tries >= 2 {
+                  minimize_window = None;
+                  eprintln!("[remote-view] minimize accepted");
+                }
+              } else {
+                eprintln!("[remote-view] minimize rejected: {value}");
+                if tries >= 5 {
+                  minimize_window = None;
+                  emit_state(app, uuid, json!({
+                    "error": "外部 Chrome 最小化失败，可手动最小化它（画面仍可看）"
+                  }));
+                }
               }
             }
             Pending::Screenshot => {
