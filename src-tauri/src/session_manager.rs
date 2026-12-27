@@ -6638,7 +6638,7 @@ pub struct SessionManager {
   /// lightweight 状态刷新限流（v0.9.12 item5 半边）：全局 4 并发
   /// + 同账号去重，不带 quota spawn、不动 90s 额度节流。
   lightweight_refresh_semaphore: Arc<tokio::sync::Semaphore>,
-  lightweight_refresh_inflight: std::sync::Mutex<HashSet<AccountKey>>,
+  lightweight_refresh_inflight: Arc<std::sync::Mutex<HashSet<AccountKey>>>,
   webdav_sync_lock: Mutex<()>,
   /// 已推送（或已拉取合并）对应的落盘代次，watcher 只推更新的代次，防拉取回环。
   webdav_synced_generation: AtomicU64,
@@ -6660,8 +6660,6 @@ fn is_oauth_or_login_url(url: &Url) -> bool {
     "accounts.google.com",
     "auth.meta.com",
     "auth.meta.ai",
-    "facebook.com",
-    "instagram.com",
     "appleid.apple.com",
     "login.microsoftonline.com",
   ]
@@ -6669,6 +6667,16 @@ fn is_oauth_or_login_url(url: &Url) -> bool {
   .any(|h| host == *h || host.ends_with(&format!(".{h}")));
   if auth_host {
     return true;
+  }
+  // 社交域只认 login/checkpoint 路径段，全域任意路径不豁免
+  // （否则 warm 页永占、deadline 计时器消失）。
+  let social_host = ["facebook.com", "instagram.com"]
+    .iter()
+    .any(|h| host == *h || host.ends_with(&format!(".{h}")));
+  if social_host {
+    return url.path_segments().is_some_and(|mut segs| {
+      segs.any(|seg| matches!(seg.to_ascii_lowercase().as_str(), "login" | "checkpoint"))
+    });
   }
   url.path_segments().is_some_and(|mut segs| {
     segs.any(|seg| {
@@ -6678,6 +6686,22 @@ fn is_oauth_or_login_url(url: &Url) -> bool {
       )
     })
   })
+}
+
+/// lightweight 同账号去重 RAII：Drop 时移除 inflight 标记，
+/// 提前 return/panic 也不残留。
+struct LightweightInflightGuard {
+  set: Arc<std::sync::Mutex<HashSet<AccountKey>>>,
+  key: AccountKey,
+}
+impl Drop for LightweightInflightGuard {
+  fn drop(&mut self) {
+    self
+      .set
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&self.key);
+  }
 }
 
 impl SessionManager {
@@ -6777,7 +6801,7 @@ impl SessionManager {
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       group_muse_watchers: std::sync::Mutex::new(HashMap::new()),
       lightweight_refresh_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-      lightweight_refresh_inflight: std::sync::Mutex::new(HashSet::new()),
+      lightweight_refresh_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
       webdav_sync_lock: Mutex::new(()),
       webdav_synced_generation: AtomicU64::new(
         crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst),
@@ -10986,34 +11010,26 @@ impl SessionManager {
     if !inserted {
       return Ok(self.get_snapshot().await);
     }
-    let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-      let _permit = Arc::clone(&self.lightweight_refresh_semaphore)
-        .acquire_owned()
-        .await;
-      self
-        .refresh_lightweight_account_status_inner(app, key.clone(), emit_notice)
-        .await
-    })
-    .await;
-    self
-      .lightweight_refresh_inflight
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .remove(&key);
-    match result {
-      Ok(inner) => inner,
+    let _inflight_guard = LightweightInflightGuard {
+      set: Arc::clone(&self.lightweight_refresh_inflight),
+      key: key.clone(),
+    };
+    // 统一入口收管：所有调用方（回复后 quota spawn、批量、手动）
+    // 都经此函数；permit 在 inner 取代理组锁之前取得，排队等
+    // permit 不计时（批量>4 尾部不饿死）；15s 只包 inner 网络段。
+    let _permit = match Arc::clone(&self.lightweight_refresh_semaphore)
+      .acquire_owned()
+      .await
+    {
+      Ok(permit) => permit,
       Err(_) => {
-        // 超时只放弃本轮只读同步，不清登录态/额度。
-        let mut locked = self.inner.lock().await;
-        if emit_notice {
-          locked.notice = Some("轻量状态同步超时，请稍后重试".to_string());
-        }
-        let snap = Self::snapshot_from_locked(&locked);
-        drop(locked);
-        self.emit_snapshot(app, &snap);
-        Ok(snap)
+        // semaphore 关闭（关机期）：回快照不报错、不落状态。
+        return Ok(self.get_snapshot().await);
       }
-    }
+    };
+    self
+      .refresh_lightweight_account_status_inner(app, key.clone(), emit_notice)
+      .await
   }
 
   async fn refresh_lightweight_account_status_inner(
@@ -11071,7 +11087,26 @@ impl SessionManager {
     }
 
     if key.provider_id.is_hark() {
-      match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+      let outcome = match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header),
+      )
+      .await
+      {
+        Ok(outcome) => outcome,
+        Err(_) => {
+          // 网络段超时只放弃本轮，不清登录态/额度、不落状态。
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some("轻量状态同步超时，请稍后重试".to_string());
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          return Ok(snap);
+        }
+      };
+      match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           let resolved_id = st.email.or(st.name);
           let _ = self
@@ -11125,7 +11160,26 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
     } else if key.provider_id.is_muse() {
-      match crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+      let outcome = match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header),
+      )
+      .await
+      {
+        Ok(outcome) => outcome,
+        Err(_) => {
+          // 网络段超时只放弃本轮，不清登录态/额度、不落状态。
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some("轻量状态同步超时，请稍后重试".to_string());
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          return Ok(snap);
+        }
+      };
+      match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           let _ = self
             .apply_detected_metadata(
@@ -17770,7 +17824,6 @@ impl SessionManager {
     view_instance_id: u64,
     load_gen: &Arc<AtomicU64>,
   ) -> Result<(), String> {
-    let _ = load_gen;
     let (proxy_url, timezone, uuid, profile_dir, entry_url_str) = {
       let mut locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
@@ -17919,15 +17972,22 @@ impl SessionManager {
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
+      let load_gen = Arc::clone(load_gen);
+      let initial_gen = load_gen.load(Ordering::SeqCst);
+      let initial_url = entry_url_str.clone();
       tauri::async_runtime::spawn(async move {
-        // v0.9.12 item3：代理首载 deadline 带四守卫——到期先复查
-        // paint、OAuth/登录页不杀、warm 转前台 defer 一轮 30s；
-        // 慢节点真机待验。旧版固定 30s 无条件判失败，慢节点
-        // 导航未完成会被误杀。
+        // v0.9.12 item3 + 艾莉丝边界：只管初始首载；同实例守卫，
+        // 代次/URL 变化算进展顺延一轮但设绝对上限（前台 120s、
+        // 后台 90s）；前台无进展 defer 一轮、后台 30s 判；OAuth/
+        // 登录页不杀（用户交互）；判死保留 prewarm_failed 与
+        // 手动切换重试入口（fail_initial_proxy_load 内落）。
+        let started = std::time::Instant::now();
         let mut deferred = false;
+        let mut last_gen = initial_gen;
+        let mut last_url = initial_url;
         loop {
           tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-          let (label, foreground_waiting, already_ok) = {
+          let (label, foreground_waiting, already_ok, cur_gen) = {
             let locked = mgr.inner.lock().await;
             let entry = locked.warm_pool.get(&key).filter(|e| e.view_instance_id == view_instance_id);
             let Some(entry) = entry else { return };
@@ -17937,22 +17997,47 @@ impl SessionManager {
                 slot.account_key == key && slot.view_instance_id == view_instance_id && !slot.committed
               }),
               entry.paint_ready || entry.navigation_reached,
+              entry.load_gen.load(Ordering::SeqCst),
             )
           };
           if already_ok {
             return;
           }
-          if foreground_waiting && !deferred {
-            deferred = true;
-            continue;
-          }
+          let mut progress = cur_gen != last_gen;
+          last_gen = cur_gen;
+          let elapsed = started.elapsed().as_secs();
           if let Some(wv) = app.get_webview(&label) {
-            if wv.url().is_ok_and(|u| is_oauth_or_login_url(&u)) {
-              return;
+            if let Ok(u) = wv.url() {
+              if is_oauth_or_login_url(&u) {
+                // OAuth 命中 defer 复查、不永久豁免：总上限 600s，
+                // 超限走判死（保留 prewarm_failed/重试入口）。
+                if elapsed < 600 {
+                  continue;
+                }
+              } else {
+                let u_str = u.to_string();
+                if u_str != last_url {
+                  progress = true;
+                  last_url = u_str;
+                }
+              }
             }
             if Self::eval_paint_ready(&wv).await {
               return;
             }
+          }
+          let cap_secs = if foreground_waiting { 120 } else { 90 };
+          if elapsed < cap_secs && progress {
+            continue;
+          }
+          if foreground_waiting && !deferred && elapsed < cap_secs {
+            deferred = true;
+            continue;
+          }
+          // 判死前同实例同代复核：代次已变说明新一轮加载在走，
+          // 本 deadline 不杀新代（其 paint/nav 守卫另行判定）。
+          if elapsed < cap_secs && load_gen.load(Ordering::SeqCst) != cur_gen {
+            continue;
           }
           mgr.fail_initial_proxy_load(
             &app,
@@ -26968,10 +27053,17 @@ mod tests {
       "https://muse.ai/login",
       "https://app.hark.com/oauth2/authorize",
       "https://www.facebook.com/checkpoint",
+      "https://www.instagram.com/accounts/login/",
     ] {
       assert!(is_oauth_or_login_url(&Url::parse(u).unwrap()), "{u}");
     }
-    for u in ["https://muse.ai/", "https://app.hark.com/chat", "https://muse.ai/thread/abc"] {
+    for u in [
+      "https://muse.ai/",
+      "https://app.hark.com/chat",
+      "https://muse.ai/thread/abc",
+      "https://www.facebook.com/",
+      "https://www.instagram.com/explore/",
+    ] {
       assert!(!is_oauth_or_login_url(&Url::parse(u).unwrap()), "{u}");
     }
   }

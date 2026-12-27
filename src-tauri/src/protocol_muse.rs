@@ -2712,8 +2712,8 @@ fn is_muse_idle_activity(code: &str) -> bool {
 
 fn is_muse_approval_activity(code: &str) -> bool {
   let low = code.to_ascii_lowercase();
-  // v0.9.14 收窄：只认 permission/approval/egress，
-  // confirm/consent 泛词会把普通活动误触发成待审批拉取。
+  // v0.9.14 收窄：只认 permission/approval/egress（egress 留宽，
+  // 艾莉丝复核确认合理），confirm/consent/authorize 泛词去掉。
   low.contains("approv") || low.contains("permission") || low.contains("egress")
 }
 
@@ -4305,12 +4305,18 @@ async fn process_muse_event_line(
           | "completed"
           | "expired"
       );
+      let structured_ev = ev_low.contains("permission") || ev_low.contains("approval") || ev_low.contains("egress");
+      // payload_hint 单独命中收紧：须 embedded 自带审批，或 payload
+      // 明确非终态待处理状态，才拉取；终态先判顺序不变。
+      let hint_pending = payload_hint.is_some()
+        && matches!(
+          payload_status.as_str(),
+          "pending" | "waiting" | "waiting_approval" | "pending_approval"
+            | "needs_approval" | "review" | "pending_review" | "in_progress"
+        );
       if !is_terminal_approval_ev
         && !payload_is_terminal
-        && (ev_low.contains("permission")
-          || ev_low.contains("approval")
-          || ev_low.contains("egress")
-          || payload_hint.is_some())
+        && (structured_ev || payload_hint.is_some())
       {
         // embedded 优先（事件自带审批），sentinel 兜底。
         if let Some(approval) = extract_embedded_muse_approval(payload, ignored_approval_ids) {
@@ -4320,12 +4326,14 @@ async fn process_muse_event_line(
             approval,
           });
         }
-        if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids, state.session_id.as_deref()).await {
-          return Some(ProtocolOutcome::NeedsApproval {
-            partial_text: take_final_reply_text(state),
-            thread_url: None,
-            approval,
-          });
+        if structured_ev || hint_pending {
+          if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids, state.session_id.as_deref()).await {
+            return Some(ProtocolOutcome::NeedsApproval {
+              partial_text: take_final_reply_text(state),
+              thread_url: None,
+              approval,
+            });
+          }
         }
         eprintln!("[muse-event] ignored non-pending event: {}", ev_name);
       }
@@ -5720,6 +5728,7 @@ mod tests {
     assert!(is_muse_approval_activity("waiting_for_approval"));
     assert!(is_muse_approval_activity("permission_required"));
     assert!(is_muse_approval_activity("egress_review"));
+    assert!(is_muse_approval_activity("egress_approval"));
     assert!(!is_muse_approval_activity("waiting_for_confirmation"));
     assert!(!is_muse_approval_activity("consent_given"));
     assert!(!is_muse_approval_activity("authorize_done"));
