@@ -6635,6 +6635,10 @@ pub struct SessionManager {
   /// WebDAV 同步全局互斥：手动/自动推拉全程持有，防本机并发
   /// 互相覆盖。拿锁非阻塞化（v0.9.12）：手动等 3 秒超时报错，
   /// 自动 try_lock 拿不到跳过本轮。
+  /// lightweight 状态刷新限流（v0.9.12 item5 半边）：全局 4 并发
+  /// + 同账号去重，不带 quota spawn、不动 90s 额度节流。
+  lightweight_refresh_semaphore: Arc<tokio::sync::Semaphore>,
+  lightweight_refresh_inflight: std::sync::Mutex<HashSet<AccountKey>>,
   webdav_sync_lock: Mutex<()>,
   /// 已推送（或已拉取合并）对应的落盘代次，watcher 只推更新的代次，防拉取回环。
   webdav_synced_generation: AtomicU64,
@@ -6645,6 +6649,35 @@ pub struct SessionManager {
   /// 自动推送 Cookie 缓存（热读/冷读补位复用，登出/删号/导入失效）。
   sync_cookie_cache: std::sync::Mutex<crate::sync_bundle::SyncCookieCache>,
   inner: Mutex<InnerState>,
+}
+
+/// OAuth/登录页判定（v0.9.12 item3 守卫）：首载 deadline 到期时
+/// 这类页面不判代理超时——用户可能正在登录流程里，杀掉等于
+/// 把登录打断。只看 host 后缀与路径段，不看 query。
+fn is_oauth_or_login_url(url: &Url) -> bool {
+  let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+  let auth_host = [
+    "accounts.google.com",
+    "auth.meta.com",
+    "auth.meta.ai",
+    "facebook.com",
+    "instagram.com",
+    "appleid.apple.com",
+    "login.microsoftonline.com",
+  ]
+  .iter()
+  .any(|h| host == *h || host.ends_with(&format!(".{h}")));
+  if auth_host {
+    return true;
+  }
+  url.path_segments().is_some_and(|mut segs| {
+    segs.any(|seg| {
+      matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "login" | "signin" | "oauth" | "oauth2" | "authorize" | "checkpoint" | "2fa" | "verify" | "sso"
+      )
+    })
+  })
 }
 
 impl SessionManager {
@@ -6743,6 +6776,8 @@ impl SessionManager {
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       group_muse_watchers: std::sync::Mutex::new(HashMap::new()),
+      lightweight_refresh_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+      lightweight_refresh_inflight: std::sync::Mutex::new(HashSet::new()),
       webdav_sync_lock: Mutex::new(()),
       webdav_synced_generation: AtomicU64::new(
         crate::storage::STORE_SAVE_GENERATION.load(Ordering::SeqCst),
@@ -10937,6 +10972,51 @@ impl SessionManager {
   }
 
   pub async fn refresh_lightweight_account_status(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    emit_notice: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    // 同账号已有刷新在飞：直接回当前快照，不重复 spawn。
+    let inserted = self
+      .lightweight_refresh_inflight
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .insert(key.clone());
+    if !inserted {
+      return Ok(self.get_snapshot().await);
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+      let _permit = Arc::clone(&self.lightweight_refresh_semaphore)
+        .acquire_owned()
+        .await;
+      self
+        .refresh_lightweight_account_status_inner(app, key.clone(), emit_notice)
+        .await
+    })
+    .await;
+    self
+      .lightweight_refresh_inflight
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&key);
+    match result {
+      Ok(inner) => inner,
+      Err(_) => {
+        // 超时只放弃本轮只读同步，不清登录态/额度。
+        let mut locked = self.inner.lock().await;
+        if emit_notice {
+          locked.notice = Some("轻量状态同步超时，请稍后重试".to_string());
+        }
+        let snap = Self::snapshot_from_locked(&locked);
+        drop(locked);
+        self.emit_snapshot(app, &snap);
+        Ok(snap)
+      }
+    }
+  }
+
+  async fn refresh_lightweight_account_status_inner(
     self: &Arc<Self>,
     app: &AppHandle,
     key: AccountKey,
@@ -17840,14 +17920,49 @@ impl SessionManager {
       let app = app.clone();
       let key = key.clone();
       tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        mgr.fail_initial_proxy_load(
-          &app,
-          key,
-          view_instance_id,
-          "页面加载超时，请检查该账号的代理地址和连接",
-        )
-        .await;
+        // v0.9.12 item3：代理首载 deadline 带四守卫——到期先复查
+        // paint、OAuth/登录页不杀、warm 转前台 defer 一轮 30s；
+        // 慢节点真机待验。旧版固定 30s 无条件判失败，慢节点
+        // 导航未完成会被误杀。
+        let mut deferred = false;
+        loop {
+          tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+          let (label, foreground_waiting, already_ok) = {
+            let locked = mgr.inner.lock().await;
+            let entry = locked.warm_pool.get(&key).filter(|e| e.view_instance_id == view_instance_id);
+            let Some(entry) = entry else { return };
+            (
+              entry.webview_label.clone(),
+              locked.active_slot.as_ref().is_some_and(|slot| {
+                slot.account_key == key && slot.view_instance_id == view_instance_id && !slot.committed
+              }),
+              entry.paint_ready || entry.navigation_reached,
+            )
+          };
+          if already_ok {
+            return;
+          }
+          if foreground_waiting && !deferred {
+            deferred = true;
+            continue;
+          }
+          if let Some(wv) = app.get_webview(&label) {
+            if wv.url().is_ok_and(|u| is_oauth_or_login_url(&u)) {
+              return;
+            }
+            if Self::eval_paint_ready(&wv).await {
+              return;
+            }
+          }
+          mgr.fail_initial_proxy_load(
+            &app,
+            key,
+            view_instance_id,
+            "页面加载超时，请检查该账号的代理地址和连接",
+          )
+          .await;
+          return;
+        }
       });
     }
     Ok(())
@@ -26845,6 +26960,22 @@ struct DesktopProbeResult {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn oauth_or_login_url_guard() {
+    for u in [
+      "https://accounts.google.com/signin",
+      "https://auth.meta.com/login",
+      "https://muse.ai/login",
+      "https://app.hark.com/oauth2/authorize",
+      "https://www.facebook.com/checkpoint",
+    ] {
+      assert!(is_oauth_or_login_url(&Url::parse(u).unwrap()), "{u}");
+    }
+    for u in ["https://muse.ai/", "https://app.hark.com/chat", "https://muse.ai/thread/abc"] {
+      assert!(!is_oauth_or_login_url(&Url::parse(u).unwrap()), "{u}");
+    }
+  }
+
   use super::*;
   use crate::storage::save_store_atomic;
 

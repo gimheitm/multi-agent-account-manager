@@ -2712,10 +2712,9 @@ fn is_muse_idle_activity(code: &str) -> bool {
 
 fn is_muse_approval_activity(code: &str) -> bool {
   let low = code.to_ascii_lowercase();
-  low.contains("approv")
-    || low.contains("permission")
-    || low.contains("consent")
-    || low.contains("confirm")
+  // v0.9.14 收窄：只认 permission/approval/egress，
+  // confirm/consent 泛词会把普通活动误触发成待审批拉取。
+  low.contains("approv") || low.contains("permission") || low.contains("egress")
 }
 
 fn muse_message_done_has_pending_work(payload: &Value) -> bool {
@@ -4310,9 +4309,6 @@ async fn process_muse_event_line(
         && !payload_is_terminal
         && (ev_low.contains("permission")
           || ev_low.contains("approval")
-          || ev_low.contains("confirm")
-          || ev_low.contains("consent")
-          || ev_low.contains("authorize")
           || ev_low.contains("egress")
           || payload_hint.is_some())
       {
@@ -5719,6 +5715,16 @@ fn extract_latest_history_reply_text(hist_val: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn approval_activity_narrowed() {
+    assert!(is_muse_approval_activity("waiting_for_approval"));
+    assert!(is_muse_approval_activity("permission_required"));
+    assert!(is_muse_approval_activity("egress_review"));
+    assert!(!is_muse_approval_activity("waiting_for_confirmation"));
+    assert!(!is_muse_approval_activity("consent_given"));
+    assert!(!is_muse_approval_activity("authorize_done"));
+  }
+
   use super::*;
 
   #[test]
