@@ -9758,6 +9758,7 @@ impl SessionManager {
             Self::apply_desktop_layout_locked(app, &locked);
           }
         }
+        crate::remote_view::pause_others(&uuid);
         crate::remote_view::send(&uuid, RemoteCommand::Resume)?;
         Ok(serde_json::json!({
           "wsUrl": crate::remote_view::ws_url(&uuid).unwrap_or_default(),
@@ -9811,7 +9812,10 @@ impl SessionManager {
           &app_data_dir,
           &uuid,
         )
-        .await?;
+        .await
+        .map_err(|e| {
+          format!("远程画面已停，但外部 Chrome 还在后台运行（关闭失败：{e}），可手动关掉它")
+        })?;
         Ok("远程浏览器已关闭".to_string())
       }
       _ => Err("未知远程画面操作".to_string()),
@@ -10454,6 +10458,7 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
 
+    crate::remote_view::stop(&uuid);
     self.invalidate_windows_protocol_cookie_cache(&key);
     #[cfg(desktop)]
     if provider_id.is_hark() {
@@ -13244,6 +13249,7 @@ impl SessionManager {
       );
     }
 
+    crate::remote_view::stop(&uuid);
     self.invalidate_windows_protocol_cookie_cache(&key);
     self.invalidate_sync_cookie_cache(&key);
     #[cfg(desktop)]
@@ -14834,6 +14840,9 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
 
     for key in &refreshed_keys {
+      // 同步覆盖了登录态：远程会话里的旧 Cookie 已失效，停掉免得
+      // 拿旧登录态继续推流/操作。
+      crate::remote_view::stop(&key.uuid);
       self.invalidate_sync_cookie_cache(key);
       if key.provider_id.is_hark() || key.provider_id.is_muse() {
         let is_lightweight = {

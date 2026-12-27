@@ -6,6 +6,10 @@
 // 切走只停推流（Page.stopScreencast），Chrome 与标签页保活；切回恢复
 // 推流并先抓一帧静态图立即上屏。帧只 emit_to manager 窗口，绝不广播
 // 给账号页；日志不记页面内容/URL 细节/Cookie。
+// 安全取舍：CDP 本身无鉴权（既有外部浏览器同款），本机任意进程连上
+// 调试端口即可控制该 Chrome。远程画面让 Chrome 长时间最小化保活，
+// 暴露窗口比用完即关的外部浏览器更长；帧通道 token 只护帧流，不护
+// CDP。靠 127.0.0.1 绑定 + 随机端口兜底，属已知取舍。
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -23,16 +27,22 @@ pub enum RemoteCommand {
 }
 
 struct Session {
-  tx: tokio::sync::mpsc::UnboundedSender<RemoteCommand>,
-  ws_url: String,
+  generation: u64,
+  // None = 占位（start 进行中），防并发 open 双会话孤儿推流。
+  tx: Option<tokio::sync::mpsc::UnboundedSender<RemoteCommand>>,
+  ws_url: Option<String>,
+  shutdown: Option<tokio::sync::watch::Sender<bool>>,
 }
+
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 =
+  std::sync::atomic::AtomicU64::new(1);
 
 pub fn ws_url(uuid: &str) -> Option<String> {
   sessions()
     .lock()
     .unwrap_or_else(|e| e.into_inner())
     .get(uuid)
-    .map(|s| s.ws_url.clone())
+    .and_then(|s| s.ws_url.clone())
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<String, Session>>> = OnceLock::new();
@@ -55,6 +65,8 @@ pub fn send(uuid: &str, cmd: RemoteCommand) -> Result<(), String> {
     .ok_or_else(|| "该账号没有远程画面会话".to_string())?;
   session
     .tx
+    .as_ref()
+    .ok_or_else(|| "远程画面正在开启".to_string())?
     .send(cmd)
     .map_err(|_| "远程画面会话已结束".to_string())
 }
@@ -65,8 +77,50 @@ pub fn stop(uuid: &str) {
     .unwrap_or_else(|e| e.into_inner())
     .remove(uuid)
   {
-    let _ = session.tx.send(RemoteCommand::Stop);
+    // listener 与会话同生共死：关 listener、token 作废、断已连 WS。
+    if let Some(shutdown) = &session.shutdown {
+      let _ = shutdown.send(true);
+    }
+    if let Some(tx) = &session.tx {
+      let _ = tx.send(RemoteCommand::Stop);
+    }
   }
+}
+
+/// 后端兜底：show/open 一个账号时自动 pause 其他账号会话，
+/// 不靠前端 handler 自觉（前端漏发/竞态时多路推流白吃 CPU）。
+pub fn pause_others(except_uuid: &str) {
+  let map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+  for (uuid, session) in map.iter() {
+    if uuid != except_uuid {
+      if let Some(tx) = &session.tx {
+        let _ = tx.send(RemoteCommand::Pause);
+      }
+    }
+  }
+}
+
+fn remove_if_generation(uuid: &str, generation: u64) {
+  let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+  if map.get(uuid).is_some_and(|s| s.generation == generation) {
+    if let Some(session) = map.remove(uuid) {
+      if let Some(shutdown) = &session.shutdown {
+        let _ = shutdown.send(true);
+      }
+    }
+  }
+}
+
+/// query 精确解析：只认 token=<value> 整段相等，不用 contains
+/// （contains 会让 token 出现在任意参数值里也放行）。
+fn query_token_matches(query: Option<&str>, token: &str) -> bool {
+  query.is_some_and(|q| {
+    q.split('&').any(|pair| {
+      pair
+        .split_once('=')
+        .is_some_and(|(k, v)| k == "token" && v == token)
+    })
+  })
 }
 
 /// 地址栏输入归一化：无 scheme 时，含点且无空格按域名补 https，
@@ -101,15 +155,60 @@ pub async fn start(
   height: u32,
   scale: f64,
 ) -> Result<String, String> {
-  if is_active(&uuid) {
-    send(&uuid, RemoteCommand::Resume)?;
-    return Ok(ws_url(&uuid).unwrap_or_default());
+  // entry 占位防并发 open：先占坑再 await，第二个 open 等第一份
+  // 就绪后复用，不双开会话孤儿推流。
+  let generation = loop {
+    {
+      let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+      match map.get(&uuid) {
+        Some(session) if session.tx.is_some() => {
+          let url = session.ws_url.clone().unwrap_or_default();
+          drop(map);
+          pause_others(&uuid);
+          send(&uuid, RemoteCommand::Resume)?;
+          return Ok(url);
+        }
+        Some(_) => {}
+        None => {
+          let generation =
+            NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+          map.insert(
+            uuid.clone(),
+            Session {
+              generation,
+              tx: None,
+              ws_url: None,
+              shutdown: None,
+            },
+          );
+          break generation;
+        }
+      }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+  };
+  let result = start_claimed(&app, &uuid, generation, &app_data_dir, width, height, scale).await;
+  if result.is_err() {
+    remove_if_generation(&uuid, generation);
   }
-  let (port, path, _profile) = crate::external_browser::cdp_endpoint(&app_data_dir, &uuid)
+  result
+}
+
+#[cfg(windows)]
+async fn start_claimed(
+  app: &AppHandle,
+  uuid: &str,
+  generation: u64,
+  app_data_dir: &PathBuf,
+  width: u32,
+  height: u32,
+  scale: f64,
+) -> Result<String, String> {
+  let (port, path, _profile) = crate::external_browser::cdp_endpoint(app_data_dir, uuid)
     .await
     .ok_or_else(|| "外部浏览器未运行，无法开启远程画面".to_string())?;
-  // 本地回环二进制帧通道：只绑 127.0.0.1 随机端口 + 一次性 token，
-  // 帧走 WS binary，不走 base64/JSON 大包。
+  // 本地回环二进制帧通道：只绑 127.0.0.1 随机端口 + OsRng 32 字节
+  // token，帧走 WS binary，不走 base64/JSON 大包。
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
     .await
     .map_err(|e| format!("远程画面帧通道绑定失败: {e}"))?;
@@ -117,32 +216,40 @@ pub async fn start(
     .local_addr()
     .map_err(|e| format!("远程画面帧通道地址失败: {e}"))?;
   let token = {
-    use sha2::{Digest, Sha256};
-    let seed = format!(
-      "{}-{}-{}",
-      std::process::id(),
-      uuid,
-      std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-    );
-    format!("{:x}", Sha256::digest(seed.as_bytes()))
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
   };
   let ws_url = format!("ws://{addr}/frame?token={token}");
   let (frame_tx, frame_rx) =
     tokio::sync::watch::channel::<Option<std::sync::Arc<Vec<u8>>>>(None);
-  tokio::spawn(imp::serve_frames(listener, token, frame_rx));
+  let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
   let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-  sessions().lock().unwrap_or_else(|e| e.into_inner()).insert(
-    uuid.clone(),
-    Session {
-      tx,
-      ws_url: ws_url.clone(),
-    },
-  );
+  {
+    let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    let session = map
+      .get_mut(uuid)
+      .filter(|s| s.generation == generation)
+      .ok_or_else(|| "远程画面开启已被取消".to_string())?;
+    session.tx = Some(tx);
+    session.ws_url = Some(ws_url.clone());
+    session.shutdown = Some(shutdown_tx.clone());
+  }
+  pause_others(uuid);
+  tokio::spawn(imp::serve_frames(listener, token, frame_rx, shutdown_rx));
   tokio::spawn(imp::run(
-    app, uuid, port, path, width, height, scale, rx, frame_tx,
+    app.clone(),
+    uuid.to_string(),
+    generation,
+    port,
+    path,
+    width,
+    height,
+    scale,
+    rx,
+    frame_tx,
+    shutdown_tx,
   ));
   Ok(ws_url)
 }
@@ -209,17 +316,26 @@ mod imp {
     listener: tokio::net::TcpListener,
     token: String,
     frame_rx: tokio::sync::watch::Receiver<Option<std::sync::Arc<Vec<u8>>>>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
   ) {
     loop {
-      let Ok((stream, _)) = listener.accept().await else {
-        return;
+      let stream = tokio::select! {
+        accepted = listener.accept() => match accepted {
+          Ok((stream, _)) => stream,
+          Err(_) => return,
+        },
+        _ = shutdown_rx.changed() => return,
       };
+      if *shutdown_rx.borrow() {
+        return;
+      }
       let token = token.clone();
       let mut rx = frame_rx.clone();
+      let mut conn_shutdown = shutdown_rx.clone();
       tokio::spawn(async move {
         let check = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
                      resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
-          if req.uri().query().is_some_and(|q| q.contains(&token)) {
+          if query_token_matches(req.uri().query(), &token) {
             Ok(resp)
           } else {
             Err(tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(
@@ -238,16 +354,25 @@ mod imp {
           }
         }
         loop {
-          if rx.changed().await.is_err() {
-            return;
-          }
-          let frame = { rx.borrow().clone() };
-          if let Some(frame) = frame {
-            if ws
-              .send(Message::Binary(frame.as_ref().clone().into()))
-              .await
-              .is_err()
-            {
+          tokio::select! {
+            changed = rx.changed() => {
+              if changed.is_err() {
+                return;
+              }
+              let frame = { rx.borrow().clone() };
+              if let Some(frame) = frame {
+                if ws
+                  .send(Message::Binary(frame.as_ref().clone().into()))
+                  .await
+                  .is_err()
+                {
+                  return;
+                }
+              }
+            }
+            _ = conn_shutdown.changed() => {
+              // 会话结束：主动断开已连 WS，退出后拿不到帧。
+              let _ = ws.close(None).await;
               return;
             }
           }
@@ -313,6 +438,7 @@ mod imp {
   pub async fn run(
     app: AppHandle,
     uuid: String,
+    generation: u64,
     port: u16,
     path: String,
     mut width: u32,
@@ -320,15 +446,16 @@ mod imp {
     mut scale: f64,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<RemoteCommand>,
     frame_tx: tokio::sync::watch::Sender<Option<std::sync::Arc<Vec<u8>>>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
   ) {
     let result = run_inner(
       &app, &uuid, port, &path, &mut width, &mut height, &mut scale, &mut rx, &frame_tx,
     )
     .await;
-    sessions()
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .remove(&uuid);
+    // 旧 run 结束只删自己那份（代次比对），不删重开的新会话；
+    // listener 随会话关、token 作废、已连 WS 断开。
+    let _ = shutdown_tx.send(true);
+    remove_if_generation(&uuid, generation);
     match result {
       Ok(()) => emit_state(&app, &uuid, json!({ "ended": true })),
       Err(e) => emit_state(&app, &uuid, json!({ "ended": true, "error": e })),
@@ -724,6 +851,16 @@ mod imp {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn query_token_exact_match() {
+    assert!(query_token_matches(Some("token=abc"), "abc"));
+    assert!(query_token_matches(Some("x=1&token=abc"), "abc"));
+    assert!(!query_token_matches(Some("token=abcd"), "abc"));
+    assert!(!query_token_matches(Some("x=abc"), "abc"));
+    assert!(!query_token_matches(Some("token"), "abc"));
+    assert!(!query_token_matches(None, "abc"));
+  }
 
   #[test]
   fn nav_url_normalization() {
