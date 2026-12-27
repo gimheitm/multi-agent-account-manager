@@ -645,6 +645,7 @@ mod imp {
     WindowForTarget,
     MinimizeCheck(u64, u8),
     BoundsVerify(u64, u8),
+    Cursor,
   }
 
   pub async fn run(
@@ -706,10 +707,11 @@ mod imp {
     let mut streaming = true;
     let mut last_state = String::new();
     let mut frame_seq: u64 = 0;
-    // 动态画质：滚动/拖动降质降分辨率保帧率，停稳补高清。
-    let mut low_quality = false;
-    let mut last_motion = std::time::Instant::now() - Duration::from_secs(10);
-    let mut last_quality_switch = std::time::Instant::now() - Duration::from_secs(10);
+    // 锁高清（2026-12-27 Boss 决定）：恒定全尺寸 quality 90，不动态降质；
+    // 降质切换是画面模糊+闪烁主因，本地回环带宽够，CPU 代价可接受。
+    let mut last_mouse: Option<(i64, i64)> = None;
+    let mut last_cursor_query = std::time::Instant::now() - Duration::from_secs(10);
+    let mut last_cursor = String::new();
     let mut poll = tokio::time::interval(Duration::from_millis(900));
     let mut minimize_window: Option<u64> = None;
     let mut minimize_tries: u8 = 0;
@@ -746,7 +748,7 @@ mod imp {
               streaming_since = std::time::Instant::now();
               last_frame_at = std::time::Instant::now();
               fallback_stage = 0;
-              start_screencast(&mut client, *width, *height, *scale, low_quality).await?;
+              start_screencast(&mut client, *width, *height, *scale).await?;
               screenshot(&mut client, &mut pending).await?;
             }
             RemoteCommand::Resize { width: w, height: h, scale: s } => {
@@ -754,25 +756,35 @@ mod imp {
               apply_metrics(&mut client, *width, *height, *scale).await?;
               if streaming {
                 let _ = client.send_call("Page.stopScreencast", json!({}), true).await;
-                start_screencast(&mut client, *width, *height, *scale, low_quality).await?;
+                start_screencast(&mut client, *width, *height, *scale).await?;
                 screenshot(&mut client, &mut pending).await?;
               }
             }
             RemoteCommand::Input(event) => {
-              let motion = event.get("type").and_then(Value::as_str)
-                .is_some_and(|t| t == "mouseWheel")
-                || (event.get("type").and_then(Value::as_str) == Some("mouseMoved")
-                  && event.get("buttons").and_then(Value::as_u64).unwrap_or(0) > 0);
+              let is_move = event.get("type").and_then(Value::as_str) == Some("mouseMoved");
+              if is_move {
+                last_mouse = Some((
+                  event.get("x").and_then(Value::as_i64).unwrap_or(0),
+                  event.get("y").and_then(Value::as_i64).unwrap_or(0),
+                ));
+              }
               forward_input(&mut client, &event).await?;
-              if motion {
-                last_motion = std::time::Instant::now();
-                if streaming && !low_quality
-                  && last_quality_switch.elapsed() > Duration::from_millis(800)
-                {
-                  low_quality = true;
-                  last_quality_switch = std::time::Instant::now();
-                  let _ = client.send_call("Page.stopScreencast", json!({}), true).await;
-                  start_screencast(&mut client, *width, *height, *scale, true).await?;
+              // 光标样式跟随：节流查 elementFromPoint 的 computed cursor。
+              if is_move && streaming && client.session_id.is_some()
+                && last_cursor_query.elapsed() > Duration::from_millis(120)
+              {
+                if let Some((x, y)) = last_mouse {
+                  last_cursor_query = std::time::Instant::now();
+                  let expr = format!(
+                    "(()=>{{const e=document.elementFromPoint({x},{y});return e?getComputedStyle(e).cursor:'default'}})()"
+                  );
+                  if let Ok(id) = client.send_call(
+                    "Runtime.evaluate",
+                    json!({ "expression": expr, "returnByValue": true }),
+                    true,
+                  ).await {
+                    pending.insert(id, Pending::Cursor);
+                  }
                 }
               }
             }
@@ -797,16 +809,6 @@ mod imp {
         _ = poll.tick() => {
           // 任务栏隐藏：每轮复查，新弹窗/新窗口也一并藏（切号 pause 期间同样保持隐藏）。
           taskbar.tick(app, uuid);
-          if streaming && low_quality
-            && last_motion.elapsed() > Duration::from_millis(700)
-            && last_quality_switch.elapsed() > Duration::from_millis(800)
-          {
-            low_quality = false;
-            last_quality_switch = std::time::Instant::now();
-            let _ = client.send_call("Page.stopScreencast", json!({}), true).await;
-            start_screencast(&mut client, *width, *height, *scale, false).await?;
-            screenshot(&mut client, &mut pending).await?;
-          }
           // 最小化未验证成功就重试（最多 5 次），失败明确提示不静默。
           if let Some(window_id) = minimize_window {
             if minimize_tries < 5 {
@@ -832,7 +834,7 @@ mod imp {
               emit_state(app, uuid, json!({ "notice": "3 秒无画面，正在换策略重试…" }));
               let _ = client.send_call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), true).await;
               let _ = client.send_call("Page.stopScreencast", json!({}), true).await;
-              start_screencast(&mut client, *width, *height, *scale, low_quality).await?;
+              start_screencast(&mut client, *width, *height, *scale).await?;
               screenshot(&mut client, &mut pending).await?;
             } else if fallback_stage == 1 {
               fallback_stage = 2;
@@ -846,7 +848,7 @@ mod imp {
                 }), false).await;
               }
               let _ = client.send_call("Page.stopScreencast", json!({}), true).await;
-              start_screencast(&mut client, *width, *height, *scale, low_quality).await?;
+              start_screencast(&mut client, *width, *height, *scale).await?;
               screenshot(&mut client, &mut pending).await?;
             } else if fallback_stage == 2 {
               fallback_stage = 3;
@@ -919,7 +921,7 @@ mod imp {
               ).await?;
               pending.insert(id, Pending::WindowForTarget);
               if streaming {
-                start_screencast(&mut client, *width, *height, *scale, low_quality).await?;
+                start_screencast(&mut client, *width, *height, *scale).await?;
                 screenshot(&mut client, &mut pending).await?;
               }
             }
@@ -994,6 +996,19 @@ mod imp {
                   eprintln!("[remote-view] screenshot frame total {frames_total}");
                   push_frame(frame_tx, &mut frame_seq, data, &Value::Null);
                 }
+              }
+            }
+            Pending::Cursor => {
+              let cur = result.get("result").and_then(|r| r.get("value"))
+                .and_then(Value::as_str).unwrap_or("default").to_string();
+              let mapped = match cur.as_str() {
+                "pointer" => "pointer",
+                "text" | "vertical-text" => "text",
+                _ => "default",
+              };
+              if mapped != last_cursor {
+                last_cursor = mapped.to_string();
+                emit_state(app, uuid, json!({ "cursor": mapped }));
               }
             }
             Pending::History(action) => {
@@ -1094,16 +1109,15 @@ mod imp {
     width: u32,
     height: u32,
     scale: f64,
-    low_quality: bool,
   ) -> Result<(), String> {
-    // 帧像素与面板实际像素 1:1（CSS 尺寸 × DPR）；低质档降到 75%。
-    let factor = scale * if low_quality { 0.75 } else { 1.0 };
+    // 帧像素与面板实际像素 1:1（CSS 尺寸 × DPR），锁高清不降质。
+    let factor = scale;
     client
       .send_call(
         "Page.startScreencast",
         json!({
           "format": "jpeg",
-          "quality": if low_quality { 55 } else { 88 },
+          "quality": 90,
           "maxWidth": ((width as f64) * factor) as u32,
           "maxHeight": ((height as f64) * factor) as u32,
           "everyNthFrame": 1,
@@ -1123,7 +1137,7 @@ mod imp {
     let id = client
       .send_call(
         "Page.captureScreenshot",
-        json!({ "format": "jpeg", "quality": 70 }),
+        json!({ "format": "jpeg", "quality": 90 }),
         true,
       )
       .await?;

@@ -1007,18 +1007,23 @@ setInterval(() => {
   el.style.display = el.textContent ? "" : "none";
 }, 500);
 
+let remoteDrawSeq = 0;
 async function drawRemoteFrame(buf: ArrayBuffer): Promise<void> {
   const canvas = document.querySelector<HTMLCanvasElement>("[data-remote-canvas]");
   if (!canvas) return;
+  // 解码异步会乱序：旧帧晚完成盖新帧是闪烁来源，只画最新一帧。
+  const mySeq = ++remoteDrawSeq;
   const blob = new Blob([buf.slice(16)], { type: "image/jpeg" });
   try {
     const bitmap = await createImageBitmap(blob);
+    if (mySeq !== remoteDrawSeq) { bitmap.close(); return; }
     const screen = canvas.parentElement;
     const w = screen?.clientWidth ?? bitmap.width;
     const h = screen?.clientHeight ?? bitmap.height;
     const dpr = window.devicePixelRatio || 1;
-    if (canvas.width !== Math.round(w * dpr)) canvas.width = Math.round(w * dpr);
-    if (canvas.height !== Math.round(h * dpr)) canvas.height = Math.round(h * dpr);
+    // 改 canvas 尺寸会清屏闪黑：小抖动不重置。
+    if (Math.abs(canvas.width - Math.round(w * dpr)) > 2) canvas.width = Math.round(w * dpr);
+    if (Math.abs(canvas.height - Math.round(h * dpr)) > 2) canvas.height = Math.round(h * dpr);
     const ctx = canvas.getContext("2d");
     ctx?.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     bitmap.close();
@@ -13227,7 +13232,11 @@ async function bootstrap(): Promise<void> {
   await listen<{ uuid: string; url?: string; ended?: boolean; error?: string }>(
     "remote-view-state",
     (event) => {
-      const { uuid, url, ended, error, notice } = event.payload as typeof event.payload & { notice?: string };
+      const { uuid, url, ended, error, notice, cursor } = event.payload as typeof event.payload & { notice?: string; cursor?: string };
+      if (cursor && remoteShowingUuid === uuid) {
+        const curEl = document.querySelector<HTMLElement>("[data-remote-cursor]");
+        if (curEl) curEl.dataset.cursor = cursor;
+      }
       if (notice) remoteNotice.set(uuid, notice);
       if (error && !ended && remoteShowingUuid === uuid) remoteError.set(uuid, error);
       if (url) {
