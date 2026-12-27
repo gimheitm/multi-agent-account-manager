@@ -18,6 +18,15 @@ fn registry() -> &'static Mutex<HashMap<String, tokio::sync::watch::Sender<bool>
   REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 该账号是否有隐藏守护在跑（隐藏打开的 Chrome 与叠号内页共存，
+/// 预热抑制据此放行；普通外部浏览器仍抑制）。
+pub fn is_guarded(uuid: &str) -> bool {
+  registry()
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .contains_key(uuid)
+}
+
 /// 停掉该账号的隐藏守护并恢复任务栏样式（删账号/清缓存/同步覆盖时）。
 pub fn stop(uuid: &str) {
   if let Some(tx) = registry()
@@ -39,10 +48,13 @@ pub async fn ensure_hidden_and_front(
   let (port, _path, _profile) = crate::external_browser::cdp_endpoint(app_data_dir, uuid)
     .await
     .ok_or_else(|| "外部浏览器未运行，无法隐藏任务栏".to_string())?;
-  let already = registry()
-    .lock()
-    .unwrap_or_else(|e| e.into_inner())
-    .contains_key(uuid);
+  let already = is_guarded(uuid);
+  if !imp::is_hidden(port) {
+    // 先最小化再藏任务栏：改样式的 hide/show 在最小化状态下不可见，
+    // 藏好后才带前台，窗口不闪现（新启动已是 --start-minimized，
+    // 这里主要覆盖普通方式已打开的实例）。
+    imp::minimize(port);
+  }
   if !already {
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     registry()
@@ -67,13 +79,13 @@ pub async fn ensure_hidden_and_front(
       drop(hider);
       let _ = uuid_owned;
     });
-    // 给守护任务几轮把图标藏掉再带前台，免得闪一下任务栏按钮。
-    for _ in 0..10 {
-      if imp::is_hidden(port) {
-        break;
-      }
-      tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+  }
+  // 等守护把图标藏掉再带前台（已藏则立即），免得闪一下任务栏按钮。
+  for _ in 0..30 {
+    if imp::is_hidden(port) {
+      break;
     }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
   }
   imp::bring_to_front(port);
   Ok(if imp::is_hidden(port) {
@@ -324,6 +336,23 @@ fn chrome_windows_of(pid: u32) -> Vec<isize> {
           GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW.0 as isize) != 0
         }
       })
+  }
+
+  /// 把该端口 Chrome 的窗口最小化（藏任务栏前的静默步骤）。
+  pub fn minimize(port: u16) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let Some(pid) = pid_listening_on(port) else {
+      return;
+    };
+    for raw in chrome_windows_of(pid) {
+      let hwnd = HWND(raw as *mut core::ffi::c_void);
+      unsafe {
+        if !IsIconic(hwnd).as_bool() {
+          let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        }
+      }
+    }
   }
 
   /// 把该端口 Chrome 的窗口带到前台（最小化则还原）。

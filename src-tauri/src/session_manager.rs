@@ -7023,13 +7023,14 @@ impl SessionManager {
 
   /// 外部浏览器开着的账号暂停后台预热/保活，避免叠号自己把同一份
   /// 会话又拉活。Boss 主动点该账号（切号路径不查这里）和群聊显式
-  /// 建页仍允许。
+  /// 建页仍允许。隐藏打开是例外：Boss 明确要叠号内页与后台 Chrome
+  /// 共存（2026-12-27），守护在跑时不抑制预热/保活。
   fn external_browser_running_for_key(key: &AccountKey) -> bool {
     crate::external_browser::is_running(&format!(
       "{}:{}",
       key.provider_id.as_str(),
       key.uuid
-    ))
+    )) && !crate::hidden_browser::is_guarded(&key.uuid)
   }
 
   fn expand_account_proxy(raw: &str, account: &AccountRecord) -> String {
@@ -9548,6 +9549,22 @@ impl SessionManager {
     raw_uuid: &str,
     restart: bool,
   ) -> Result<ExternalBrowserOpenResult, String> {
+    self
+      .open_external_browser_impl(app, raw_provider, raw_uuid, restart, false)
+      .await
+  }
+
+  /// hidden_mode=true 为「隐藏打开浏览器」：不关叠号内账号页
+  /// （选中态/保活页原样保留，不重载），Chrome 最小化启动，
+  /// 藏好任务栏后才带前台。普通外部浏览器保持原流程。
+  async fn open_external_browser_impl(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    restart: bool,
+    hidden_mode: bool,
+  ) -> Result<ExternalBrowserOpenResult, String> {
     #[cfg(not(windows))]
     {
       let _ = (app, raw_provider, raw_uuid, restart);
@@ -9639,7 +9656,9 @@ impl SessionManager {
       // 关闭叠号内该账号页面：当前号先退前台，再关保活页。运行期间
       // 预热/悬停/链式预热都抑制它；Boss 主动点账号仍能打开。
       // 启动失败时页面已关，点一下账号即可重开。
-      {
+      // 隐藏打开跳过整段：内页与后台 Chrome 共存，选中态不丢、
+      // 页面不重载（2026-12-27 Boss 真机反馈）。
+      if !hidden_mode {
         let mut locked = self.inner.lock().await;
         if locked
           .active_slot
@@ -9665,6 +9684,7 @@ impl SessionManager {
         proxy,
         cookies,
         restart,
+        hidden_start: hidden_mode,
       })
       .await?;
       Ok(Self::external_browser_result(outcome))
@@ -9707,8 +9727,8 @@ impl SessionManager {
   }
 
   /// 隐藏打开浏览器（2026-12-27 Boss 决定，替代远程画面）：
-  /// 走外部浏览器启动流程（Cookie 注入/分流/关内页，账号保留），
-  /// 再藏任务栏并把该账号窗口带前台；切账号各开各的。
+  /// 走外部浏览器启动流程（Cookie 注入一份/分流），但不关叠号
+  /// 内账号页；Chrome 最小化启动，藏好任务栏再带前台。
   pub async fn open_hidden_external_browser(
     &self,
     app: &AppHandle,
@@ -9717,7 +9737,7 @@ impl SessionManager {
   ) -> Result<String, String> {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let outcome = self
-      .open_account_external_browser(app, raw_provider, &uuid, false)
+      .open_external_browser_impl(app, raw_provider, &uuid, false, true)
       .await?;
     let app_data_dir = self.inner.lock().await.app_data_dir.clone();
     let hidden = crate::hidden_browser::ensure_hidden_and_front(&app_data_dir, &uuid).await?;
