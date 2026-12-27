@@ -954,6 +954,9 @@ const remoteError = new Map<string, string>();
 const remoteOpening = new Set<string>();
 const remoteLastFrame = new Map<string, ArrayBuffer>();
 const remoteSockets = new Map<string, WebSocket>();
+// 面板状态提示：连接中/已收帧数/无帧秒数，黑屏不静默。
+const remoteStats = new Map<string, { frames: number; lastAt: number; wsState: string; since: number }>();
+const remoteNotice = new Map<string, string>();
 let remoteFrameSeq = 0;
 let remoteFrameTs = 0;
 
@@ -964,6 +967,10 @@ function connectRemoteSocket(uuid: string, wsUrl: string): void {
   existing?.close();
   const ws = new WebSocket(wsUrl);
   ws.binaryType = "arraybuffer";
+  remoteStats.set(uuid, { frames: 0, lastAt: 0, wsState: "连接中", since: Date.now() });
+  ws.onopen = () => { const st = remoteStats.get(uuid); if (st) st.wsState = "已连接"; };
+  ws.onerror = () => { const st = remoteStats.get(uuid); if (st) st.wsState = "连接错误"; console.error("[remote-view] ws error"); };
+  ws.onclose = () => { const st = remoteStats.get(uuid); if (st) st.wsState = "已断开"; };
   ws.onmessage = (ev) => {
     const buf = ev.data as ArrayBuffer;
     if (buf.byteLength <= 16) return;
@@ -977,11 +984,28 @@ function connectRemoteSocket(uuid: string, wsUrl: string): void {
       ts: remoteFrameTs,
       recvAt: performance.now(),
     };
+    const st = remoteStats.get(uuid);
+    if (st) { st.frames += 1; st.lastAt = Date.now(); }
     remoteLastFrame.set(uuid, buf);
     if (remoteShowingUuid === uuid) void drawRemoteFrame(buf);
   };
   remoteSockets.set(uuid, ws);
 }
+
+setInterval(() => {
+  const el = document.querySelector<HTMLElement>("[data-remote-status]");
+  if (!el || !remoteShowingUuid) return;
+  const st = remoteStats.get(remoteShowingUuid);
+  const notice = remoteNotice.get(remoteShowingUuid);
+  if (!st) { el.textContent = notice ?? "远程画面连接中…"; return; }
+  const noFrameSec = st.lastAt ? Math.floor((Date.now() - st.lastAt) / 1000) : Math.floor((Date.now() - st.since) / 1000);
+  el.textContent = st.frames === 0
+    ? `帧通道${st.wsState}，等待首帧 ${noFrameSec}s${notice ? " · " + notice : ""}`
+    : noFrameSec >= 3
+      ? `已收 ${st.frames} 帧，${noFrameSec}s 无新帧${notice ? " · " + notice : ""}`
+      : "";
+  el.style.display = el.textContent ? "" : "none";
+}, 500);
 
 async function drawRemoteFrame(buf: ArrayBuffer): Promise<void> {
   const canvas = document.querySelector<HTMLCanvasElement>("[data-remote-canvas]");
@@ -6576,6 +6600,7 @@ function renderDesktopStageArea(
             <div class="remote-view-screen" data-remote-screen tabindex="0">
               <canvas class="remote-view-canvas" data-remote-canvas></canvas>
               ${remoteError.get(fakeActive.uuid) ? `<div class="remote-view-error">${escapeHtml(remoteError.get(fakeActive.uuid) ?? "")}</div>` : remoteOpening.has(fakeActive.uuid) ? `<div class="remote-view-error">远程画面开启中…</div>` : ""}
+              <div class="remote-view-status" data-remote-status></div>
               <div class="remote-view-cursor" data-remote-cursor></div>
               <textarea class="remote-view-ime" data-remote-ime aria-hidden="true"></textarea>
             </div>
@@ -6648,7 +6673,8 @@ function renderDesktopStageArea(
                    <div class="remote-view-screen" data-remote-screen tabindex="0">
                      <canvas class="remote-view-canvas" data-remote-canvas></canvas>
                      ${remoteError.get(activeAcc.uuid) ? `<div class="remote-view-error">${escapeHtml(remoteError.get(activeAcc.uuid) ?? "")}</div>` : remoteOpening.has(activeAcc.uuid) ? `<div class="remote-view-error">远程画面开启中…</div>` : ""}
-                     <div class="remote-view-cursor" data-remote-cursor></div>
+                     <div class="remote-view-status" data-remote-status></div>
+              <div class="remote-view-cursor" data-remote-cursor></div>
                      <textarea class="remote-view-ime" data-remote-ime aria-hidden="true"></textarea>
                    </div>
                  </div>`
@@ -13201,7 +13227,9 @@ async function bootstrap(): Promise<void> {
   await listen<{ uuid: string; url?: string; ended?: boolean; error?: string }>(
     "remote-view-state",
     (event) => {
-      const { uuid, url, ended, error } = event.payload;
+      const { uuid, url, ended, error, notice } = event.payload as typeof event.payload & { notice?: string };
+      if (notice) remoteNotice.set(uuid, notice);
+      if (error && !ended && remoteShowingUuid === uuid) remoteError.set(uuid, error);
       if (url) {
         remoteUrl.set(uuid, url);
         if (remoteShowingUuid === uuid) {

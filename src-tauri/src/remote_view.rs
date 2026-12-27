@@ -433,6 +433,7 @@ mod imp {
     History(String),
     WindowForTarget,
     MinimizeCheck(u64, u8),
+    BoundsVerify(u64, u8),
   }
 
   pub async fn run(
@@ -501,6 +502,12 @@ mod imp {
     let mut poll = tokio::time::interval(Duration::from_millis(900));
     let mut minimize_window: Option<u64> = None;
     let mut minimize_tries: u8 = 0;
+    // 帧到达计数/无帧兜底：黑屏不能静默，3s 无帧换策略重试。
+    let mut frames_total: u64 = 0;
+    let mut last_frame_at = std::time::Instant::now();
+    let mut streaming_since = std::time::Instant::now();
+    let mut fallback_stage: u8 = 0; // 0 无 1 focus 仿真+重启推流 2 移出屏幕外
+    let mut window_id_known: Option<u64> = None;
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // 先拿标签页列表，attach 后由 Attach 响应驱动后续初始化。
@@ -524,6 +531,9 @@ mod imp {
             }
             RemoteCommand::Resume => {
               streaming = true;
+              streaming_since = std::time::Instant::now();
+              last_frame_at = std::time::Instant::now();
+              fallback_stage = 0;
               start_screencast(&mut client, *width, *height, *scale, low_quality).await?;
               screenshot(&mut client, &mut pending).await?;
             }
@@ -595,6 +605,42 @@ mod imp {
               pending.insert(id, Pending::MinimizeCheck(window_id, minimize_tries));
             }
           }
+          // 无帧兜底：streaming 且 3s 无帧，依次 focus 仿真+重启推流、
+          // 移出屏幕外（最小化被合成器节流时窗口保持 normal 状态出帧）。
+          if streaming && client.session_id.is_some()
+            && last_frame_at.elapsed() > Duration::from_secs(3)
+            && streaming_since.elapsed() > Duration::from_secs(3)
+          {
+            if fallback_stage == 0 {
+              fallback_stage = 1;
+              last_frame_at = std::time::Instant::now();
+              eprintln!("[remote-view] no frames 3s, fallback focus-emulation");
+              emit_state(app, uuid, json!({ "notice": "3 秒无画面，正在换策略重试…" }));
+              let _ = client.send_call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), true).await;
+              let _ = client.send_call("Page.stopScreencast", json!({}), true).await;
+              start_screencast(&mut client, *width, *height, *scale, low_quality).await?;
+              screenshot(&mut client, &mut pending).await?;
+            } else if fallback_stage == 1 {
+              fallback_stage = 2;
+              last_frame_at = std::time::Instant::now();
+              eprintln!("[remote-view] still no frames, fallback offscreen window");
+              emit_state(app, uuid, json!({ "notice": "仍无画面，改把 Chrome 移出屏幕外重试…" }));
+              if let Some(window_id) = window_id_known {
+                let _ = client.send_call("Browser.setWindowBounds", json!({
+                  "windowId": window_id,
+                  "bounds": { "left": -32000, "top": -32000, "windowState": "normal" }
+                }), false).await;
+              }
+              let _ = client.send_call("Page.stopScreencast", json!({}), true).await;
+              start_screencast(&mut client, *width, *height, *scale, low_quality).await?;
+              screenshot(&mut client, &mut pending).await?;
+            } else if fallback_stage == 2 {
+              fallback_stage = 3;
+              emit_state(app, uuid, json!({
+                "error": "远程画面无帧：已重试 focus 仿真与移出屏幕外仍无画面，可点退出远程后重开，或看日志 [remote-view]"
+              }));
+            }
+          }
           let id = client.send_call("Target.getTargets", json!({}), false).await?;
           pending.insert(id, Pending::Targets);
         }
@@ -618,6 +664,12 @@ mod imp {
               }
               if streaming {
                 if let Some(data) = params.get("data").and_then(Value::as_str) {
+                  frames_total += 1;
+                  last_frame_at = std::time::Instant::now();
+                  if frames_total == 1 || frames_total % 120 == 0 {
+                    eprintln!("[remote-view] frames total {frames_total}");
+                    emit_state(app, uuid, json!({ "frames": frames_total }));
+                  }
                   push_frame(
                     frame_tx,
                     &mut frame_seq,
@@ -641,6 +693,9 @@ mod imp {
                 .map(str::to_string);
               client.target_id = Some(target_id.clone());
               client.send_call("Page.enable", json!({}), true).await?;
+              let _ = client.send_call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), true).await;
+              streaming_since = std::time::Instant::now();
+              last_frame_at = std::time::Instant::now();
               apply_metrics(&mut client, *width, *height, *scale).await?;
               // 最小化真窗口：画面在叠号里看，任务栏不占位；失败不拦。
               let id = client.send_call(
@@ -657,6 +712,7 @@ mod imp {
             Pending::WindowForTarget => {
               match result.get("windowId").and_then(Value::as_u64) {
                 Some(window_id) => {
+                  window_id_known = Some(window_id);
                   eprintln!("[remote-view] minimize window {window_id}");
                   minimize_window = Some(window_id);
                   minimize_tries = 1;
@@ -678,12 +734,13 @@ mod imp {
             Pending::MinimizeCheck(window_id, tries) => {
               let _ = window_id;
               if value.get("error").is_none() {
-                // 请求已被 Chrome 接受；再验一次状态由 poll 重试兜底，
-                // 连续接受两次后停重试避免每 0.9s 刷最小化。
-                if tries >= 2 {
-                  minimize_window = None;
-                  eprintln!("[remote-view] minimize accepted");
-                }
+                // 接受不等于真最小化：查 bounds 状态验证。
+                let id = client.send_call(
+                  "Browser.getWindowBounds",
+                  json!({ "windowId": window_id }),
+                  false,
+                ).await?;
+                pending.insert(id, Pending::BoundsVerify(window_id, tries));
               } else {
                 eprintln!("[remote-view] minimize rejected: {value}");
                 if tries >= 5 {
@@ -694,9 +751,33 @@ mod imp {
                 }
               }
             }
+            Pending::BoundsVerify(window_id, tries) => {
+              let state = result.get("bounds")
+                .and_then(|b| b.get("windowState"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+              eprintln!("[remote-view] window state {state} (try {tries})");
+              if state == "minimized" {
+                minimize_window = None;
+              } else if tries >= 5 {
+                minimize_window = None;
+                // 最小化压不住就移出屏幕外：不占屏不抢焦点，normal 状态出帧。
+                eprintln!("[remote-view] minimize failed, move offscreen");
+                let _ = client.send_call("Browser.setWindowBounds", json!({
+                  "windowId": window_id,
+                  "bounds": { "left": -32000, "top": -32000, "windowState": "normal" }
+                }), false).await;
+                emit_state(app, uuid, json!({
+                  "notice": "外部 Chrome 最小化失败，已移到屏幕外（画面仍在叠号里）"
+                }));
+              }
+            }
             Pending::Screenshot => {
               if streaming {
                 if let Some(data) = result.get("data").and_then(Value::as_str) {
+                  frames_total += 1;
+                  last_frame_at = std::time::Instant::now();
+                  eprintln!("[remote-view] screenshot frame total {frames_total}");
                   push_frame(frame_tx, &mut frame_seq, data, &Value::Null);
                 }
               }
