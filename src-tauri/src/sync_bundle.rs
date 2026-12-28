@@ -813,9 +813,10 @@ pub(crate) fn fill_missing_account_cookies(
       continue;
     }
     if let Some(specs) = remote_fallback.get(&key_str).filter(|l| !l.is_empty()) {
-      let specs = specs.clone();
-      cache.insert(key_str.clone(), specs.clone(), now);
-      payload.account_cookies.insert(key_str, specs);
+      // 远端兜底不入缓存：它没有采集时间戳，入缓存等于把旧
+      // Cookie 伪装成 2 小时新鲜，自动推送可能盖掉本机刚轮换
+      // 的新值。只原样回推本轮，下一轮仍靠远端/热读/冷读。
+      payload.account_cookies.insert(key_str, specs.clone());
       report.from_remote += 1;
       continue;
     }
@@ -1039,6 +1040,63 @@ pub(crate) const MUSE_META_SUBDOMAIN_URLS: &[&str] = &[
 
 fn normalized_cookie_domain(domain: &str) -> String {
   domain.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+/// 写 profile 前的 host 过滤（Cookie 链收紧）：同步包里的 specs
+/// 不再无条件落盘，只保留 provider allowed_hosts 及其子域；
+/// Muse 额外放行 Meta 系子域。allowed 为空一律返回空——
+/// 休眠账号只原样保留数据，永不写活动 profile。域名先归一
+/// （去前导点/小写），后缀匹配带点边界，防 evilmeta.com 冒充。
+/// 明文纪律：本函数与调用方日志只记数量/域名，永不记 value。
+pub(crate) fn filter_cookie_specs_for_hosts(
+  specs: &[ImportedCookieSpec],
+  allowed_hosts: &[String],
+  is_muse: bool,
+) -> Vec<ImportedCookieSpec> {
+  if allowed_hosts.is_empty() {
+    return Vec::new();
+  }
+  const META_HOSTS: &[&str] = &[
+    "meta.com", "meta.ai", "facebook.com", "fb.com", "instagram.com", "oculus.com",
+  ];
+  let host_ok = |domain: &str, allowed: &str| {
+    let d = normalized_cookie_domain(domain);
+    let a = normalized_cookie_domain(allowed);
+    !d.is_empty() && !a.is_empty() && (d == a || d.ends_with(&format!(".{a}")))
+  };
+  specs
+    .iter()
+    .filter(|c| {
+      allowed_hosts.iter().any(|a| host_ok(&c.domain, a))
+        || (is_muse && META_HOSTS.iter().any(|a| host_ok(&c.domain, a)))
+    })
+    .cloned()
+    .collect()
+}
+
+/// Cookie 头指纹：name/domain/path/value 归一排序后哈希，
+/// 不含 max_age（过期时间滚动不算登录态变化）。同步防重载
+/// 用它判「头相同就跳过写入与重载」。只出哈希，不落明文。
+pub(crate) fn cookie_specs_fingerprint(specs: &[ImportedCookieSpec]) -> String {
+  let mut parts: Vec<String> = specs
+    .iter()
+    .map(|c| {
+      format!(
+        "{}\0{}\0{}\0{}",
+        c.name,
+        normalized_cookie_domain(&c.domain),
+        if c.path.is_empty() { "/" } else { &c.path },
+        c.value
+      )
+    })
+    .collect();
+  parts.sort();
+  let mut hasher = Sha256::new();
+  for part in parts {
+    hasher.update(part.as_bytes());
+    hasher.update(b"\n");
+  }
+  format!("{:x}", hasher.finalize())
 }
 
 #[allow(dead_code)]
@@ -3190,6 +3248,27 @@ mod tests {
     );
     let report2 = fill_missing_account_cookies(&mut payload, &mut cache, &remote, t0);
     assert!(report2.cold_candidate_keys.is_empty());
+  }
+
+  #[test]
+  fn cookie_host_filter_and_fingerprint_boundaries() {
+    let specs = vec![
+      cookie_spec(".muse.ai", "a"),
+      cookie_spec("auth.meta.com", "b"),
+      cookie_spec(".evilmeta.com", "c"),
+      cookie_spec(".example.com", "d"),
+    ];
+    let allowed = vec!["muse.ai".to_string()];
+    let kept = filter_cookie_specs_for_hosts(&specs, &allowed, true);
+    assert_eq!(kept.len(), 2, "allowed 子域 + Meta 子域，冒充域与任意域剔除");
+    assert!(filter_cookie_specs_for_hosts(&specs, &[], true).is_empty(), "allowed 空不写");
+    assert_eq!(filter_cookie_specs_for_hosts(&specs, &allowed, false).len(), 1);
+    // 指纹不看 max_age、看 value。
+    let mut aged = specs[..1].to_vec();
+    aged[0].max_age_secs = Some(3600);
+    assert_eq!(cookie_specs_fingerprint(&specs[..1]), cookie_specs_fingerprint(&aged));
+    aged[0].value = "changed".to_string();
+    assert_ne!(cookie_specs_fingerprint(&specs[..1]), cookie_specs_fingerprint(&aged));
   }
 
   #[test]

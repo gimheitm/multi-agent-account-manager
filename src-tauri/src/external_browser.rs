@@ -363,8 +363,9 @@ fn build_launch_args(profile_dir: &Path, pac_url: &str) -> Vec<String> {
     // 真机尚未做 WebRTC leak test 验证。
     "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
     "--disk-cache-size=268435456".to_string(),
-    // 远程画面实验版：窗口最小化/被遮挡时也保持渲染与定时器节奏，
-    // 否则 screencast 帧率会被后台节流压到近乎停更。
+    // 防节流四件（远程画面实验遗留，保留）：隐藏打开的 Chrome
+    // 常在后台/被遮挡，保持渲染与定时器节奏对扩展侧边栏与
+    // Muse 控制都有益；无害，不进启动指纹（见归一化）。
     "--disable-background-timer-throttling".to_string(),
     "--disable-renderer-backgrounding".to_string(),
     "--disable-backgrounding-occluded-windows".to_string(),
@@ -405,6 +406,15 @@ fn normalize_launch_args(args: &[String]) -> Vec<String> {
         // 隐藏/普通打开只是窗口初始状态不同，不算配置变化，
         // 免得两种打开方式互相判 stale。
         && a.as_str() != "--start-minimized"
+        // 防节流四件只是节奏优化，旧实例缺了也不判 stale，
+        // 免得为无害参数逼 Boss 重启外部 Chrome。
+        && !matches!(
+          a.as_str(),
+          "--disable-background-timer-throttling"
+            | "--disable-renderer-backgrounding"
+            | "--disable-backgrounding-occluded-windows"
+            | "--enable-gpu-rasterization"
+        )
     })
     .cloned()
     .collect()

@@ -14642,7 +14642,16 @@ impl SessionManager {
         if !spec.info.enabled {
           continue;
         }
-        let merged_specs = specs.clone();
+        // 写 profile 前 host 过滤：包里任意域 Cookie 不落盘；
+        // allowed 为空（休眠）过滤为空、直接跳过不写活动账号。
+        let merged_specs = crate::sync_bundle::filter_cookie_specs_for_hosts(
+          specs,
+          &spec.allowed_hosts,
+          acc.provider_id.is_muse(),
+        );
+        if merged_specs.is_empty() {
+          continue;
+        }
         let key = AccountKey {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
@@ -14710,6 +14719,8 @@ impl SessionManager {
     let mut skipped_cookie_accounts = 0usize;
     let mut first_cookie_err: Option<String> = None;
     let mut refreshed_keys: Vec<AccountKey> = Vec::new();
+    // 同步前已登录的账号：写后保留已登录状态且不重载页面。
+    let mut preserved_auth_keys: Vec<AccountKey> = Vec::new();
 
     for (key, spec, proxy_raw, profile_dir, specs, incoming_ts) in pending_cookie_writes {
       // v0.9.11 写前复查：合并接受后、逐个写 Cookie 前本地刚
@@ -14729,6 +14740,24 @@ impl SessionManager {
           continue;
         }
       }
+      // 防重载三件：本地已登录先记下；本地热读 Cookie 头与
+      // 入包相同则整轮跳过（不写、不重载、不清状态）。
+      let (was_authenticated, local_acc) = {
+        let locked = self.inner.lock().await;
+        let acc = locked.store.accounts.iter().find(|a| {
+          a.provider_id == key.provider_id && a.uuid == key.uuid
+        }).cloned();
+        (acc.as_ref().is_some_and(|a| a.auth_state == AuthState::Authenticated), acc)
+      };
+      if let Some(acc) = &local_acc {
+        let local_specs = self.read_account_cookie_specs(app, acc, false).await;
+        if !local_specs.is_empty()
+          && crate::sync_bundle::cookie_specs_fingerprint(&local_specs)
+            == crate::sync_bundle::cookie_specs_fingerprint(&specs)
+        {
+          continue;
+        }
+      }
       let Ok(url) = Url::parse(&spec.info.entry_url) else {
         skipped_cookie_accounts += 1;
         continue;
@@ -14739,6 +14768,9 @@ impl SessionManager {
       {
         Ok(_) => {
           imported_cookie_accounts += 1;
+          if was_authenticated {
+            preserved_auth_keys.push(key.clone());
+          }
           refreshed_keys.push(key);
         }
         Err(err) => {
@@ -14770,9 +14802,11 @@ impl SessionManager {
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          target.auth_state = AuthState::Unknown;
-          target.cookie_expires_at_ms = None;
-          target.cookie_session_only = false;
+          if !preserved_auth_keys.contains(key) {
+            target.auth_state = AuthState::Unknown;
+            target.cookie_expires_at_ms = None;
+            target.cookie_session_only = false;
+          }
         }
       }
       let _ = save_store_atomic(&locked.store_path, &locked.store);
@@ -14818,7 +14852,7 @@ impl SessionManager {
     {
       // Cookie 刷新过的照旧；代理变了的也要走一遍——活动账号的 warm 已在合并时关掉，
       // 不 reload 右侧就是空白（上游 v0.6.0 只 reload refreshed_keys，有这个洞）。
-      let mut reload_keys = refreshed_keys.clone();
+      let mut reload_keys: Vec<AccountKey> = refreshed_keys.iter().filter(|k| !preserved_auth_keys.contains(k)).cloned().collect();
       for key in &proxy_changed_keys {
         if !reload_keys.contains(key) {
           reload_keys.push(key.clone());
