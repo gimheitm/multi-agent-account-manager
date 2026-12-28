@@ -5439,6 +5439,10 @@ struct WarmDesktopEntry {
   webview_label: String,
   popup_label: Option<String>,
   paint_ready: bool,
+  /// v0.9.16 item5：前台代理加载失败保留的错误页（终态）。
+  /// committed 显示但 paint_ready 保持 false：snapshot 不算 warm、
+  /// 群聊不吃错误页；deadline 见此停手不再反复判死。
+  load_failed_retained: bool,
   staged_painted: bool,
   navigation_reached: bool,
   load_gen: Arc<AtomicU64>,
@@ -8029,7 +8033,7 @@ impl SessionManager {
         .filter(|(k, entry)| {
           // 当前号 / 群聊在飞 / 待授权 / 还没 paint_ready 的页不淘汰：
           // 满额且全受保护时宁可暂时超额或建页失败，不杀加载中的页。
-          entry.paint_ready
+          (entry.paint_ready || entry.load_failed_retained)
             && Some(*k) != protect
             && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
             && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
@@ -8098,7 +8102,7 @@ impl SessionManager {
           last_used_ms: entry.last_used_ms,
           created_ms: entry.created_ms,
           view_instance_id: entry.view_instance_id,
-          protected: !entry.paint_ready
+          protected: (!entry.paint_ready && !entry.load_failed_retained)
             || active_key.as_ref() == Some(k)
             || locked.in_flight_group_members.get(k).copied().unwrap_or(0) > 0
             || needs_auth_members.contains(k),
@@ -16484,6 +16488,7 @@ impl SessionManager {
               Some((
                 entry.view_instance_id,
                 entry.paint_ready,
+                entry.load_failed_retained,
                 entry.staged_painted,
                 entry.watcher_running,
                 Arc::clone(&entry.probe_notify),
@@ -16498,6 +16503,7 @@ impl SessionManager {
           if let Some((
             vid,
             paint_ready,
+            load_failed_retained,
             staged_painted,
             watcher_running,
             probe_notify,
@@ -16537,7 +16543,7 @@ impl SessionManager {
               }
               #[cfg(not(target_os = "macos"))]
               unreachable!()
-            } else if paint_ready {
+            } else if paint_ready || load_failed_retained {
               let prev_last = locked.store.last_committed.clone();
               locked.store.last_committed = Some(key.clone());
               if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
@@ -18109,7 +18115,7 @@ impl SessionManager {
               locked.active_slot.as_ref().is_some_and(|slot| {
                 slot.account_key == key && slot.view_instance_id == view_instance_id && !slot.committed
               }),
-              entry.paint_ready || entry.navigation_reached,
+              entry.paint_ready || entry.navigation_reached || entry.load_failed_retained,
               entry.load_gen.load(Ordering::SeqCst),
             )
           };
@@ -18168,18 +18174,51 @@ impl SessionManager {
 
   #[cfg(desktop)]
   async fn fail_initial_proxy_load(
-    &self,
+    self: &Arc<Self>,
     app: &AppHandle,
     key: AccountKey,
     view_instance_id: u64,
     notice: &str,
   ) {
     let mut locked = self.inner.lock().await;
-    if locked
-      .warm_pool
-      .get(&key)
-      .is_some_and(|entry| entry.paint_ready || entry.navigation_reached)
-    {
+    if locked.warm_pool.get(&key).is_some_and(|entry| {
+      entry.paint_ready || entry.navigation_reached || entry.load_failed_retained
+    }) {
+      return;
+    }
+    // v0.9.16 item5：只限前台等待中的账号——失败保留页面带错误
+    // 提示显示（committed），不再整页闪退消失；paint_ready 保持
+    // false 防 snapshot 算 warm、群聊吃错误页。background
+    // prewarm 失败仍走下面丢弃。identity watcher 手动启动，
+    // logged_out 探针不冲保留语义（watcher 内守卫）。
+    let foreground_waiting = locked.active_slot.as_ref().is_some_and(|slot| {
+      slot.account_key == key && slot.view_instance_id == view_instance_id && !slot.committed
+    });
+    if foreground_waiting {
+      let probe_notify = {
+        let Some(entry) = locked.warm_pool.get_mut(&key) else { return };
+        if entry.view_instance_id != view_instance_id { return; }
+        entry.load_failed_retained = true;
+        entry.paint_ready = false;
+        entry.navigation_reached = false;
+        entry.last_used_ms = now_ms();
+        let need = !entry.watcher_running;
+        if need { entry.watcher_running = true; }
+        need.then(|| Arc::clone(&entry.probe_notify))
+      };
+      if let Some(slot) = &mut locked.active_slot { slot.committed = true; }
+      locked.notice = Some(notice.to_owned());
+      locked.account_page_errors.insert(key.clone(), notice.to_owned());
+      locked.prewarm_failed.insert(key.clone());
+      Self::apply_desktop_layout_locked(app, &locked);
+      let snap = Self::snapshot_from_locked(&locked);
+      drop(locked);
+      crate::page_obs::record_key(&key, Some(view_instance_id), "life", "initial_load_fail",
+        serde_json::json!({ "reason": "proxy_load", "result": "retained" }));
+      if let Some(pn) = probe_notify {
+        self.spawn_desktop_identity_watcher(app.clone(), key, view_instance_id, pn);
+      }
+      self.emit_snapshot(app, &snap);
       return;
     }
     if self.discard_desktop_view_locked(app, &mut locked, &key, view_instance_id, notice.to_owned()) {
@@ -18262,6 +18301,7 @@ impl SessionManager {
           webview_label: webview_label.clone(),
           popup_label: None,
           paint_ready: false,
+          load_failed_retained: false,
           staged_painted: false,
           navigation_reached: false,
           load_gen: Arc::clone(&load_gen),
@@ -18543,6 +18583,7 @@ impl SessionManager {
           return;
         }
         entry.paint_ready = true;
+        entry.load_failed_retained = false;
         if is_foreground_waiting {
           entry.staged_painted = true;
         }
@@ -18720,6 +18761,7 @@ impl SessionManager {
           webview_label: webview_label.clone(),
           popup_label: None,
           paint_ready: false,
+          load_failed_retained: false,
           staged_painted: false,
           navigation_reached: false,
           load_gen: Arc::clone(&load_gen),
@@ -19972,9 +20014,20 @@ impl SessionManager {
           consecutive_page_error = 0;
           consecutive_logged_out = consecutive_logged_out.saturating_add(1);
           if consecutive_logged_out >= 2 {
-            mgr
-              .apply_logged_out_state(&app, key.clone(), view_instance_id)
-              .await;
+            // v0.9.16 item5：保留错误页上探到 logged_out 多半是
+            // 代理失败页的假象，不冲保留语义（不清错误/不判登出）；
+            // 真恢复后 auth 分支正常接管。
+            let retained = {
+              let locked = mgr.inner.lock().await;
+              locked.warm_pool.get(&key).is_some_and(|e| {
+                e.view_instance_id == view_instance_id && e.load_failed_retained
+              })
+            };
+            if !retained {
+              mgr
+                .apply_logged_out_state(&app, key.clone(), view_instance_id)
+                .await;
+            }
             if probe.stale_session
               && !stale_session_reset_done
               && has_confirmed_auth
@@ -23801,6 +23854,9 @@ impl SessionManager {
     let (account_to_start, mut expected_vid) = {
       let mut locked = self.inner.lock().await;
       if let Some(entry) = locked.warm_pool.get_mut(key) {
+        if entry.load_failed_retained {
+          return Err("该成员页面代理加载失败（已保留错误页），请切换至该账号页处理后重试".to_string());
+        }
         if entry.paint_ready {
           entry.last_used_ms = now_ms();
           let vid = entry.view_instance_id;
@@ -23868,6 +23924,9 @@ impl SessionManager {
         }
         if !entry.alive_flag.load(Ordering::SeqCst) {
           return Err("成员页面已关闭，请重试".to_string());
+        }
+        if entry.load_failed_retained {
+          return Err("该成员页面代理加载失败（已保留错误页），请切换至该账号页处理后重试".to_string());
         }
         if entry.paint_ready {
           entry.last_used_ms = now_ms();
@@ -29099,6 +29158,7 @@ mod tests {
         webview_label: "wv-err-test".to_string(),
         popup_label: None,
         paint_ready: true,
+        load_failed_retained: false,
         staged_painted: true,
         navigation_reached: true,
         load_gen: Arc::new(AtomicU64::new(1)),
@@ -29244,6 +29304,7 @@ mod tests {
         webview_label: "wv-soft-test".to_string(),
         popup_label: None,
         paint_ready: true,
+        load_failed_retained: false,
         staged_painted: true,
         navigation_reached: true,
         load_gen: Arc::new(AtomicU64::new(1)),
