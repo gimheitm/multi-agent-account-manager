@@ -194,7 +194,10 @@ fn build_fresh_protocol_http_client_inner(
   timeout_secs: u64,
   http1_only: bool,
 ) -> Result<reqwest::Client, String> {
+  // no_proxy 必须在 .proxy(账号代理) 之前：它清掉全部已设代理，
+  // 写后面会把账号代理一并清掉裸连（上游 v0.9.16）。
   let mut builder = reqwest::Client::builder()
+    .no_proxy()
     .user_agent(CHROME_UA)
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(timeout_secs))

@@ -1858,6 +1858,12 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           if (role === 'tab' || role === 'switch' || role.startsWith('menuitem')) return false;
           if (b.hasAttribute('aria-pressed') || b.hasAttribute('aria-selected')) return false;
           if (b.closest && b.closest('nav, aside, header, [role="tablist"]')) return false;
+          // 上游 v0.9.16：cookie/consent 横幅与消息正文(markdown)
+          // 里的按钮不是审批决定，排除防误点。真审批卡在 dialog/
+          // approval 类容器里，不受影响。
+          if (b.closest && b.closest('[class*="cookie" i], [id*="cookie" i], [class*="consent-banner" i], [class*="gdpr" i], [class*="markdown" i], [class*="message-body" i], [class*="msg-content" i]')) {
+            if (!b.closest(DIALOG_SEL + ', ' + EMBEDDED_CARD_SEL)) return false;
+          }
           return true;
         };
         // mode: 'dialog' 只扫该 dialog 内；'embedded' 只认 approval/
@@ -6094,6 +6100,9 @@ struct InnerState {
   hark_browser_waiting_uuid: Option<String>,
   notice: Option<String>,
   modal_active: bool,
+  /// 左栏拖拽中冻结账号页输入（上游 v0.9.16）：与 modal 分开，
+  /// layout 冻结判定 = modal_active || drag_frozen，显隐只看 modal。
+  drag_frozen: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_drawer_open: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -6839,6 +6848,7 @@ impl SessionManager {
         hark_browser_waiting_uuid: None,
         notice: loaded.startup_notice,
         modal_active: false,
+        drag_frozen: false,
         desktop_drawer_open: false,
         desktop_left_pane_width: LEFT_PANE_WIDTH,
             global_shortcut_active: false,
@@ -8323,7 +8333,7 @@ impl SessionManager {
 
     if bounds_only && !stage_loading_behind && !group_work_behind {
       if let Some(active_label) = &active_committed_label {
-        if !locked.modal_active && right_phys > 1 && wv_height_phys > 1 {
+        if !locked.modal_active && right_phys > 1 && wv_height_phys > 1 { // drag_frozen 只冻结输入不挡 bounds
           if let Some(acc_wv) = app.get_webview(active_label) {
             layout_set_bounds(&acc_wv, left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
           }
@@ -8389,7 +8399,7 @@ impl SessionManager {
           layout_set_bounds(&acc_wv, left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
           let _ = acc_wv.show();
           platform::raise_desktop_webview_to_front(&acc_wv);
-          Self::set_right_webview_input_frozen(&acc_wv, false);
+          Self::set_right_webview_input_frozen(&acc_wv, locked.drag_frozen);
         }
       }
     } else if let Some(mgr_wv) = app.get_webview("manager") {
@@ -15921,8 +15931,13 @@ impl SessionManager {
       return Ok(());
     }
     locked.desktop_left_pane_width = clamped;
+    // 拖拽中间帧(!settle)冻结账号页输入，终点帧解冻；状态翻转时
+    // 走完整 layout 落冻结/解冻，中间帧仍 bounds_only 不逐帧 eval。
+    let want_frozen = !settle;
+    let flipped = locked.drag_frozen != want_frozen;
+    locked.drag_frozen = want_frozen;
     #[cfg(desktop)]
-    Self::apply_desktop_layout_locked_inner(app, &locked, !settle);
+    Self::apply_desktop_layout_locked_inner(app, &locked, !settle && !flipped);
     #[cfg(not(desktop))]
     let _ = app;
     Ok(())

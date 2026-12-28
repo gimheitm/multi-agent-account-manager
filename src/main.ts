@@ -8426,6 +8426,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         void syncDesktopLeftPaneWidthToBackend(false);
       };
       const handleUp = () => {
+        window.removeEventListener("blur", handleUp);
         el.classList.remove("dragging");
         document.body.classList.remove("wx-col-resizing");
         el.removeEventListener("pointermove", handleMove);
@@ -8439,6 +8440,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       el.addEventListener("pointermove", handleMove);
       el.addEventListener("pointerup", handleUp);
       el.addEventListener("pointercancel", handleUp);
+      // pointerup 丢失/失焦兜底解冻，防账号页永久 inert。
+      window.addEventListener("blur", handleUp);
     });
   };
 

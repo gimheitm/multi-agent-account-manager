@@ -3636,8 +3636,10 @@ pub struct ProxyTestResult {
   pub exit_location: Option<String>,
 }
 
+/// 测速/出口 IP 共用 builder：no_proxy 清系统/环境代理，调用方
+/// 随后 .proxy(账号代理) 叠加（顺序不可反，见 protocol_client）。
 pub fn new_reqwest_client_builder() -> reqwest::ClientBuilder {
-  reqwest::Client::builder()
+  reqwest::Client::builder().no_proxy()
 }
 
 /// 代理探测状态分类（上游 v0.4.1）：连通不等于可用。200/204/206/3xx/401/404 等

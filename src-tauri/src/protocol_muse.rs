@@ -1949,6 +1949,9 @@ fn is_muse_terminal_approval_status(st: &str) -> bool {
       | "withdrawn"
       | "closed"
       | "merged"
+      | "skipped"
+      | "ignored"
+      | "stale"
   )
 }
 
@@ -2004,9 +2007,9 @@ fn extract_embedded_muse_approval(
   }
   for cand in candidates {
     let item = muse_approval_unwrap(cand);
-    let st = item
-      .get("status")
-      .and_then(|v| v.as_str())
+    let st = ["status", "state", "review_state", "reviewState"]
+      .iter()
+      .find_map(|k| item.get(k).and_then(|v| v.as_str()))
       .unwrap_or("pending")
       .trim()
       .to_ascii_lowercase();
@@ -2098,6 +2101,19 @@ fn muse_approval_hint(item: &Value) -> Option<String> {
       &["type", "name", "action_type", "actionType"],
     ));
   }
+  // 命令原文不进 summary/hint（会随 pending_approval 落盘，可能带
+  // token/路径）；只提取高危命中词作标记，高危词表照样能拦。
+  if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
+    let low = cmd.to_ascii_lowercase();
+    for kw in ["delete", "remove", "password", "credential", "token", "secret", "payment", "checkout", "transfer", "删除", "密码", "支付", "转账"] {
+      if low.contains(kw) || cmd.contains(kw) {
+        push(Some(kw));
+      }
+    }
+  }
+  if let Some(host) = item.get("host").and_then(|v| v.as_str()) {
+    push(Some(host));
+  }
   if parts.is_empty() {
     None
   } else {
@@ -2162,7 +2178,7 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     .or_else(|| item.get("url"))
     .or_else(|| item.get("domain"))
     .or_else(|| item.get("tool_name"))
-    .or_else(|| item.get("command"))
+    .or_else(|| item.get("host"))
     .or_else(|| item.get("destination"))
     .or_else(|| item.get("connector_slug"))
     .and_then(|v| v.as_str())
@@ -4285,6 +4301,9 @@ async fn process_muse_event_line(
         "expired",
         "cancelled",
         "completed",
+        "skipped",
+        "ignored",
+        "stale",
       ]
       .iter()
       .any(|kw| ev_low.contains(kw));
@@ -4293,18 +4312,7 @@ async fn process_muse_event_line(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-      let payload_is_terminal = matches!(
-        payload_status.as_str(),
-        "approved"
-          | "auto_allowed"
-          | "auto_allow"
-          | "denied"
-          | "resolved"
-          | "timed_out"
-          | "cancelled"
-          | "completed"
-          | "expired"
-      );
+      let payload_is_terminal = is_muse_terminal_approval_status(&payload_status);
       let structured_ev = ev_low.contains("permission") || ev_low.contains("approval") || ev_low.contains("egress");
       // payload_hint 单独命中收紧：须 embedded 自带审批，或 payload
       // 明确非终态待处理状态，才拉取；终态先判顺序不变。

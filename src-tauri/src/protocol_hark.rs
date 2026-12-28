@@ -623,7 +623,7 @@ fn extract_hark_pending_approval_inner(
         .unwrap_or_default();
       let terminal = matches!(
         obj_status.as_str(),
-        "completed" | "cancelled" | "failed" | "resolved" | "approved" | "denied"
+        "completed" | "cancelled" | "canceled" | "failed" | "resolved" | "approved" | "denied" | "rejected" | "expired" | "dismissed" | "skipped" | "ignored" | "stale"
       );
 
       if !terminal
