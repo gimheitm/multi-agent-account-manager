@@ -4010,6 +4010,60 @@ struct MuseStreamState {
   sent_node_id: String,
   execution_id: Option<String>,
   session_id: Option<String>,
+  // waiting 活动信号预算（上游 v0.9.16 适配）：本轮 working 活动
+  // 延长 idle 并给 hard 有上限顺延；异 execution 动静只算服务端
+  // 活着，小额延长 idle、不顺延 hard。
+  idle_deadline: tokio::time::Instant,
+  hard_deadline: tokio::time::Instant,
+  hard_cap_deadline: tokio::time::Instant,
+  saw_working_activity: bool,
+  disconnected: bool,
+}
+
+const MUSE_WAIT_IDLE_SECS: u64 = 75;
+const MUSE_WAIT_HARD_SECS: u64 = 240;
+const MUSE_WAIT_HARD_CAP_SECS: u64 = 420;
+const MUSE_WAIT_OWN_HARD_EXTEND_SECS: u64 = 90;
+const MUSE_WAIT_FOREIGN_IDLE_SECS: u64 = 20;
+
+fn note_muse_own_activity(state: &mut MuseStreamState, working: bool) {
+  let now = tokio::time::Instant::now();
+  if working {
+    state.saw_working_activity = true;
+    state.hard_deadline = state
+      .hard_deadline
+      .max(now + Duration::from_secs(MUSE_WAIT_OWN_HARD_EXTEND_SECS))
+      .min(state.hard_cap_deadline);
+  }
+  state.idle_deadline =
+    (now + Duration::from_secs(MUSE_WAIT_IDLE_SECS)).min(state.hard_deadline);
+}
+
+fn note_muse_foreign_activity(state: &mut MuseStreamState) {
+  let now = tokio::time::Instant::now();
+  state.idle_deadline = state
+    .idle_deadline
+    .max((now + Duration::from_secs(MUSE_WAIT_FOREIGN_IDLE_SECS)).min(state.hard_deadline));
+}
+
+/// 空回复原因分类：超时（hard 到期）/ 断连 / 停滞（idle 到期）。
+/// 文案不暗示可重发——消息可能已送达服务端。
+fn muse_empty_reply_reason(
+  hard_expired: bool,
+  disconnected: bool,
+  saw_working_activity: bool,
+) -> String {
+  if disconnected && !hard_expired {
+    "Muse Noise 连接中断，恢复后仍未收到完整回复；消息可能已送达服务端，请勿重复发送，可稍后到该账号会话查看结果".to_string()
+  } else if hard_expired {
+    if saw_working_activity {
+      "Muse Noise 等待超时：服务端长时间未返回完整回复（期间仍有活动信号，可能仍在处理）；消息可能已送达，请勿重复发送，可稍后到该账号会话查看结果".to_string()
+    } else {
+      "Muse Noise 等待超时：长时间未收到完整回复；消息可能已送达服务端，请勿重复发送，可稍后到该账号会话查看结果".to_string()
+    }
+  } else {
+    "Muse Noise 回复停滞：一段时间内未收到新的回复内容或活动信号；消息可能已送达服务端，请勿重复发送，可稍后到该账号会话查看结果".to_string()
+  }
 }
 
 /// 流式进度正文：已解析 widget 替换，未解析占位符保留
@@ -4063,6 +4117,7 @@ async fn process_muse_event_line(
         .zip(muse_execution_id(&ev))
         .is_some_and(|(a, b)| a != b)
     {
+      note_muse_foreign_activity(state);
       return None;
     }
     if ev_name == "message.user" && muse_user_matches(&ev, &state.sent_node_id) {
@@ -4073,11 +4128,13 @@ async fn process_muse_event_line(
   }
   match ev_name {
     "delta.message_start" => {
+      note_muse_own_activity(state, true);
       state.cur_msg_has_text = false;
       state.settle_deadline = None;
       None
     }
     "delta.text_append" => {
+      note_muse_own_activity(state, true);
       if !is_muse_subagent_event(&ev, payload) {
         collect_muse_widgets_from_value(&ev, &mut state.widgets);
       }
@@ -4106,6 +4163,7 @@ async fn process_muse_event_line(
       None
     }
     "delta.presentation" | "presentation" => {
+      note_muse_own_activity(state, true);
       // widget 数据到达：收集后 refresh 进度（strip=false，
       // 未解析占位符前端渲染剥离）。subagent 的 presentation
       // 不进主回复。settle 不清：它通常紧跟正文收尾。
@@ -4125,6 +4183,9 @@ async fn process_muse_event_line(
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
       state.last_activity_code = code.clone();
+      // thinking/working 等非 idle 活动码 = 本轮仍在处理；
+      // waiting_for_subagents 同样算 working（子代理在跑）。
+      note_muse_own_activity(state, !is_muse_idle_activity(&code));
       if is_muse_approval_activity(&code) {
         if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids, state.session_id.as_deref()).await {
           return Some(ProtocolOutcome::NeedsApproval {
@@ -4157,6 +4218,7 @@ async fn process_muse_event_line(
       None
     }
     "delta.message_done" => {
+      note_muse_own_activity(state, true);
       if !is_muse_subagent_event(&ev, payload) {
         collect_muse_widgets_from_value(&ev, &mut state.widgets);
       }
@@ -4284,7 +4346,10 @@ async fn process_muse_event_line(
         || ev_low.contains("tool_call")
         || ev_low.contains("tool_use")
       {
+        note_muse_own_activity(state, true);
         state.settle_deadline = None;
+      } else {
+        note_muse_own_activity(state, false);
       }
       let payload_hint = payload
         .get("approval_id")
@@ -4442,8 +4507,6 @@ async fn stream_muse_reply(
   // 发送与这里之间没有读过事件，此刻装监视不会漏。
   conn.chat_stream_watch = chat_stream_id.map(MuseChatStreamWatch::new);
   let started_at = tokio::time::Instant::now();
-  let hard_deadline = started_at + Duration::from_secs(240);
-  let mut idle_deadline = started_at + Duration::from_secs(90);
   let mut last_probe_at = Instant::now();
   let mut fatal_reconnects: u32 = 0;
   let mut state = MuseStreamState {
@@ -4462,6 +4525,11 @@ async fn stream_muse_reply(
     sent_node_id,
     execution_id: None,
     session_id,
+    idle_deadline: started_at + Duration::from_secs(90),
+    hard_deadline: started_at + Duration::from_secs(MUSE_WAIT_HARD_SECS),
+    hard_cap_deadline: started_at + Duration::from_secs(MUSE_WAIT_HARD_CAP_SECS),
+    saw_working_activity: false,
+    disconnected: false,
   };
 
   if let Some(res) = drain_muse_queued_sub_lines(
@@ -4477,7 +4545,7 @@ async fn stream_muse_reply(
     return res;
   }
 
-  while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
+  while tokio::time::Instant::now() < state.idle_deadline && tokio::time::Instant::now() < state.hard_deadline {
     // 探针（unary_json）可能排了订阅行、也可能记下 chat.stream 终局：
     // 先处理排队正文再判终局，错误不必等满空闲超时才暴露。
     if let Some(res) = drain_muse_queued_sub_lines(
@@ -4502,7 +4570,7 @@ async fn stream_muse_reply(
     {
       // 非 2xx 已到、只差错误体收尾：最多再等 10 秒，不陪它等满空闲期；
       // 到期后按已累计 body 结案（循环外 flush）。
-      idle_deadline = idle_deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
+      state.idle_deadline = state.idle_deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
     }
     let now = tokio::time::Instant::now();
     if let Some(sd) = state.settle_deadline {
@@ -4620,7 +4688,8 @@ async fn stream_muse_reply(
         if let Some(res) = take_muse_chat_stream_outcome(conn, &state, true) {
           return res;
         }
-        if tokio::time::Instant::now() < hard_deadline && fatal_reconnects < 3 {
+        state.disconnected = true;
+        if tokio::time::Instant::now() < state.hard_deadline && fatal_reconnects < 3 {
           fatal_reconnects += 1;
           if reconnect_and_resubscribe_muse(
             conn,
@@ -4659,20 +4728,32 @@ async fn stream_muse_reply(
               state.settle_deadline =
                 Some(tokio::time::Instant::now() + Duration::from_millis(800));
             }
-            idle_deadline =
-              (tokio::time::Instant::now() + Duration::from_secs(45)).min(hard_deadline);
+            state.idle_deadline =
+              (tokio::time::Instant::now() + Duration::from_secs(45)).min(state.hard_deadline);
             continue;
           }
         }
         break;
       }
     };
-    idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
-
-    if !conn.observe_chat_stream(&ev) {
+    // 活动信号分级：chat.stream 本轮数据 = 本轮活动；订阅字节
+    // 交 process 按本轮/异轮次分类；未成行的字节只算服务端活着。
+    if conn.observe_chat_stream(&ev) {
+      note_muse_own_activity(&mut state, false);
+    } else {
       match ev {
-        MuseStreamEvent::Response { body, .. } => conn.push_sub_bytes(&body),
-        MuseStreamEvent::BodyChunk { data, .. } => conn.push_sub_bytes(&data),
+        MuseStreamEvent::Response { body, .. } => {
+          if !body.is_empty() {
+            note_muse_foreign_activity(&mut state);
+          }
+          conn.push_sub_bytes(&body)
+        }
+        MuseStreamEvent::BodyChunk { data, .. } => {
+          if !data.is_empty() {
+            note_muse_foreign_activity(&mut state);
+          }
+          conn.push_sub_bytes(&data)
+        }
         MuseStreamEvent::Reset { .. } => {}
       }
     }
@@ -4779,7 +4860,11 @@ async fn stream_muse_reply(
     ProtocolOutcome::SentUnconfirmed {
       partial_text: take_final_reply_text(&mut state),
       thread_url: None,
-      reason: "Muse Noise 暂未收到完整回复（等待回复超时或连接中断）".to_string(),
+      reason: muse_empty_reply_reason(
+        tokio::time::Instant::now() >= state.hard_deadline,
+        state.disconnected,
+        state.saw_working_activity,
+      ),
     }
   }
 }
@@ -6120,6 +6205,44 @@ mod tests {
       sent_node_id: sent_node_id.to_string(),
       execution_id: None,
       session_id: None,
+      idle_deadline: tokio::time::Instant::now() + Duration::from_secs(90),
+      hard_deadline: tokio::time::Instant::now() + Duration::from_secs(MUSE_WAIT_HARD_SECS),
+      hard_cap_deadline: tokio::time::Instant::now()
+        + Duration::from_secs(MUSE_WAIT_HARD_CAP_SECS),
+      saw_working_activity: false,
+      disconnected: false,
+    }
+  }
+
+  #[test]
+  fn wait_budget_own_working_extends_hard_capped_foreign_does_not() {
+    let mut st = test_stream_state("", 0, false, "node-1");
+    let hard0 = st.hard_deadline;
+    // 异轮次动静：不顺延 hard。
+    note_muse_foreign_activity(&mut st);
+    assert_eq!(st.hard_deadline, hard0);
+    // 本轮非 working：不顺延 hard。
+    note_muse_own_activity(&mut st, false);
+    assert_eq!(st.hard_deadline, hard0);
+    // 本轮 working：hard 顺延但不超过 cap。
+    st.hard_deadline = st.hard_cap_deadline - Duration::from_secs(10);
+    note_muse_own_activity(&mut st, true);
+    assert_eq!(st.hard_deadline, st.hard_cap_deadline);
+    assert!(st.saw_working_activity);
+    assert!(st.idle_deadline <= st.hard_deadline);
+  }
+
+  #[test]
+  fn empty_reply_reason_categories() {
+    assert!(muse_empty_reply_reason(true, false, true).contains("等待超时"));
+    assert!(muse_empty_reply_reason(false, true, false).contains("连接中断"));
+    assert!(muse_empty_reply_reason(false, false, false).contains("回复停滞"));
+    for r in [
+      muse_empty_reply_reason(true, false, true),
+      muse_empty_reply_reason(false, true, false),
+      muse_empty_reply_reason(false, false, false),
+    ] {
+      assert!(r.contains("请勿重复发送"), "{r}");
     }
   }
 

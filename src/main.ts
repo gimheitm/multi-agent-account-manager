@@ -968,6 +968,73 @@ let busy = false;
 let pendingSwitch: { args: Record<string, unknown>; optimisticTarget: AccountKey | null } | null =
   null;
 let snapshotRenderQueued = false;
+// 群聊进行中状态渲染 120ms 合并（上游 v0.9.16 适配）：只在群聊
+// 有 queued/sending/streaming 成员时节流 snapshot 回推渲染，
+// modal/notice/审批卡/切账号/IME 结束一律立即 flush。
+let snapshotCoalesceTimer: number | null = null;
+const SNAPSHOT_COALESCE_MS = 120;
+
+function flushSnapshotRender(): void {
+  if (snapshotCoalesceTimer !== null) {
+    window.clearTimeout(snapshotCoalesceTimer);
+    snapshotCoalesceTimer = null;
+  }
+  if (!snapshotRenderQueued) {
+    snapshotRenderQueued = true;
+    requestAnimationFrame(() => {
+      snapshotRenderQueued = false;
+      render();
+      restoreScrollPosition();
+    });
+  }
+}
+
+function scheduleSnapshotRender(coalesce: boolean): void {
+  if (!coalesce) {
+    flushSnapshotRender();
+    return;
+  }
+  // 节流不防抖：已有待渲染时不顺延，最迟首帧后 120ms 落地。
+  if (snapshotRenderQueued || snapshotCoalesceTimer !== null) return;
+  snapshotCoalesceTimer = window.setTimeout(() => {
+    snapshotCoalesceTimer = null;
+    flushSnapshotRender();
+  }, SNAPSHOT_COALESCE_MS);
+}
+
+function snapshotNeedsImmediateRender(
+  prev: ManagerSnapshot | null,
+  next: ManagerSnapshot
+): boolean {
+  if (!prev) return true;
+  if (modal.kind !== "none") return true;
+  if (next.notice && next.notice !== prev.notice) return true;
+  const acctKey = (a: ManagerSnapshot["activeAccount"]) =>
+    a ? `${a.providerId}:${a.uuid}` : "";
+  if (acctKey(prev.activeAccount) !== acctKey(next.activeAccount)) return true;
+  if (acctKey(prev.switchingAccount) !== acctKey(next.switchingAccount)) return true;
+  if (prev.activeGroupId !== next.activeGroupId) return true;
+  const approvalSig = (snap: ManagerSnapshot) =>
+    snap.groupChats
+      .flatMap((g) =>
+        g.messages
+          .filter((m) => m.status === "waiting_approval" && m.pendingApproval)
+          .map((m) => `${m.id}:${m.pendingApproval!.summary}`)
+      )
+      .join("|");
+  if (approvalSig(prev) !== approvalSig(next)) return true;
+  return false;
+}
+
+function groupChatInProgress(snap: ManagerSnapshot): boolean {
+  return snap.groupChats.some((g) =>
+    g.messages.some(
+      (m) =>
+        m.role === "assistant" &&
+        (m.status === "queued" || m.status === "sending" || m.status === "streaming")
+    )
+  );
+}
 let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
 type MobileTab = "messages" | "contacts" | "me";
@@ -7044,7 +7111,40 @@ function renderMuseOptionsBlock(block: string): string {
     .join("")}</div>`;
 }
 
-function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
+// 已完成消息 Markdown 缓存（上游 v0.9.16 适配）：key = content 本体 +
+// memberAliases 签名（同 id 改 content、别名改名都不会 stale），
+// LRU 上限淘汰；流式/进行中消息不进缓存，避免半成品污染。
+const MARKDOWN_CACHE_MAX_ENTRIES = 256;
+const MARKDOWN_CACHE_MAX_CONTENT_CHARS = 20000;
+const markdownRenderCache = new Map<string, string>();
+
+function renderMessageTextWithMentions(
+  content: string,
+  memberAliases: string[],
+  cacheable = false
+): string {
+  if (!cacheable || content.length > MARKDOWN_CACHE_MAX_CONTENT_CHARS) {
+    return renderMessageTextWithMentionsUncached(content, memberAliases);
+  }
+  const key = `${memberAliases.join("\u0001")}\u0000${content}`;
+  const hit = markdownRenderCache.get(key);
+  if (hit !== undefined) {
+    // LRU：命中后移到队尾。
+    markdownRenderCache.delete(key);
+    markdownRenderCache.set(key, hit);
+    return hit;
+  }
+  const html = renderMessageTextWithMentionsUncached(content, memberAliases);
+  markdownRenderCache.set(key, html);
+  while (markdownRenderCache.size > MARKDOWN_CACHE_MAX_ENTRIES) {
+    const oldest = markdownRenderCache.keys().next().value;
+    if (oldest === undefined) break;
+    markdownRenderCache.delete(oldest);
+  }
+  return html;
+}
+
+function renderMessageTextWithMentionsUncached(content: string, memberAliases: string[]): string {
   const normalized = stripMuseWidgetPlaceholders(content.replace(/\r\n/g, "\n"));
   const optionsRegex = /\[\[muse_options\]\]\n([\s\S]*?)\n\[\[\/muse_options\]\]/g;
   let out = "";
@@ -7590,7 +7690,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     <div class="group-bubble user">
                       ${targetSummary}
                       ${msg.replyQuote ? `<div class="group-quote-block"><span class="group-quote-name">${escapeHtml(groupQuoteDisplayName(state, msg.replyQuote))}</span><span class="group-quote-text">${escapeHtml(groupQuoteSummaryText(msg.replyQuote.text) || (groupMediaLabelsSummary(msg.replyQuote.mediaLabels ?? []) ? `纯媒体回复：${groupMediaLabelsSummary(msg.replyQuote.mediaLabels ?? [])}` : ""))}</span>${(msg.replyQuote.attachmentNames ?? []).length > 0 ? `<span class="group-quote-attachments">原消息附有 ${(msg.replyQuote.attachmentNames ?? []).map(escapeHtml).join("、")}（引用只带文字）</span>` : ""}${(msg.replyQuote.mediaLabels ?? []).length > 0 ? `<span class="group-quote-attachments">原消息附有 ${escapeHtml(groupMediaLabelsSummary(msg.replyQuote.mediaLabels ?? []))}（引用只带标注，未附本体）</span>` : ""}</div>` : ""}
-                      <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>
+                      <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases, true)}</div>
                       ${renderGroupUserAttachments(state, msg)}
                       <div class="group-save-ctx-wrap">
                         <button class="group-pin-icon-btn" data-quote-msg-id="${escapeHtml(msg.id)}" data-tooltip="引用回复" aria-label="引用回复" type="button">${ICON_QUOTE}</button>
@@ -7650,7 +7750,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 
             const bodyContent =
               msg.content.trim() || mediaHtml
-                ? `${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>` : ""}${mediaHtml}`
+                ? `${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases, msg.status !== "queued" && msg.status !== "sending" && msg.status !== "streaming" && msg.status !== "waiting_approval")}</div>` : ""}${mediaHtml}`
                 : msg.status === "queued"
                   ? `<div class="group-msg-pending">正在协调成员次序，稍后接入发言…</div>`
                   : msg.status === "sending"
@@ -7949,6 +8049,10 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  if (snapshotCoalesceTimer !== null) {
+    window.clearTimeout(snapshotCoalesceTimer);
+    snapshotCoalesceTimer = null;
+  }
   // render IME 守卫（上游 v0.9.8）：组合中且焦点还在编辑框时，任何
   // 来源的 render 都先挂起（不止 state-changed），避免 innerHTML 重建
   // 打断拼音/候选；组合结束由 finishComposition 补渲染。若焦点已不在
@@ -12931,7 +13035,7 @@ async function bootstrap(): Promise<void> {
       pendingRenderAfterComposition = true;
       return;
     }
-    if (!snapshotRenderQueued) {
+    if (!snapshotRenderQueued && snapshotCoalesceTimer === null) {
       saveScrollPosition();
     }
     snapshot = nextSnapshot;
@@ -12939,15 +13043,12 @@ async function bootstrap(): Promise<void> {
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
       optimisticSwitching = null;
     }
-    // 同帧多次回推只渲染最后一份。
-    if (!snapshotRenderQueued) {
-      snapshotRenderQueued = true;
-      requestAnimationFrame(() => {
-        snapshotRenderQueued = false;
-        render();
-        restoreScrollPosition();
-      });
-    }
+    // 同帧多次回推只渲染最后一份；群聊进行中合并到 120ms，
+    // modal/notice/审批卡/切账号立即 flush。
+    scheduleSnapshotRender(
+      groupChatInProgress(nextSnapshot) &&
+        !snapshotNeedsImmediateRender(prevSnapshot, nextSnapshot)
+    );
   });
 
   await listen<DownloadNoticeEvent>("download-event", (event) => {
