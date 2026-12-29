@@ -278,6 +278,61 @@ function accountProxySummary(state: ManagerSnapshot, acc: AccountRecord): string
   return `池「${pool.name}」· ${node.label} · ${accountProxyAssignmentStatus(state, acc)} · ${health}`;
 }
 
+/// 顶栏出口 pill（精简版）：只露健康点 + 节点名，值得注意的状态
+/// （临时共用/共用/备用/冷却/等原节点）才带短后缀；池名、分配细节、
+/// 健康原文收进 tooltip，池账号点击打开换节点弹窗看全貌。
+/// 告警不藏：池不存在/待分配整 pill 红字，临时共用与冷却琥珀色。
+function renderStageRoutePill(state: ManagerSnapshot, acc: AccountRecord): string {
+  if (!acc.proxyPoolId && !acc.proxyUrl) return "";
+  const full = accountProxySummary(state, acc);
+  if (!acc.proxyPoolId) {
+    const host = redactProxyLabel(acc.proxyUrl).replace(/^[^/]+\/\//, "");
+    return `<span class="wx-stage-route-pill" title="${escapeHtml(full)}"><span class="wx-route-dot unknown"></span>${escapeHtml(host || "独立代理")}</span>`;
+  }
+  const pool = (state.proxyPools ?? []).find((pp) => pp.id === acc.proxyPoolId);
+  const node = pool
+    ? (state.proxyPoolNodes ?? []).find(
+        (n) => n.poolId === pool.id && n.nodeId === acc.proxyPoolNodeId
+      )
+    : undefined;
+  const openAttrs = `data-provider-id="${escapeHtml(acc.providerId)}" data-account-proxy-node-uuid="${escapeHtml(acc.uuid)}" type="button"`;
+  if (!pool) {
+    return `<button class="wx-stage-route-pill is-alert" ${openAttrs} title="${escapeHtml(`${full} · 点击处理`)}">池不存在 · 已阻止直连</button>`;
+  }
+  if (!node) {
+    return `<button class="wx-stage-route-pill is-alert" ${openAttrs} title="${escapeHtml(`${full} · 点击选节点`)}">待分配 · 不直连</button>`;
+  }
+  const health = (state.proxyNodeHealth ?? []).find(
+    (h) => h.fingerprint === node.fingerprint && h.providerId === acc.providerId
+  );
+  const cooling = Boolean(health && !health.ok && health.cooldownUntilMs > Date.now());
+  const dotCls = !health ? "unknown" : health.ok ? "ok" : "bad";
+  const peers = node.templated
+    ? []
+    : state.accounts.filter(
+        (a) =>
+          a.providerId === acc.providerId &&
+          a.uuid !== acc.uuid &&
+          a.proxyNodeFingerprint === node.fingerprint
+      );
+  const tempShared =
+    peers.length > 0 && acc.proxyAssignmentShared && !acc.proxyAssignmentPinned;
+  const homeWaiting = Boolean(
+    acc.proxyHomeNodeFingerprint &&
+      acc.proxyNodeFingerprint !== acc.proxyHomeNodeFingerprint
+  );
+  const suffix = [
+    tempShared ? "临时共用" : peers.length > 0 ? "共用" : "",
+    node.backup ? "备用" : "",
+    cooling ? "冷却" : health && !health.ok ? "待复查" : "",
+    homeWaiting ? "等原节点" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const toneCls = tempShared || cooling || (health && !health.ok) ? " is-warn" : "";
+  return `<button class="wx-stage-route-pill${toneCls}" ${openAttrs} title="${escapeHtml(`${full} · 点击换节点`)}"><span class="wx-route-dot ${dotCls}"></span>${escapeHtml(node.label)}${suffix ? ` · ${escapeHtml(suffix)}` : ""}</button>`;
+}
+
 /// 分配列表用的紧凑状态。共用只认同平台：Muse 与 Hark 用同一节点
 /// 互不影响，不标共用。
 function accountProxyAssignmentStatus(state: ManagerSnapshot, acc: AccountRecord): string {
@@ -2164,6 +2219,18 @@ function syncAvatarVideoPlayback(video: HTMLVideoElement): void {
     (isManagedAvatarVideo(video) &&
       avatarVideoObserver &&
       video.dataset.avatarVisible !== "1")
+  ) {
+    video.pause();
+    return;
+  }
+  // 顶部置顶条一排小视频同时解码没必要：只有选中/悬停/键盘聚焦的
+  // 那个播，其余停在首帧（loadeddata 后 is-ready 露出首帧当静态图）。
+  const pinnedItem = video.closest(".wx-pinned-item");
+  if (
+    pinnedItem &&
+    !pinnedItem.classList.contains("active") &&
+    !pinnedItem.matches(":hover") &&
+    document.activeElement !== pinnedItem
   ) {
     video.pause();
     return;
@@ -6337,8 +6404,7 @@ function renderNativeDirectStageCard(
   isModal: boolean
 ): string {
   const cookieInfo = formatCookieExpiry(acc, true);
-  const effectiveProxy =
-    acc.proxyPoolId || acc.proxyUrl ? accountProxySummary(state, acc) : "";
+  const routePillHtml = renderStageRoutePill(state, acc);
   const authBadge = `<span class="direct-proto-pill ok">轻量协议模式</span>`;
 
   const headerAvatarUrl = resolveStillAvatarUrl(acc);
@@ -6373,7 +6439,7 @@ function renderNativeDirectStageCard(
     quotaLabel
       ? `<span class="direct-sub-pill" title="${escapeHtml(quotaTitle)}">${escapeHtml(quotaLabel)}</span>`
       : "",
-    effectiveProxy ? `<span>代理：${escapeHtml(effectiveProxy)}</span>` : "",
+    routePillHtml,
   ]
     .filter(Boolean)
     .join("");
@@ -6429,14 +6495,22 @@ function renderPinnedAccountStrip(state: ManagerSnapshot): string {
       const quota = acc.quotaText ? ` · ${acc.quotaText}` : "";
       const title = `${acc.alias}（${prov?.shortName ?? acc.providerId}）· ${presence.label}${quota}${isSplit ? " · 分屏副窗" : ""}`;
       const avatarUrl = resolveStillAvatarUrl(acc);
-      const avatarHtml = avatarUrl
+      const stillHtml = avatarUrl
         ? `<img src="${escapeHtml(avatarUrl)}" alt="" class="wx-pinned-avatar-img" draggable="false" />`
         : `<span class="wx-pinned-avatar-fallback ${acc.autoAlias ? "pending-identity" : escapeHtml(acc.providerId)}">${escapeHtml(computeAvatarText(acc))}</span>`;
+      // 自定义 MP4 视频头像：静态图/首字母垫底，视频就绪才盖上
+      // （同群聊 avatar-video-wrap 机制，Blob 共用 videoAvatarCache，
+      // 重渲染靠 site=pinned 的稳定键 collect/restore 不从头播）；
+      // 播放克制见 syncAvatarVideoPlayback：选中/悬停/聚焦才播。
+      const hasVideo = isVideoAvatarUrl(acc.customAvatarUrl);
+      const avatarHtml = hasVideo
+        ? `${stillHtml}${renderVideoAvatarElement(acc, "pinned", false)}`
+        : stillHtml;
       return `
         <button class="wx-pinned-item ${active ? "active" : ""} ${isSplit ? "is-split" : ""}"
           data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}"
           title="${escapeHtml(title)}" aria-label="切换到 ${escapeHtml(acc.alias)}" type="button">
-          <span class="wx-pinned-avatar">${avatarHtml}</span>
+          <span class="wx-pinned-avatar${hasVideo ? " avatar-video-wrap" : ""}">${avatarHtml}</span>
           <span class="wx-pinned-dot ${presence.state}" aria-hidden="true"></span>
           ${switching ? `<span class="wx-pinned-spinner" aria-hidden="true"></span>` : ""}
         </button>`;
@@ -6726,8 +6800,7 @@ function renderDesktopStageArea(
     const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
     const quotaState = resolveQuotaState(activeAcc);
     const presence = resolveAccountPresence(state, activeAcc);
-    const routeLabel =
-      activeAcc.proxyPoolId || activeAcc.proxyUrl ? accountProxySummary(state, activeAcc) : "";
+    const routePillHtml = renderStageRoutePill(state, activeAcc);
     const supportsLightweight =
       (activeAcc.providerId === "hark" || activeAcc.providerId === "muse") &&
       (activeAcc.authState === "authenticated" || Boolean(activeAcc.lightweightChat));
@@ -6755,7 +6828,7 @@ function renderDesktopStageArea(
                   ? `<span class="wx-stage-quota-pill ${quotaState.status}">${escapeHtml(activeAcc.quotaText)}</span>`
                   : ""
             }
-            ${routeLabel ? `<span class="wx-stage-route-pill">${escapeHtml(routeLabel)}</span>` : ""}
+            ${routePillHtml}
           </div>
           <div class="wx-stage-actions">
             <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="刷新网页">${ICON_REFRESH}</button>
@@ -11720,6 +11793,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         orderedUuids: ordered,
       });
     });
+  });
+
+  // 置顶条视频头像：悬停/聚焦才播（选中常播），离开停回首帧。
+  document.querySelectorAll<HTMLElement>(".wx-pinned-item").forEach((item) => {
+    const syncPinnedVideo = () => {
+      const video = item.querySelector<HTMLVideoElement>("video.avatar-video");
+      if (video) syncAvatarVideoPlayback(video);
+    };
+    item.addEventListener("pointerenter", syncPinnedVideo);
+    item.addEventListener("pointerleave", syncPinnedVideo);
+    item.addEventListener("focus", syncPinnedVideo);
+    item.addEventListener("blur", syncPinnedVideo);
   });
 
   document.querySelectorAll<HTMLElement>("[data-switch-uuid]").forEach((row) => {
