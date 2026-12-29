@@ -798,7 +798,7 @@ pub async fn fetch_gateway_creds(
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
   // 上游 v0.6.2 唤醒重试：VM 冷启动/网络抖动时在 50 秒内反复 wake + lease，
-  // 单次 lease 网络错误不再立刻放弃（连续 3 次才停），浏览器伴侣等协议线受益。
+  // 单次 lease 网络错误不再立刻放弃（连续 3 次才停）。
   // 手里的 client 可换：驱逐缓存不影响已 clone 的连接池，必须连手里这份一起换。
   let mut client = client.clone();
   let mut evicted_stale_client = false;

@@ -6644,8 +6644,6 @@ pub struct SessionManager {
   windows_protocol_cookie_cache: std::sync::Mutex<HashMap<AccountKey, (String, u64)>>,
   #[cfg(desktop)]
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
-  #[cfg(desktop)]
-  browser_bridge: Arc<crate::browser_bridge::BrowserBridgeRuntime>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
   /// 群聊停止版本（stop_group_relay，上游 v0.9.0 适配）：发送时捕获
@@ -6796,7 +6794,6 @@ impl SessionManager {
         None => note,
       });
     }
-    let initial_bridge_cfg = loaded.store.settings.browser_bridge.clone();
     Self {
       current_seq: Arc::new(AtomicU64::new(1)),
       active_view_id: Arc::new(AtomicU64::new(0)),
@@ -6818,12 +6815,6 @@ impl SessionManager {
       windows_protocol_cookie_cache: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
-      #[cfg(desktop)]
-      #[cfg(desktop)]
-      browser_bridge: crate::browser_bridge::BrowserBridgeRuntime::new(
-        app_data_dir.clone(),
-        initial_bridge_cfg,
-      ),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       group_muse_watchers: std::sync::Mutex::new(HashMap::new()),
@@ -7545,10 +7536,10 @@ impl SessionManager {
     }
   }
 
-  /// 账号级协议串行锁（上游 v0.9.2）：单聊/审批/浏览器伴侣与群聊回合
+  /// 账号级协议串行锁（上游 v0.9.2）：单聊/审批与群聊回合
   /// 共用 group_member_locks 同一张表，同账号协议请求严格串行，避免
   /// 共用主会话串话、Cookie 轮换互踩。外部 API/CLI 成员不是站内
-  /// 账号，返回 None 不上锁。锁序：群聊代理组 -> 账号；单聊/伴侣只
+  /// 账号，返回 None 不上锁。锁序：群聊代理组 -> 账号；单聊只
   /// 拿账号锁；轻量状态刷新只拿代理组锁且在释放账号锁后才 spawn，
   /// 故无反序。auto_resolve_protocol_approvals 内部不回调本函数，
   /// 无重入。
@@ -7669,20 +7660,6 @@ impl SessionManager {
         }
       }
       drop(locked);
-    }
-
-    #[cfg(desktop)]
-    {
-      let bridge_cfg = {
-        let locked = self.inner.lock().await;
-        locked.store.settings.browser_bridge.clone()
-      };
-      if bridge_cfg.enabled {
-        self
-          .browser_bridge
-          .sync_with_config(Arc::clone(self), app.clone(), bridge_cfg)
-          .await;
-      }
     }
 
     #[cfg(mobile)]
@@ -13586,288 +13563,6 @@ impl SessionManager {
     let _ = (warm_labels, became_unisolated, warm_limit_increased, next_account_hotkeys);
 
     Ok(snap)
-  }
-
-  #[cfg(desktop)]
-  pub(crate) async fn list_bridge_accounts(&self) -> Vec<crate::browser_bridge::BridgeAccountItem> {
-    let locked = self.inner.lock().await;
-    let mut items = Vec::new();
-    for acc in &locked.store.accounts {
-      if acc.auth_state != AuthState::Authenticated {
-        continue;
-      }
-      // Today 是纯 webview 服务，无原生协议支持，不进入浏览器伴侣。
-      if !(acc.provider_id.is_muse() || acc.provider_id.is_hark()) {
-        continue;
-      }
-      let provider_name = resolve_provider(&acc.provider_id)
-        .map(|s| s.info.short_name)
-        .unwrap_or_else(|| acc.provider_id.as_str().to_string());
-      items.push(crate::browser_bridge::BridgeAccountItem {
-        provider_id: acc.provider_id.as_str().to_string(),
-        provider_name,
-        uuid: acc.uuid.clone(),
-        alias: acc.alias.clone(),
-        is_external: false,
-        supports_vision: acc.provider_id.is_muse() || acc.provider_id.is_hark(),
-      });
-    }
-    for ext in &locked.store.external_agents {
-      let ak = ext.account_key();
-      items.push(crate::browser_bridge::BridgeAccountItem {
-        provider_id: ak.provider_id.as_str().to_string(),
-        provider_name: "API / CLI".to_string(),
-        uuid: ak.uuid,
-        alias: ext.name.clone(),
-        is_external: true,
-        supports_vision: false,
-      });
-    }
-    items
-  }
-
-  #[cfg(desktop)]
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) async fn execute_bridge_ai_turn(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    provider_id: &ProviderId,
-    raw_uuid: &str,
-    prompt: &str,
-    attachments: &[crate::protocol_client::DirectUploadAttachment],
-    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
-  ) -> Result<String, String> {
-    let uuid = if provider_id.is_external() {
-      let trimmed = raw_uuid.trim();
-      if trimmed.is_empty() {
-        return Err("无效的外部成员 ID".to_string());
-      }
-      trimmed.to_string()
-    } else {
-      normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?
-    };
-
-    let key = AccountKey {
-      provider_id: provider_id.clone(),
-      uuid: uuid.clone(),
-    };
-
-    let (proxy_url, timezone, external_agent) = {
-      let locked = self.inner.lock().await;
-      if provider_id.is_external() {
-        let ext = locked
-          .store
-          .external_agents
-          .iter()
-          .find(|e| e.account_key() == key)
-          .ok_or_else(|| "未找到对应的 API / CLI 成员配置".to_string())?
-          .clone();
-        (None, None, Some(ext))
-      } else {
-        let spec =
-          resolve_provider(provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
-        let acc = locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-          .ok_or_else(|| format!("未找到对应的 {} 账号", spec.info.short_name))?
-          .clone();
-        if acc.auth_state != AuthState::Authenticated {
-          return Err(format!("请先完成该 {} 账号的登录授权", spec.info.short_name));
-        }
-        let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
-        let timezone = acc.timezone.clone().or_else(|| {
-          acc.proxy_pool_id.as_deref().and_then(|pid| {
-            locked
-              .store
-              .proxy_pools
-              .iter()
-              .find(|p| p.id == pid)
-              .and_then(|p| p.timezone.clone())
-          })
-        });
-        (proxy_url, timezone, None)
-      }
-    };
-
-    if let Some(ext) = external_agent {
-      let res = tokio::select! {
-        _ = &mut cancel_rx => Err("__CANCELLED__".to_string()),
-        r = async {
-          match ext.kind {
-            ExternalAgentKind::OpenaiApi => {
-              crate::group_transport::execute_openai_api_turn(
-                &ext,
-                "你是帮助用户分析当前网页并规划下一步操作的助手，请直接清晰回复。",
-                prompt,
-                |partial| {
-                  if let Some(ref tx) = progress_tx {
-                    let _ = tx.send(partial);
-                  }
-                },
-              )
-              .await
-            }
-            ExternalAgentKind::LocalCli => {
-              crate::group_transport::execute_local_cli_turn(&ext, prompt, |partial| {
-                if let Some(ref tx) = progress_tx {
-                  let _ = tx.send(partial);
-                }
-              })
-              .await
-            }
-          }
-        } => r,
-      };
-      return res;
-    }
-
-    // 浏览器伴侣与单聊/群聊共用账号协议串行锁：读 Cookie 前拿、
-    // 等锁可取消、持有到发送+自动审批结束（函数返回时释放）。
-    let _account_guard = match tokio::select! {
-      _ = &mut cancel_rx => None,
-      guard = self.acquire_account_protocol_channel(&key) => Some(guard),
-    } {
-      Some(guard) => guard,
-      None => return Err("__CANCELLED__".to_string()),
-    };
-    let cookie_header = self
-      .read_protocol_cookie_header_for_key(app, &key)
-      .await?;
-    if cookie_header.trim().is_empty() {
-      return Err("该账号登录态缺失或已过期，请先在叠号中重新登录".to_string());
-    }
-
-    let outcome = tokio::select! {
-      _ = &mut cancel_rx => return Err("__CANCELLED__".to_string()),
-      out = async {
-        let initial = if key.provider_id.is_hark() {
-          crate::protocol_hark::send_and_poll_reply(
-            proxy_url.as_ref(),
-            &cookie_header,
-            timezone.as_deref(),
-            prompt,
-            attachments,
-            None,
-            progress_tx.clone(),
-          )
-          .await
-        } else if key.provider_id.is_muse() {
-          crate::protocol_muse::send_and_stream_reply(
-            proxy_url.as_ref(),
-            &cookie_header,
-            prompt,
-            attachments,
-            progress_tx.clone(),
-          )
-          .await
-        } else {
-          crate::protocol_client::ProtocolOutcome::FallbackWebView(
-            "该服务暂不支持原生协议单聊".to_string(),
-          )
-        };
-
-        auto_resolve_protocol_approvals(
-          &key.provider_id,
-          proxy_url.as_ref(),
-          &cookie_header,
-          None,
-          &self.auto_approve,
-          true,
-          initial,
-          progress_tx,
-        )
-        .await
-      } => out,
-    };
-
-    match outcome {
-      crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(reply.text),
-      crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-        self.invalidate_windows_protocol_cookie_cache(&key);
-        Err(msg)
-      }
-      crate::protocol_client::ProtocolOutcome::FallbackWebView(msg)
-      | crate::protocol_client::ProtocolOutcome::Blocked(msg) => Err(msg),
-      // 伴侣出错即停任务、不会自动重试这一步；文案说明请求可能已执行，
-      // 免得用户以为没发出去又手动再跑一遍。
-      crate::protocol_client::ProtocolOutcome::SentUnconfirmed { reason, .. } => {
-        Err(crate::protocol_client::sent_unconfirmed_message(&reason))
-      }
-      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
-        Err(format!("服务端需要高危操作确认：{}", approval.summary))
-      }
-    }
-  }
-
-  #[cfg(desktop)]
-  pub(crate) async fn get_browser_bridge_status(&self) -> crate::storage::BrowserBridgeStatus {
-    self.browser_bridge.status()
-  }
-
-
-  #[cfg(desktop)]
-  pub(crate) async fn update_browser_bridge_config(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    enabled: bool,
-    port: u16,
-    max_agent_steps: u8,
-    require_approval_for_sensitive: bool,
-    regenerate_token: bool,
-  ) -> Result<(ManagerSnapshot, crate::storage::BrowserBridgeStatus), String> {
-    if port < 1024 {
-      return Err("端口号须在 1024 ~ 65535 之间".to_string());
-    }
-    let clamped_steps = max_agent_steps.clamp(1, 30);
-    let (next_cfg, snap) = {
-      let mut locked = self.inner.lock().await;
-      let mut cfg = locked.store.settings.browser_bridge.clone();
-      cfg.enabled = enabled;
-      cfg.port = port;
-      cfg.max_agent_steps = clamped_steps;
-      cfg.require_approval_for_sensitive = require_approval_for_sensitive;
-      if regenerate_token || (enabled && cfg.token.trim().is_empty()) {
-        cfg.token = crate::browser_bridge::generate_bridge_token();
-      }
-      locked.store.settings.browser_bridge = cfg.clone();
-      save_store_atomic(&locked.store_path, &locked.store)?;
-      let snap = Self::snapshot_from_locked(&locked);
-      (cfg, snap)
-    };
-    self.emit_snapshot(app, &snap);
-    self
-      .browser_bridge
-      .sync_with_config(Arc::clone(self), app.clone(), next_cfg)
-      .await;
-    let status = self.browser_bridge.status();
-    Ok((snap, status))
-  }
-
-  #[cfg(desktop)]
-  pub(crate) async fn open_browser_extension_dir(&self) -> Result<String, String> {
-    let app_data_dir = {
-      let locked = self.inner.lock().await;
-      locked.app_data_dir.clone()
-    };
-    let dir = crate::browser_bridge::export_bundled_extension(&app_data_dir)?;
-    #[cfg(target_os = "windows")]
-    {
-      if std::process::Command::new("explorer")
-        .arg(format!("/select,{}", dir.display()))
-        .spawn()
-        .is_err()
-      {
-        open::that_detached(&dir).map_err(|e| format!("打开扩展目录失败: {e}"))?;
-      }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-      open::that_detached(&dir).map_err(|e| format!("打开扩展目录失败: {e}"))?;
-    }
-    Ok(dir.to_string_lossy().to_string())
   }
 
   pub async fn reveal_downloaded_file(&self, download_id: u64) -> Result<(), String> {
@@ -26137,7 +25832,7 @@ impl SessionManager {
     // 锁，故无反序。无重入：回合内部不回调 run_group_member_turn，自动
     // 换号/评审/A2A 接力都在本回合返回（守卫已释放）后才发起下一回合。
     // API/CLI 外部成员不是站内账号，不上此锁。
-    // 与单聊/审批/伴侣共用同一把账号协议串行锁（helper 内对外部
+    // 与单聊/审批共用同一把账号协议串行锁（helper 内对外部
     // 成员返回 None；这里仍按 WebView 传输把关，行为与原先一致）。
     let _member_guard = if matches!(transport, ResolvedMemberTransport::WebView { .. }) {
       self.acquire_account_protocol_channel(member_key).await

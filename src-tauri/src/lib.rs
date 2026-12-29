@@ -1,5 +1,4 @@
 #[cfg(desktop)]
-mod browser_bridge;
 mod doc_extract;
 mod external_browser;
 mod group_attachments;
@@ -29,7 +28,7 @@ use session_manager::{
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
-  AccountKey, BrowserBridgeStatus, ExternalAgentKind, GroupMemberRole, GroupSharedSkill,
+  AccountKey, ExternalAgentKind, GroupMemberRole, GroupSharedSkill,
   GroupWorkflowMode,
 };
 use sync_bundle::{
@@ -1190,95 +1189,6 @@ async fn update_app_settings(
     .await
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserBridgeUpdateResponse {
-  snapshot: ManagerSnapshot,
-  status: BrowserBridgeStatus,
-}
-
-#[tauri::command]
-async fn get_browser_bridge_status(
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-) -> Result<BrowserBridgeStatus, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以查看浏览器伴侣状态".to_string());
-  }
-  #[cfg(desktop)]
-  {
-    Ok(mgr.get_browser_bridge_status().await)
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = mgr;
-    Ok(BrowserBridgeStatus {
-      supported: false,
-      enabled: false,
-      running: false,
-      port: storage::DEFAULT_BROWSER_BRIDGE_PORT,
-      connected_clients: 0,
-      last_error: None,
-      extension_dir: None,
-    })
-  }
-}
-
-
-#[tauri::command]
-async fn update_browser_bridge_config(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  enabled: bool,
-  port: u16,
-  max_agent_steps: u8,
-  require_approval_for_sensitive: bool,
-  regenerate_token: Option<bool>,
-) -> Result<BrowserBridgeUpdateResponse, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以配置浏览器伴侣".to_string());
-  }
-  #[cfg(desktop)]
-  {
-    let (snapshot, status) = mgr
-      .update_browser_bridge_config(
-        &app,
-        enabled,
-        port,
-        max_agent_steps,
-        require_approval_for_sensitive,
-        regenerate_token.unwrap_or(false),
-      )
-      .await?;
-    Ok(BrowserBridgeUpdateResponse { snapshot, status })
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = (app, mgr, enabled, port, max_agent_steps, require_approval_for_sensitive, regenerate_token);
-    Err("浏览器伴侣仅支持桌面端".to_string())
-  }
-}
-
-#[tauri::command]
-async fn open_browser_extension_dir(
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-) -> Result<String, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以打开浏览器扩展目录".to_string());
-  }
-  #[cfg(desktop)]
-  {
-    mgr.open_browser_extension_dir().await
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = mgr;
-    Err("浏览器伴侣仅支持桌面端".to_string())
-  }
-}
-
 #[tauri::command]
 async fn export_sync_bundle(
   app: AppHandle,
@@ -2144,9 +2054,6 @@ pub fn run() {
       dismiss_notice,
       trigger_quota_sync,
       update_app_settings,
-      get_browser_bridge_status,
-      update_browser_bridge_config,
-      open_browser_extension_dir,
       select_group_chat,
       create_group_chat,
       update_group_chat,
