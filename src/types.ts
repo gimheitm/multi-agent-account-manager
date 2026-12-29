@@ -438,6 +438,10 @@ export interface ManagerSnapshot {
   protocolCaptureEnabled?: boolean;
   /** 本体在本机的群附件 id；缩略图按需懒加载，不进快照。 */
   groupAttachmentLocalIds?: string[];
+  /** 双账号分屏副账号；null/缺省 = 单账号。 */
+  splitAccount?: AccountKey | null;
+  /** 分屏左窗比例 0.2–0.8。 */
+  splitRatio?: number;
 }
 
 export interface UpdateCheckResult {

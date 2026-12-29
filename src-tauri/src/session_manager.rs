@@ -51,6 +51,9 @@ const LEFT_PANE_WIDTH: f64 = 380.0;
 const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
+/// 双账号分屏中间分隔条宽度（逻辑像素）：两张原生网页之间留出的
+/// manager DOM 条带，分隔手柄画在这里；比例指左窗占（总宽-条宽）。
+const DESKTOP_SPLIT_DIVIDER_WIDTH: f64 = 8.0;
 /// 布局去重缓存（上游 v0.9.1 desktop_layout_cache 适配）：label ->
 /// (x, y, w, h)。rect 未变不重复 set_bounds，拖拽/resize 逐帧调用时
 /// 省掉对每个 warm 页的 Win32 尺寸设置。label 含 view_instance_id，
@@ -5341,6 +5344,13 @@ pub struct ManagerSnapshot {
   /// 与「本体不在本机」；本体与缩略图都不进快照。
   #[serde(default)]
   pub group_attachment_local_ids: Vec<String>,
+  /// 双账号分屏的副账号（仅账号页视图生效；群聊/轻量/弹窗时隐藏，
+  /// 回到账号页恢复）。None = 单账号。
+  #[serde(default)]
+  pub split_account: Option<AccountKey>,
+  /// 分屏左窗比例 0.2–0.8（前端 localStorage 持久化，启动/拖拽时推入）。
+  #[serde(default)]
+  pub split_ratio: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5418,6 +5428,7 @@ pub struct DownloadNoticeEvent {
 #[cfg(desktop)]
 struct DesktopLayoutGeometry {
   phys_size: tauri::PhysicalSize<u32>,
+  scale: f64,
   left_phys: u32,
   top_phys: u32,
   right_phys: u32,
@@ -6111,6 +6122,9 @@ struct InnerState {
   desktop_drawer_open: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_left_pane_width: f64,
+  /// 分屏副账号与左窗比例：会话级状态，不进 store/同步包。
+  split_account: Option<AccountKey>,
+  split_ratio: f64,
   global_shortcut_active: bool,
   global_shortcut_error: Option<String>,
   active_group_id: Option<String>,
@@ -6855,6 +6869,8 @@ impl SessionManager {
         drag_frozen: false,
         desktop_drawer_open: false,
         desktop_left_pane_width: LEFT_PANE_WIDTH,
+        split_account: None,
+        split_ratio: 0.5,
             global_shortcut_active: false,
         global_shortcut_error: None,
         active_group_id: None,
@@ -7015,6 +7031,15 @@ impl SessionManager {
         ids.sort();
         ids
       },
+      // 副账号被移除/同步删掉后不把悬空状态发给前端（layout 本就隐藏）。
+      split_account: locked.split_account.clone().filter(|k| {
+        locked
+          .store
+          .accounts
+          .iter()
+          .any(|a| a.provider_id == k.provider_id && a.uuid == k.uuid)
+      }),
+      split_ratio: locked.split_ratio,
     }
   }
 
@@ -7996,6 +8021,7 @@ impl SessionManager {
         *k != keep_key
           && Self::proxy_group_for_key(locked, k) == target_group
           && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
+          && locked.split_account.as_ref() != Some(*k)
           && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
           && !needs_auth_members.contains(*k)
       })
@@ -8036,6 +8062,7 @@ impl SessionManager {
           (entry.paint_ready || entry.load_failed_retained)
             && Some(*k) != protect
             && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
+            && locked.split_account.as_ref() != Some(*k)
             && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
             && !needs_auth_members.contains(*k)
         })
@@ -8104,6 +8131,7 @@ impl SessionManager {
           view_instance_id: entry.view_instance_id,
           protected: (!entry.paint_ready && !entry.load_failed_retained)
             || active_key.as_ref() == Some(k)
+            || locked.split_account.as_ref() == Some(k)
             || locked.in_flight_group_members.get(k).copied().unwrap_or(0) > 0
             || needs_auth_members.contains(k),
           is_active: active_key.as_ref() == Some(k),
@@ -8250,6 +8278,7 @@ impl SessionManager {
     let wv_height_phys = phys_size.height.saturating_sub(top_phys);
     Some(DesktopLayoutGeometry {
       phys_size,
+      scale,
       left_phys,
       top_phys,
       right_phys,
@@ -8284,6 +8313,48 @@ impl SessionManager {
     })
   }
 
+  /// 分屏副窗 label：仅当主窗已 committed 占舞台、副账号页已就绪
+  /// （paint_ready 或代理失败保留页）、与主账号不同、非轻量/外部/
+  /// 休眠且不在群聊时才显示。任一不满足都退回单窗，副页留在 warm
+  /// 池保活，条件恢复（回账号页/加载完成）自动重新并排。
+  #[cfg(desktop)]
+  fn split_stage_label(locked: &InnerState) -> Option<String> {
+    if locked.active_group_id.is_some() {
+      return None;
+    }
+    let split_key = locked.split_account.as_ref()?;
+    let slot = locked.active_slot.as_ref()?;
+    if !slot.committed || slot.account_key == *split_key {
+      return None;
+    }
+    Self::active_committed_stage_label(locked)?;
+    let acc = locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id == split_key.provider_id && a.uuid == split_key.uuid)?;
+    if Self::uses_native_direct_stage(acc)
+      || !resolve_provider(&split_key.provider_id).is_some_and(|spec| spec.info.enabled)
+    {
+      return None;
+    }
+    locked.warm_pool.get(split_key).and_then(|e| {
+      (e.paint_ready || e.load_failed_retained).then(|| e.webview_label.clone())
+    })
+  }
+
+  /// 分屏几何：右舞台宽内扣 8px 分隔条，左窗按 ratio 切。返回
+  /// (左窗宽, 副窗 x 偏移（相对舞台左）, 副窗宽)，物理像素。
+  #[cfg(desktop)]
+  fn split_pane_geometry(right_phys: u32, ratio: f64, scale: f64) -> (u32, u32, u32) {
+    let divider_phys = ((DESKTOP_SPLIT_DIVIDER_WIDTH * scale).round().max(1.0) as u32)
+      .min(right_phys.saturating_sub(2));
+    let usable = right_phys.saturating_sub(divider_phys);
+    let left_w = ((usable as f64 * ratio.clamp(0.2, 0.8)).round() as u32)
+      .clamp(1, usable.saturating_sub(1).max(1));
+    (left_w, left_w + divider_phys, usable - left_w)
+  }
+
   #[cfg(desktop)]
   fn apply_desktop_layout_locked(app: &AppHandle, locked: &InnerState) {
     Self::apply_desktop_layout_locked_inner(app, locked, false);
@@ -8304,6 +8375,7 @@ impl SessionManager {
     };
     let DesktopLayoutGeometry {
       phys_size,
+      scale,
       left_phys,
       top_phys,
       right_phys,
@@ -8338,8 +8410,25 @@ impl SessionManager {
     if bounds_only && !stage_loading_behind && !group_work_behind {
       if let Some(active_label) = &active_committed_label {
         if !locked.modal_active && right_phys > 1 && wv_height_phys > 1 { // drag_frozen 只冻结输入不挡 bounds
+          let split_label = Self::split_stage_label(locked);
+          let (main_w, split_x, split_w) = if split_label.is_some() {
+            Self::split_pane_geometry(right_phys, locked.split_ratio, scale)
+          } else {
+            (right_phys, 0, 0)
+          };
           if let Some(acc_wv) = app.get_webview(active_label) {
-            layout_set_bounds(&acc_wv, left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
+            layout_set_bounds(&acc_wv, left_phys as i32, top_phys as i32, main_w, wv_height_phys);
+          }
+          if let Some(split_label) = &split_label {
+            if let Some(split_wv) = app.get_webview(split_label) {
+              layout_set_bounds(
+                &split_wv,
+                (left_phys + split_x) as i32,
+                top_phys as i32,
+                split_w,
+                wv_height_phys,
+              );
+            }
           }
         }
       }
@@ -8352,8 +8441,10 @@ impl SessionManager {
       layout_set_bounds(&mgr_wv, 0, 0, phys_size.width, phys_size.height);
     }
 
+    let split_label = Self::split_stage_label(locked);
     for entry in locked.warm_pool.values() {
       let keep_visible = Some(&entry.webview_label) == active_committed_label.as_ref()
+        || Some(&entry.webview_label) == split_label.as_ref()
         || (stage_loading_behind
           && Some(&entry.webview_label) == active_loading_label.as_ref());
       let keep_group_behind = group_work_behind
@@ -8393,6 +8484,12 @@ impl SessionManager {
         if locked.modal_active || right_phys <= 1 || wv_height_phys <= 1 {
           let _ = acc_wv.hide();
           Self::set_right_webview_input_frozen(&acc_wv, locked.modal_active);
+          if let Some(split_label) = &split_label {
+            if let Some(split_wv) = app.get_webview(split_label) {
+              let _ = split_wv.hide();
+              Self::set_right_webview_input_frozen(&split_wv, locked.modal_active);
+            }
+          }
           if locked.modal_active {
             if let Some(mgr_wv) = app.get_webview("manager") {
               platform::raise_desktop_webview_to_front(&mgr_wv);
@@ -8400,10 +8497,29 @@ impl SessionManager {
             }
           }
         } else {
-          layout_set_bounds(&acc_wv, left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
+          let (main_w, split_x, split_w) = if split_label.is_some() {
+            Self::split_pane_geometry(right_phys, locked.split_ratio, scale)
+          } else {
+            (right_phys, 0, 0)
+          };
+          layout_set_bounds(&acc_wv, left_phys as i32, top_phys as i32, main_w, wv_height_phys);
           let _ = acc_wv.show();
           platform::raise_desktop_webview_to_front(&acc_wv);
           Self::set_right_webview_input_frozen(&acc_wv, locked.drag_frozen);
+          if let Some(split_label) = &split_label {
+            if let Some(split_wv) = app.get_webview(split_label) {
+              layout_set_bounds(
+                &split_wv,
+                (left_phys + split_x) as i32,
+                top_phys as i32,
+                split_w,
+                wv_height_phys,
+              );
+              let _ = split_wv.show();
+              platform::raise_desktop_webview_to_front(&split_wv);
+              Self::set_right_webview_input_frozen(&split_wv, locked.drag_frozen);
+            }
+          }
         }
       }
     } else if let Some(mgr_wv) = app.get_webview("manager") {
@@ -15981,6 +16097,124 @@ impl SessionManager {
     Ok(())
   }
 
+  /// 双账号分屏：provider/uuid 为 None 清分屏（只调比例时也传 None
+  /// 且 ratio_only=true）；settle=false 是分隔条拖拽中间帧（冻结两窗
+  /// 输入、bounds_only），settle=true 解冻走完整 layout。副账号冷页
+  /// 走群聊同款建页（可淘汰非保护页腾位），建页期间先记状态，页面
+  /// paint_ready 后 layout 自动并排；身份 watcher 同步启动，额度/
+  /// 登录态与主窗一样更新。显式分屏优先于同代理保活隔离：副窗受
+  /// 淘汰保护，不被自动回收/同组清理关掉。
+  pub async fn set_split_view(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: Option<String>,
+    raw_uuid: Option<String>,
+    ratio: Option<f64>,
+    ratio_only: bool,
+    settle: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, raw_provider, raw_uuid, ratio, ratio_only, settle);
+      return Ok(self.get_snapshot().await);
+    }
+    #[cfg(desktop)]
+    {
+      let target_key = match (raw_provider, raw_uuid) {
+        (Some(pid), Some(uuid)) => {
+          let provider_id =
+            ProviderId::parse(&pid).ok_or_else(|| "无效的服务标识".to_string())?;
+          let uuid = normalize_uuid(&uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+          Some(AccountKey { provider_id, uuid })
+        }
+        _ => None,
+      };
+      let mut account_to_start: Option<AccountRecord> = None;
+      {
+        let mut locked = self.inner.lock().await;
+        if let Some(r) = ratio.filter(|r| r.is_finite()) {
+          locked.split_ratio = r.clamp(0.2, 0.8);
+        }
+        if !ratio_only {
+          match &target_key {
+            None => locked.split_account = None,
+            Some(key) => {
+              if locked
+                .active_slot
+                .as_ref()
+                .is_some_and(|slot| slot.account_key == *key)
+              {
+                return Err("分屏副账号不能与当前账号相同".to_string());
+              }
+              let acc = locked
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+                .cloned()
+                .ok_or_else(|| "账号不存在或已被移除".to_string())?;
+              if Self::uses_native_direct_stage(&acc)
+                || !resolve_provider(&key.provider_id)
+                  .is_some_and(|spec| spec.info.enabled)
+              {
+                return Err("该账号是轻量/未开放网页模式，不能分屏显示".to_string());
+              }
+              if locked.store.pending_cleanup.contains(key) {
+                return Err("该账号正在清理本地资料，请稍后重试".to_string());
+              }
+              locked.prewarm_failed.remove(key);
+              if !locked.warm_pool.contains_key(key) {
+                account_to_start = Some(acc);
+              }
+              locked.split_account = Some(key.clone());
+            }
+          }
+        }
+        let want_frozen = !settle;
+        let flipped = locked.drag_frozen != want_frozen;
+        locked.drag_frozen = want_frozen;
+        Self::apply_desktop_layout_locked_inner(app, &locked, !settle && !flipped);
+      }
+      if let Some(acc) = account_to_start {
+        let key = AccountKey {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+        };
+        // 建页失败不回滚分屏状态：notice 说明，页面就绪/重试后自动并排。
+        if let Err(err) = self
+          .prewarm_desktop_account_with_limit(app, acc, true, false)
+          .await
+        {
+          let mut locked = self.inner.lock().await;
+          if locked.split_account.as_ref() == Some(&key) {
+            locked.notice = Some(format!("分屏副账号页面未能启动：{err}"));
+          }
+        }
+      }
+      // 副窗身份 watcher：与主窗同待遇（额度/登录态/错误页重试）。
+      if let Some(key) = target_key {
+        let watcher = {
+          let mut locked = self.inner.lock().await;
+          locked.warm_pool.get_mut(&key).and_then(|entry| {
+            entry.last_used_ms = now_ms();
+            if entry.watcher_running {
+              None
+            } else {
+              entry.watcher_running = true;
+              Some((entry.view_instance_id, Arc::clone(&entry.probe_notify)))
+            }
+          })
+        };
+        if let Some((vid, notify)) = watcher {
+          self.spawn_desktop_identity_watcher(app.clone(), key, vid, notify);
+        }
+        let locked = self.inner.lock().await;
+        Self::apply_desktop_layout_locked(app, &locked);
+      }
+      Ok(self.get_snapshot().await)
+    }
+  }
+
   pub async fn open_official_site(
     &self,
     app: &AppHandle,
@@ -16318,6 +16552,27 @@ impl SessionManager {
             return Ok(Self::snapshot_from_locked(&locked));
           }
         }
+      }
+    }
+
+    // 分屏中切到副账号：主副互换，分屏不断。旧主账号须是网页页
+    // （轻量/外部不做副窗），否则直接清分屏。
+    {
+      let mut locked = self.inner.lock().await;
+      if locked.split_account.as_ref() == Some(&key) {
+        let old_active = locked
+          .active_slot
+          .as_ref()
+          .filter(|slot| slot.committed && slot.account_key != key)
+          .map(|slot| slot.account_key.clone())
+          .filter(|old| {
+            locked.store.accounts.iter().any(|a| {
+              a.provider_id == old.provider_id
+                && a.uuid == old.uuid
+                && !Self::uses_native_direct_stage(a)
+            })
+          });
+        locked.split_account = old_active;
       }
     }
 
@@ -18633,6 +18888,10 @@ impl SessionManager {
           (Some(Self::snapshot_from_locked(&locked)), need_watcher, Some(probe_notify))
         }
       } else {
+        // 分屏副页后台加载完成：立刻并排显示，不等下一次切号/layout。
+        if locked.split_account.as_ref() == Some(&key) {
+          Self::apply_desktop_layout_locked(app, &locked);
+        }
         (Some(Self::snapshot_from_locked(&locked)), need_watcher, Some(probe_notify))
       }
     };
@@ -29872,6 +30131,20 @@ mod tests {
     assert_eq!(page_error_retry_decision(Some((true,false,false,false)), 0), PageErrorRetryDecision::Skip("skipped_auth"));
     assert_eq!(page_error_retry_decision(Some((false,true,false,false)), 0), PageErrorRetryDecision::Skip("skipped_logged_out"));
     assert_eq!(page_error_retry_decision(Some((false,false,false,true)), 0), PageErrorRetryDecision::Skip("skipped_other"));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn split_pane_geometry_clamps_and_sums() {
+    // 1000 物理宽、scale 1：分隔条 8，比例 0.5 → 496/504/496。
+    assert_eq!(SessionManager::split_pane_geometry(1000, 0.5, 1.0), (496, 504, 496));
+    // 比例钳制 0.2–0.8，两窗+条恒等于总宽。
+    for ratio in [0.0, 0.2, 0.35, 0.8, 1.0] {
+      let (l, x, r) = SessionManager::split_pane_geometry(1600, ratio, 1.25);
+      assert_eq!(x, l + 10);
+      assert_eq!(l + 10 + r, 1600);
+      assert!(l >= 300 && r >= 300);
+    }
   }
 
   #[cfg(desktop)]

@@ -881,6 +881,7 @@ const ICON_EXPORT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none"
 const ICON_CONTACTS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
 const ICON_ME = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>`;
 const ICON_PLUS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+const ICON_SPLIT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>`;
 const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
@@ -1459,6 +1460,30 @@ function toggleDesktopPin(itemId: string): void {
     desktopPinnedIds.add(itemId);
   }
   saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
+}
+
+// ---- 双账号分屏（仅账号页视图）：比例本机持久化，副账号会话级 ----
+// 后端持 split_account/split_ratio 做原生双窗布局；前端只存比例，
+// 启动时推一次，拖分隔条时中间帧推后端、松手落盘。
+const DESKTOP_SPLIT_RATIO_KEY = "maam.desktop.splitRatio";
+let desktopSplitRatio = loadDesktopSplitRatio();
+let splitPickerOpen = false;
+
+function loadDesktopSplitRatio(): number {
+  try {
+    const raw = Number(localStorage.getItem(DESKTOP_SPLIT_RATIO_KEY));
+    return Number.isFinite(raw) && raw >= 0.2 && raw <= 0.8 ? raw : 0.5;
+  } catch {
+    return 0.5;
+  }
+}
+
+function saveDesktopSplitRatio(): void {
+  try {
+    localStorage.setItem(DESKTOP_SPLIT_RATIO_KEY, String(desktopSplitRatio));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 let desktopDrawerOpen = false;
@@ -5209,6 +5234,8 @@ function renderAccountRowHtml(
               <span class="copy-cookie-icon" aria-hidden="true"></span>
             </button>
           ` : ""}
+          ${!isMobile ? `<button class="action-icon-btn pin-toggle-btn ${desktopPinnedIds.has(`acc:${acc.providerId}:${acc.uuid}`) ? "active" : ""}" data-desktop-pin-id="${escapeHtml(`acc:${acc.providerId}:${acc.uuid}`)}" title="${desktopPinnedIds.has(`acc:${acc.providerId}:${acc.uuid}`) ? "取消置顶（收起左栏时顶部快捷切号）" : "置顶（收起左栏时顶部快捷切号）"}" aria-label="置顶该账号" type="button">${ICON_PIN}</button>` : ""}
+          ${!isMobile && state.activeAccount && !active && !usesNativeDirectStage(acc) && !usesNativeDirectStage(findAccountRecord(state, state.activeAccount)) ? `<button class="action-icon-btn split-open-btn ${state.splitAccount?.providerId === acc.providerId && state.splitAccount?.uuid === acc.uuid ? "active" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-split-uuid="${escapeHtml(acc.uuid)}" title="与当前账号分屏显示" aria-label="分屏显示该账号" type="button">${ICON_SPLIT}</button>` : ""}
           <button class="action-icon-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="账号设置" type="button">${ICON_EDIT}</button>
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="从本机移除" type="button">${ICON_TRASH}</button>
         </div>
@@ -6195,7 +6222,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     <${wrapTag} class="${wrapClass}" data-direct-provider="${escapeHtml(cfg.providerId)}" data-direct-uuid="${escapeHtml(cfg.uuid)}">
       <div class="group-chat-header direct-header">
         <div class="direct-identity">
-          ${!isMobile && !cfg.isModal ? renderDesktopPaneToggleGroup() : ""}
+          ${!isMobile && !cfg.isModal ? renderDesktopPaneToggleGroup(state) : ""}
           ${isMobile && cfg.isModal ? `<button id="modal-cancel-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" aria-label="返回">←</button>` : ""}
           ${cfg.avatarHtml}
           <div class="direct-title-col">
@@ -6353,13 +6380,59 @@ function renderNativeDirectStageCard(
 
 // v0.4.0 renderDesktopPaneToggleGroup 降维版：双栏两个按钮（导航/列表）合并为一个“左栏”
 // 总开关，data-toggle-desktop-pane="left"，作用在旧结构 .service-rail + .middle-column 上。
-function renderDesktopPaneToggleGroup(): string {
+// 收起左栏时的顶部置顶区：置顶账号头像一排贴在左栏开关右侧，
+// 点击快捷切号。置顶入口在账号行悬停图钉与详情抽屉，状态存
+// localStorage（同步包不带本机 UI 偏好，双机各自置顶）。
+function renderPinnedAccountStrip(state: ManagerSnapshot): string {
+  if (desktopLeftPaneLayout.leftVisible) return "";
+  const pinned = [...desktopPinnedIds]
+    .filter((id) => id.startsWith("acc:"))
+    .map((id) => {
+      const rest = id.slice(4);
+      const sep = rest.indexOf(":");
+      if (sep < 0) return undefined;
+      return state.accounts.find(
+        (a) => a.providerId === rest.slice(0, sep) && a.uuid === rest.slice(sep + 1)
+      );
+    })
+    .filter((a): a is AccountRecord => Boolean(a) && !isDormantProviderId(state, a!.providerId));
+  if (pinned.length === 0) return "";
+  const items = pinned
+    .map((acc) => {
+      const active = isSameKey(state.activeAccount, acc);
+      const switching = isSameKey(effectiveSwitchingKey(state), acc);
+      const isSplit =
+        state.splitAccount?.providerId === acc.providerId &&
+        state.splitAccount?.uuid === acc.uuid;
+      const presence = resolveAccountPresence(state, acc);
+      const prov = state.providers.find((p) => p.id === acc.providerId);
+      const quota = acc.quotaText ? ` · ${acc.quotaText}` : "";
+      const title = `${acc.alias}（${prov?.shortName ?? acc.providerId}）· ${presence.label}${quota}${isSplit ? " · 分屏副窗" : ""}`;
+      const avatarUrl = resolveStillAvatarUrl(acc);
+      const avatarHtml = avatarUrl
+        ? `<img src="${escapeHtml(avatarUrl)}" alt="" class="wx-pinned-avatar-img" draggable="false" />`
+        : `<span class="wx-pinned-avatar-fallback ${acc.autoAlias ? "pending-identity" : escapeHtml(acc.providerId)}">${escapeHtml(computeAvatarText(acc))}</span>`;
+      return `
+        <button class="wx-pinned-item ${active ? "active" : ""} ${isSplit ? "is-split" : ""}"
+          data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}"
+          title="${escapeHtml(title)}" aria-label="切换到 ${escapeHtml(acc.alias)}" type="button">
+          <span class="wx-pinned-avatar">${avatarHtml}</span>
+          <span class="wx-pinned-dot ${presence.state}" aria-hidden="true"></span>
+          ${switching ? `<span class="wx-pinned-spinner" aria-hidden="true"></span>` : ""}
+        </button>`;
+    })
+    .join("");
+  return `<div class="wx-pinned-strip" role="group" aria-label="置顶账号快捷切换">${items}</div>`;
+}
+
+function renderDesktopPaneToggleGroup(state?: ManagerSnapshot): string {
   return `
     <div class="wx-pane-toggle-group" role="group" aria-label="侧栏折叠控制">
       <button class="wx-pane-toggle-btn ${desktopLeftPaneLayout.leftVisible ? "active" : ""}" data-toggle-desktop-pane="left" title="${desktopLeftPaneLayout.leftVisible ? "收起左侧栏" : "展开左侧栏"}" type="button">
         <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="11.5" y1="3" x2="11.5" y2="21"/></svg>
         <span>左栏</span>
       </button>
+      ${state ? renderPinnedAccountStrip(state) : ""}
     </div>
   `;
 }
@@ -6540,6 +6613,75 @@ function renderDesktopDetailDrawer(
 // 网页隔离账号走带 52px 顶栏（.wx-stage-header）的分支，其余走原生/占位分支。
 // 差异：hasTopHeader 按 v0.3.0 既有的头类名判断（direct-header / group-chat-header，
 // v0.4.0 的 wx-direct-header / wx-group-header 在 v0.3.0 里不存在）。
+// 分屏顶栏控件：未分屏时是「分屏」按钮+账号选择浮层；分屏中显示
+// 副账号名与退出按钮。仅网页账号页顶栏出现，群聊/轻量/设置不受影响。
+function renderSplitHeaderControl(state: ManagerSnapshot, activeAcc: AccountRecord): string {
+  const splitAcc = findAccountRecord(state, state.splitAccount ?? null);
+  if (splitAcc && splitAcc.uuid !== activeAcc.uuid) {
+    return `
+      <span class="wx-split-chip" title="分屏副窗：${escapeHtml(splitAcc.alias)}">
+        ${ICON_SPLIT}<span class="wx-split-chip-name">${escapeHtml(splitAcc.alias)}</span>
+        <button id="split-exit-btn" class="wx-split-exit" type="button" title="退出分屏" aria-label="退出分屏">✕</button>
+      </span>`;
+  }
+  const candidates = state.accounts.filter(
+    (a) =>
+      !(a.providerId === activeAcc.providerId && a.uuid === activeAcc.uuid) &&
+      !usesNativeDirectStage(a) &&
+      !isDormantProviderId(state, a.providerId) &&
+      state.providers.some((p) => p.id === a.providerId && p.enabled)
+  );
+  const picker = splitPickerOpen
+    ? `
+      <div class="wx-split-picker" role="menu" aria-label="选择分屏副账号">
+        <div class="wx-split-picker-title">与「${escapeHtml(activeAcc.alias)}」分屏</div>
+        ${
+          candidates.length === 0
+            ? `<div class="wx-split-picker-empty">没有可分屏的网页账号</div>`
+            : candidates
+                .map((a) => {
+                  const prov = state.providers.find((p) => p.id === a.providerId);
+                  const presence = resolveAccountPresence(state, a);
+                  const url = resolveStillAvatarUrl(a);
+                  const avatar = url
+                    ? `<img src="${escapeHtml(url)}" alt="" class="wx-pinned-avatar-img" draggable="false" />`
+                    : `<span class="wx-pinned-avatar-fallback ${a.autoAlias ? "pending-identity" : escapeHtml(a.providerId)}">${escapeHtml(computeAvatarText(a))}</span>`;
+                  return `
+                    <button class="wx-split-picker-item" data-provider-id="${escapeHtml(a.providerId)}" data-split-uuid="${escapeHtml(a.uuid)}" type="button" role="menuitem">
+                      <span class="wx-pinned-avatar">${avatar}</span>
+                      <span class="wx-split-picker-name">${escapeHtml(a.alias)}</span>
+                      <span class="wx-split-picker-meta">${escapeHtml(prov?.shortName ?? a.providerId)} · ${escapeHtml(presence.label)}${a.quotaText ? ` · ${escapeHtml(a.quotaText)}` : ""}</span>
+                    </button>`;
+                })
+                .join("")
+        }
+      </div>`
+    : "";
+  return `
+    <span class="wx-split-control">
+      <button id="split-open-btn" class="wx-hdr-btn ${splitPickerOpen ? "active" : ""}" type="button" title="双账号分屏显示">${ICON_SPLIT}<span>分屏</span></button>
+      ${picker}
+    </span>`;
+}
+
+// 分屏挂载洞：两张原生网页盖住左右洞，中间 8px 条带留给分隔手柄
+// （与后端 DESKTOP_SPLIT_DIVIDER_WIDTH 一致）。比例用 flex-grow 表达，
+// 拖拽时 JS 直接改 grow 并推后端 bounds，DOM 与原生窗同帧对齐。
+function renderSplitMountHoles(state: ManagerSnapshot): string {
+  const splitAcc = findAccountRecord(state, state.splitAccount ?? null);
+  const activeAcc = findAccountRecord(state, state.activeAccount);
+  if (!splitAcc || !activeAcc || splitAcc.uuid === activeAcc.uuid) {
+    return `<div class="wx-webview-mount-hole"></div>`;
+  }
+  const ratio = Math.max(0.2, Math.min(0.8, state.splitRatio ?? desktopSplitRatio));
+  const leftGrow = Math.round(ratio * 1000);
+  const rightGrow = 1000 - leftGrow;
+  return `
+    <div class="wx-webview-mount-hole wx-split-hole-left" style="flex:${leftGrow} 1 0"></div>
+    <div id="wx-split-divider" class="wx-split-divider" title="拖拽调节分屏比例（双击恢复均分）" role="separator" aria-orientation="vertical"></div>
+    <div class="wx-webview-mount-hole wx-split-hole-right" style="flex:${rightGrow} 1 0"></div>`;
+}
+
 function renderDesktopStageArea(
   state: ManagerSnapshot,
   provider: ProviderInfo,
@@ -6580,7 +6722,7 @@ function renderDesktopStageArea(
       <main class="wx-stage wx-stage-webview">
         <header class="wx-stage-header${activeAcc.providerId === "hark" ? " is-hark" : ""}" data-wx-drag="1">
           <div class="wx-stage-title-wrap">
-            ${renderDesktopPaneToggleGroup()}
+            ${renderDesktopPaneToggleGroup(state)}
             <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
             <span class="wx-stage-title">${escapeHtml(activeAcc.alias)}</span>
             <span class="wx-brand-tag">${escapeHtml(prov.shortName)}</span>
@@ -6603,14 +6745,13 @@ function renderDesktopStageArea(
                    <button class="wx-hdr-btn icon-only" data-close-hidden-browser-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="关闭隐藏浏览器：关掉该账号藏任务栏的 Chrome" aria-label="关闭隐藏浏览器">✕</button>`
                 : ""
             }
+            ${renderSplitHeaderControl(state, activeAcc)}
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? "收起详情面板" : "展开详情面板"}">${ICON_MORE_DOTS}</button>
             ${winControls}
           </div>
         </header>
         <div class="wx-stage-split">
-          ${
-            `<div class="wx-webview-mount-hole"></div>`
-          }
+          ${renderSplitMountHoles(state)}
           ${drawerOpen ? renderDesktopDetailDrawer(state, provider, false) : ""}
         </div>
       </main>
@@ -6625,7 +6766,7 @@ function renderDesktopStageArea(
     <main class="wx-stage">
       <div class="wx-stage-split">
         <div class="wx-stage-primary">
-          ${hasTopHeader ? "" : `<div class="wx-pane-toggle-floating">${renderDesktopPaneToggleGroup()}</div>`}
+          ${hasTopHeader ? "" : `<div class="wx-pane-toggle-floating">${renderDesktopPaneToggleGroup(state)}</div>`}
           ${stageBodyHtml}
           ${winControls}
           ${
@@ -7855,7 +7996,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       <div class="group-chat-header">
         <div class="group-header-main">
           <div class="group-header-title-row">
-            ${!isMobilePlatform(state.platform) ? renderDesktopPaneToggleGroup() : ""}
+            ${!isMobilePlatform(state.platform) ? renderDesktopPaneToggleGroup(state) : ""}
             ${isMobilePlatform(state.platform) ? `<button id="mobile-group-back-btn" class="ghost-icon-btn mobile-group-back-btn" type="button" title="返回群聊列表">←</button>` : ""}
             <h2 class="group-chat-title">${escapeHtml(activeGroup.name)}</h2>
             <span class="count-badge">${activeGroup.members.length} 位成员</span>
@@ -8325,6 +8466,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
+    splitPickerOpen = false;
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
     if (
       state.activeAccount?.providerId === targetPid &&
@@ -8484,6 +8626,97 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     });
   });
+
+  // ---- 双账号分屏：顶栏开关/选择/退出 + 分隔条拖拽 ----
+  document.querySelector("#split-open-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    splitPickerOpen = !splitPickerOpen;
+    rerenderPreservingScroll();
+  });
+  document.querySelector("#split-exit-btn")?.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    splitPickerOpen = false;
+    await callCommand("set_split_view", { providerId: null, uuid: null, ratio: desktopSplitRatio, ratioOnly: false, settle: true });
+  });
+  document.querySelectorAll<HTMLElement>("[data-split-uuid]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const uuid = btn.dataset.splitUuid;
+      if (!uuid) return;
+      const targetPid = resolveElementProviderId(btn, provider.id);
+      splitPickerOpen = false;
+      // 已是副窗再点行内分屏按钮 = 退出分屏（开关语义）。
+      const isCurrentSplit =
+        state.splitAccount?.providerId === targetPid && state.splitAccount?.uuid === uuid;
+      await callCommand("set_split_view", {
+        providerId: isCurrentSplit ? null : targetPid,
+        uuid: isCurrentSplit ? null : uuid,
+        ratio: desktopSplitRatio,
+        ratioOnly: false,
+        settle: true,
+      });
+    });
+  });
+  const splitDivider = document.querySelector<HTMLElement>("#wx-split-divider");
+  if (splitDivider) {
+    splitDivider.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      desktopSplitRatio = 0.5;
+      saveDesktopSplitRatio();
+      void invoke("set_split_view", { providerId: null, uuid: null, ratio: 0.5, ratioOnly: true, settle: true }).catch(() => {});
+      rerenderPreservingScroll();
+    });
+    splitDivider.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || modal.kind !== "none") return;
+      const stageSplit = splitDivider.parentElement;
+      if (!stageSplit) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      splitDivider.setPointerCapture(ev.pointerId);
+      splitDivider.classList.add("dragging");
+      document.body.classList.add("wx-col-resizing");
+      let rafPending = false;
+      const applyRatio = (clientX: number) => {
+        const rect = stageSplit.getBoundingClientRect();
+        const drawerW = stageSplit.querySelector(".wx-detail-drawer")?.getBoundingClientRect().width ?? 0;
+        const usable = rect.width - drawerW - 8;
+        if (usable <= 0) return;
+        desktopSplitRatio = Math.max(0.2, Math.min(0.8, (clientX - rect.left) / usable));
+        const leftHole = stageSplit.querySelector<HTMLElement>(".wx-split-hole-left");
+        const rightHole = stageSplit.querySelector<HTMLElement>(".wx-split-hole-right");
+        if (leftHole) leftHole.style.flex = `${Math.round(desktopSplitRatio * 1000)} 1 0`;
+        if (rightHole) rightHole.style.flex = `${1000 - Math.round(desktopSplitRatio * 1000)} 1 0`;
+        if (!rafPending) {
+          rafPending = true;
+          requestAnimationFrame(() => {
+            rafPending = false;
+            void invoke("set_split_view", { providerId: null, uuid: null, ratio: desktopSplitRatio, ratioOnly: true, settle: false }).catch(() => {});
+          });
+        }
+      };
+      const handleMove = (mv: PointerEvent) => applyRatio(mv.clientX);
+      let finished = false;
+      const handleUp = () => {
+        if (finished) return;
+        finished = true;
+        window.removeEventListener("blur", handleUp);
+        splitDivider.classList.remove("dragging");
+        document.body.classList.remove("wx-col-resizing");
+        splitDivider.removeEventListener("pointermove", handleMove);
+        splitDivider.removeEventListener("pointerup", handleUp);
+        splitDivider.removeEventListener("pointercancel", handleUp);
+        splitDivider.removeEventListener("lostpointercapture", handleUp);
+        saveDesktopSplitRatio();
+        void invoke("set_split_view", { providerId: null, uuid: null, ratio: desktopSplitRatio, ratioOnly: true, settle: true }).catch(() => {});
+      };
+      splitDivider.addEventListener("pointermove", handleMove);
+      splitDivider.addEventListener("pointerup", handleUp);
+      splitDivider.addEventListener("pointercancel", handleUp);
+      // 重渲染换掉手柄/失焦时解冻兜底，防两窗永久 inert。
+      splitDivider.addEventListener("lostpointercapture", handleUp);
+      window.addEventListener("blur", handleUp);
+    });
+  }
 
   document.querySelectorAll<HTMLButtonElement>("[data-toggle-desktop-pane]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
@@ -13224,6 +13457,9 @@ async function bootstrap(): Promise<void> {
   syncViewModeFromSnapshot(snapshot);
   render();
   void syncDesktopLeftPaneWidthToBackend(true);
+  if (!isMobilePlatform(snapshot.platform)) {
+    void invoke("set_split_view", { providerId: null, uuid: null, ratio: desktopSplitRatio, ratioOnly: true, settle: true }).catch(() => {});
+  }
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
   window.addEventListener("resize", () => {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;

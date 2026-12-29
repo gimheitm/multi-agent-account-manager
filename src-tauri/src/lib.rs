@@ -881,6 +881,28 @@ async fn set_desktop_left_pane_width(
 }
 
 #[tauri::command]
+async fn set_split_view(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  provider_id: Option<String>,
+  uuid: Option<String>,
+  ratio: Option<f64>,
+  ratio_only: Option<bool>,
+  settle: Option<bool>,
+) -> Result<ManagerSnapshot, String> {
+  mgr
+    .set_split_view(
+      &app,
+      provider_id,
+      uuid,
+      ratio,
+      ratio_only.unwrap_or(false),
+      settle.unwrap_or(true),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn window_control(
   app: AppHandle,
   webview: tauri::Webview,
@@ -2113,6 +2135,7 @@ pub fn run() {
       focus_manager_webview,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,
+      set_split_view,
       window_control,
       open_official_site,
       resolve_uuid_conflict,
