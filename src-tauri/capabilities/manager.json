@@ -44,6 +44,7 @@
     "allow-set-modal-active",
     "allow-set-desktop-drawer-open",
     "allow-set-desktop-left-pane-width",
+    "allow-set-split-view",
     "allow-window-control",
     "allow-open-official-site",
     "allow-resolve-uuid-conflict",

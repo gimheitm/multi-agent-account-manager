@@ -1469,6 +1469,23 @@ const DESKTOP_SPLIT_RATIO_KEY = "maam.desktop.splitRatio";
 let desktopSplitRatio = loadDesktopSplitRatio();
 let splitPickerOpen = false;
 
+// 浮层从顶栏向下展开，落在原生账号网页区域内；原生子 webview 恒在
+// manager DOM 之上，不先隐藏就会被整块盖住（点了分屏没反应）。
+// 借 set_modal_active 隐藏/恢复，与弹窗同一条显隐通道；弹窗开着时
+// 关浮层不恢复网页，免得盖住弹窗。
+function setSplitPickerOpen(open: boolean): void {
+  if (splitPickerOpen === open) return;
+  splitPickerOpen = open;
+  void invoke("set_modal_active", { active: open || modal.kind !== "none" }).catch(
+    (err) => {
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: String(err) };
+        render();
+      }
+    }
+  );
+}
+
 function loadDesktopSplitRatio(): number {
   try {
     const raw = Number(localStorage.getItem(DESKTOP_SPLIT_RATIO_KEY));
@@ -3102,8 +3119,11 @@ async function setModal(next: ModalMode): Promise<void> {
   const preserveScroll =
     prevKind === "account-proxy-node" || next.kind === "account-proxy-node";
   if (preserveScroll) saveScrollPosition();
-  const wasActive = prevKind !== "none";
-  const isActive = next.kind !== "none";
+  const wasActive = prevKind !== "none" || splitPickerOpen;
+  // 开弹窗顺手关分屏浮层：两者共用 set_modal_active 显隐通道，
+  // 弹窗关掉时不能把浮层留在原生网页底下。
+  if (next.kind !== "none") splitPickerOpen = false;
+  const isActive = next.kind !== "none" || splitPickerOpen;
   if (next.kind !== prevKind) {
     shouldAnimateModal = isActive;
     modalOverlayScrollTop = 0;
@@ -6633,6 +6653,7 @@ function renderSplitHeaderControl(state: ManagerSnapshot, activeAcc: AccountReco
   );
   const picker = splitPickerOpen
     ? `
+      <div id="split-picker-backdrop" class="wx-split-picker-backdrop"></div>
       <div class="wx-split-picker" role="menu" aria-label="选择分屏副账号">
         <div class="wx-split-picker-title">与「${escapeHtml(activeAcc.alias)}」分屏</div>
         ${
@@ -8466,7 +8487,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
-    splitPickerOpen = false;
+    setSplitPickerOpen(false);
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
     if (
       state.activeAccount?.providerId === targetPid &&
@@ -8630,12 +8651,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // ---- 双账号分屏：顶栏开关/选择/退出 + 分隔条拖拽 ----
   document.querySelector("#split-open-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    splitPickerOpen = !splitPickerOpen;
+    setSplitPickerOpen(!splitPickerOpen);
+    rerenderPreservingScroll();
+  });
+  document.querySelector("#split-picker-backdrop")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    setSplitPickerOpen(false);
     rerenderPreservingScroll();
   });
   document.querySelector("#split-exit-btn")?.addEventListener("click", async (ev) => {
     ev.stopPropagation();
-    splitPickerOpen = false;
+    setSplitPickerOpen(false);
     await callCommand("set_split_view", { providerId: null, uuid: null, ratio: desktopSplitRatio, ratioOnly: false, settle: true });
   });
   document.querySelectorAll<HTMLElement>("[data-split-uuid]").forEach((btn) => {
@@ -8644,7 +8670,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uuid = btn.dataset.splitUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(btn, provider.id);
-      splitPickerOpen = false;
+      setSplitPickerOpen(false);
       // 已是副窗再点行内分屏按钮 = 退出分屏（开关语义）。
       const isCurrentSplit =
         state.splitAccount?.providerId === targetPid && state.splitAccount?.uuid === uuid;
@@ -13385,6 +13411,12 @@ async function bootstrap(): Promise<void> {
         ev.preventDefault();
         await setModal({ kind: "none" });
       }
+      return;
+    }
+    if (splitPickerOpen && ev.key === "Escape") {
+      ev.preventDefault();
+      setSplitPickerOpen(false);
+      rerenderPreservingScroll();
       return;
     }
     const target = ev.target as HTMLElement | null;

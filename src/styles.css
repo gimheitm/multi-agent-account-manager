@@ -7571,6 +7571,20 @@ body,
   color: var(--wx-text);
 }
 
+.wx-split-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+  background: transparent;
+  cursor: default;
+}
+
+/* 浮层开着时顶栏按钮压过 backdrop，再点一次可收起。 */
+.wx-split-control:has(.wx-split-picker) .wx-hdr-btn {
+  position: relative;
+  z-index: 61;
+}
+
 .wx-split-picker {
   position: absolute;
   top: calc(100% + 8px);

@@ -14,6 +14,7 @@ const APP_COMMANDS: &[&str] = &[
   "migrate_existing_proxies_to_pool",
   "set_desktop_drawer_open",
   "set_desktop_left_pane_width",
+  "set_split_view",
   "window_control",
   "copy_account_cookie",
   "open_account_external_browser",
