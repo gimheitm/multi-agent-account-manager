@@ -2223,18 +2223,6 @@ function syncAvatarVideoPlayback(video: HTMLVideoElement): void {
     video.pause();
     return;
   }
-  // 顶部置顶条一排小视频同时解码没必要：只有选中/悬停/键盘聚焦的
-  // 那个播，其余停在首帧（loadeddata 后 is-ready 露出首帧当静态图）。
-  const pinnedItem = video.closest(".wx-pinned-item");
-  if (
-    pinnedItem &&
-    !pinnedItem.classList.contains("active") &&
-    !pinnedItem.matches(":hover") &&
-    document.activeElement !== pinnedItem
-  ) {
-    video.pause();
-    return;
-  }
   if (video.getAttribute("src")) void video.play().catch(() => {});
 }
 
@@ -6495,22 +6483,14 @@ function renderPinnedAccountStrip(state: ManagerSnapshot): string {
       const quota = acc.quotaText ? ` · ${acc.quotaText}` : "";
       const title = `${acc.alias}（${prov?.shortName ?? acc.providerId}）· ${presence.label}${quota}${isSplit ? " · 分屏副窗" : ""}`;
       const avatarUrl = resolveStillAvatarUrl(acc);
-      const stillHtml = avatarUrl
+      const avatarHtml = avatarUrl
         ? `<img src="${escapeHtml(avatarUrl)}" alt="" class="wx-pinned-avatar-img" draggable="false" />`
         : `<span class="wx-pinned-avatar-fallback ${acc.autoAlias ? "pending-identity" : escapeHtml(acc.providerId)}">${escapeHtml(computeAvatarText(acc))}</span>`;
-      // 自定义 MP4 视频头像：静态图/首字母垫底，视频就绪才盖上
-      // （同群聊 avatar-video-wrap 机制，Blob 共用 videoAvatarCache，
-      // 重渲染靠 site=pinned 的稳定键 collect/restore 不从头播）；
-      // 播放克制见 syncAvatarVideoPlayback：选中/悬停/聚焦才播。
-      const hasVideo = isVideoAvatarUrl(acc.customAvatarUrl);
-      const avatarHtml = hasVideo
-        ? `${stillHtml}${renderVideoAvatarElement(acc, "pinned", false)}`
-        : stillHtml;
       return `
         <button class="wx-pinned-item ${active ? "active" : ""} ${isSplit ? "is-split" : ""}"
           data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}"
           title="${escapeHtml(title)}" aria-label="切换到 ${escapeHtml(acc.alias)}" type="button">
-          <span class="wx-pinned-avatar${hasVideo ? " avatar-video-wrap" : ""}">${avatarHtml}</span>
+          <span class="wx-pinned-avatar">${avatarHtml}</span>
           <span class="wx-pinned-dot ${presence.state}" aria-hidden="true"></span>
           ${switching ? `<span class="wx-pinned-spinner" aria-hidden="true"></span>` : ""}
         </button>`;
@@ -11793,18 +11773,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         orderedUuids: ordered,
       });
     });
-  });
-
-  // 置顶条视频头像：悬停/聚焦才播（选中常播），离开停回首帧。
-  document.querySelectorAll<HTMLElement>(".wx-pinned-item").forEach((item) => {
-    const syncPinnedVideo = () => {
-      const video = item.querySelector<HTMLVideoElement>("video.avatar-video");
-      if (video) syncAvatarVideoPlayback(video);
-    };
-    item.addEventListener("pointerenter", syncPinnedVideo);
-    item.addEventListener("pointerleave", syncPinnedVideo);
-    item.addEventListener("focus", syncPinnedVideo);
-    item.addEventListener("blur", syncPinnedVideo);
   });
 
   document.querySelectorAll<HTMLElement>("[data-switch-uuid]").forEach((row) => {

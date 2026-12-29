@@ -7504,25 +7504,6 @@ button.wx-stage-route-pill:hover {
   box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.06);
 }
 
-/* 置顶条 MP4 视频头像：静态图/首字母垫底，视频就绪盖上（同
-   .avatar.avatar-video-wrap 的 is-ready 机制，容器换成置顶头像框）。 */
-.wx-pinned-avatar.avatar-video-wrap {
-  position: relative;
-  flex-shrink: 0;
-}
-
-.wx-pinned-avatar.avatar-video-wrap .avatar-video {
-  position: absolute;
-  inset: 0;
-  border-radius: 7px;
-  background: transparent;
-  opacity: 0;
-}
-
-.wx-pinned-avatar.avatar-video-wrap .avatar-video.is-ready {
-  opacity: 1;
-}
-
 .wx-pinned-avatar-img {
   width: 100%;
   height: 100%;
