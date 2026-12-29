@@ -1320,6 +1320,16 @@ function applyDesktopSidebarWidthDom(leftW: number): void {
   shell.querySelectorAll<HTMLElement>("[data-toggle-desktop-pane='left']").forEach((btn) => {
     btn.classList.toggle("active", desktopLeftPaneLayout.leftVisible);
   });
+  // 置顶条预渲染常驻 DOM，收起逻辑状态一变就同帧显隐，不等下一次
+  // 快照重渲染（旧实现只在 render 时生成，收起后要等后端 settle
+  // 推快照才出现，体感慢一拍）。展开等后端让位期间先留着，滑入
+  // 开始再藏，免得顶栏先空一截。
+  const showPinnedStrip =
+    !desktopLeftPaneLayout.leftVisible ||
+    desktopLeftPaneAnimation?.phase === "expand-pending";
+  document.querySelectorAll<HTMLElement>(".wx-pinned-strip").forEach((strip) => {
+    strip.classList.toggle("is-hidden", !showPinnedStrip);
+  });
   paintDesktopLeftPaneAnimation(shell);
 }
 
@@ -6586,7 +6596,11 @@ function renderNativeDirectStageCard(
 // 点击快捷切号。置顶入口在账号行悬停图钉与详情抽屉，状态存
 // localStorage（同步包不带本机 UI 偏好，双机各自置顶）。
 function renderPinnedAccountStrip(state: ManagerSnapshot): string {
-  if (desktopLeftPaneLayout.leftVisible) return "";
+  // 常驻预渲染，显隐由 applyDesktopSidebarWidthDom 按逻辑状态同帧
+  // 切换 is-hidden；这里只给初始类，防首帧闪现。
+  const hidden =
+    desktopLeftPaneLayout.leftVisible &&
+    desktopLeftPaneAnimation?.phase !== "expand-pending";
   const pinned = [...desktopPinnedIds]
     .filter((id) => id.startsWith("acc:"))
     .map((id) => {
@@ -6624,7 +6638,7 @@ function renderPinnedAccountStrip(state: ManagerSnapshot): string {
         </button>`;
     })
     .join("");
-  return `<div class="wx-pinned-strip" role="group" aria-label="置顶账号快捷切换">${items}</div>`;
+  return `<div class="wx-pinned-strip${hidden ? " is-hidden" : ""}" role="group" aria-label="置顶账号快捷切换">${items}</div>`;
 }
 
 function renderDesktopPaneToggleGroup(state?: ManagerSnapshot): string {
@@ -6833,6 +6847,12 @@ function renderSplitHeaderControl(state: ManagerSnapshot, activeAcc: AccountReco
       !isDormantProviderId(state, a.providerId) &&
       state.providers.some((p) => p.id === a.providerId && p.enabled)
   );
+  // 按平台分组排列（providers 顺序即 Muse/Hark/Today），组内保持
+  // accounts 原有顺序，不再混排。
+  const candidateGroups = state.providers
+    .filter((p) => p.enabled)
+    .map((p) => ({ provider: p, accounts: candidates.filter((a) => a.providerId === p.id) }))
+    .filter((g) => g.accounts.length > 0);
   const picker = splitPickerOpen
     ? `
       <div id="split-picker-backdrop" class="wx-split-picker-backdrop"></div>
@@ -6841,21 +6861,26 @@ function renderSplitHeaderControl(state: ManagerSnapshot, activeAcc: AccountReco
         ${
           candidates.length === 0
             ? `<div class="wx-split-picker-empty">没有可分屏的网页账号</div>`
-            : candidates
-                .map((a) => {
-                  const prov = state.providers.find((p) => p.id === a.providerId);
-                  const presence = resolveAccountPresence(state, a);
-                  const url = resolveStillAvatarUrl(a);
-                  const avatar = url
-                    ? `<img src="${escapeHtml(url)}" alt="" class="wx-pinned-avatar-img" draggable="false" />`
-                    : `<span class="wx-pinned-avatar-fallback ${a.autoAlias ? "pending-identity" : escapeHtml(a.providerId)}">${escapeHtml(computeAvatarText(a))}</span>`;
-                  return `
+            : candidateGroups
+                .map(
+                  (g) => `
+                  <div class="wx-split-picker-group">${escapeHtml(g.provider.shortName)}</div>
+                  ${g.accounts
+                    .map((a) => {
+                      const presence = resolveAccountPresence(state, a);
+                      const url = resolveStillAvatarUrl(a);
+                      const avatar = url
+                        ? `<img src="${escapeHtml(url)}" alt="" class="wx-pinned-avatar-img" draggable="false" />`
+                        : `<span class="wx-pinned-avatar-fallback ${a.autoAlias ? "pending-identity" : escapeHtml(a.providerId)}">${escapeHtml(computeAvatarText(a))}</span>`;
+                      return `
                     <button class="wx-split-picker-item" data-provider-id="${escapeHtml(a.providerId)}" data-split-uuid="${escapeHtml(a.uuid)}" type="button" role="menuitem">
                       <span class="wx-pinned-avatar">${avatar}</span>
                       <span class="wx-split-picker-name">${escapeHtml(a.alias)}</span>
-                      <span class="wx-split-picker-meta">${escapeHtml(prov?.shortName ?? a.providerId)} · ${escapeHtml(presence.label)}${a.quotaText ? ` · ${escapeHtml(a.quotaText)}` : ""}</span>
+                      <span class="wx-split-picker-meta">${escapeHtml(presence.label)}${a.quotaText ? ` · ${escapeHtml(a.quotaText)}` : ""}</span>
                     </button>`;
-                })
+                    })
+                    .join("")}`
+                )
                 .join("")
         }
       </div>`
