@@ -891,7 +891,7 @@ async fn set_split_view(
   ratio: Option<f64>,
   ratio_only: Option<bool>,
   settle: Option<bool>,
-) -> Result<ManagerSnapshot, String> {
+) -> Result<Option<ManagerSnapshot>, String> {
   mgr
     .set_split_view(
       &app,

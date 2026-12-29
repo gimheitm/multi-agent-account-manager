@@ -1027,6 +1027,11 @@ let busy = false;
 let pendingSwitch: { args: Record<string, unknown>; optimisticTarget: AccountKey | null } | null =
   null;
 let snapshotRenderQueued = false;
+// 分屏分隔条拖拽中：snapshot 只收不渲染（重渲染会换掉手柄、把
+// 两侧 hole 的 flex 打回后端旧比例，看起来就是拖动卡顿/回弹），
+// 松手后补渲染一次。
+let splitDividerDragging = false;
+let pendingRenderAfterSplitDrag = false;
 // 群聊进行中状态渲染 120ms 合并（上游 v0.9.16 适配）：只在群聊
 // 有 queued/sending/streaming 成员时节流 snapshot 回推渲染，
 // modal/notice/审批卡/切账号/IME 结束一律立即 flush。
@@ -1034,6 +1039,10 @@ let snapshotCoalesceTimer: number | null = null;
 const SNAPSHOT_COALESCE_MS = 120;
 
 function flushSnapshotRender(): void {
+  if (splitDividerDragging) {
+    pendingRenderAfterSplitDrag = true;
+    return;
+  }
   if (snapshotCoalesceTimer !== null) {
     window.clearTimeout(snapshotCoalesceTimer);
     snapshotCoalesceTimer = null;
@@ -1559,6 +1568,40 @@ function saveDesktopSplitRatio(): void {
   } catch {
     // ignore storage errors
   }
+}
+
+// 分隔条比例推送合并：同一时刻只飞一个 invoke，中间帧只保留最新
+// 比例（旧实现每 rAF 无条件发一个，invoke 排队后 bounds 追着旧
+// 比例跑，松手还要等队列排空）。settle 帧不被后续中间帧吞掉：
+// 队列里 settle 之后的新帧另起一项顺序发送。
+const splitRatioPushQueue: Array<{ ratio: number; settle: boolean }> = [];
+let splitRatioPushInFlight = false;
+function pushSplitRatioToBackend(ratio: number, settle: boolean): void {
+  const last = splitRatioPushQueue[splitRatioPushQueue.length - 1];
+  if (last && !last.settle) {
+    last.ratio = ratio;
+    last.settle = settle;
+  } else {
+    splitRatioPushQueue.push({ ratio, settle });
+  }
+  if (splitRatioPushInFlight) return;
+  splitRatioPushInFlight = true;
+  void (async () => {
+    try {
+      while (splitRatioPushQueue.length > 0) {
+        const next = splitRatioPushQueue.shift()!;
+        await invoke("set_split_view", {
+          providerId: null,
+          uuid: null,
+          ratio: next.ratio,
+          ratioOnly: true,
+          settle: next.settle,
+        }).catch(() => {});
+      }
+    } finally {
+      splitRatioPushInFlight = false;
+    }
+  })();
 }
 
 let desktopDrawerOpen = false;
@@ -2414,8 +2457,36 @@ function computeAvatarText(acc: AccountRecord): string {
   return first ? first.toUpperCase() : "#";
 }
 
-// 自定义头像压图：读成 data URL 后用 canvas 缩到最长边 256px、JPEG 0.85，
-// 逐档降质/缩小直到 ≤50KB（配置 JSON 里只存压过的小图）；失败抛错由调用方展示。
+// 自定义头像压图：canvas 缩到最长边 256px、JPEG 0.85，逐档降质/
+// 缩小直到 ≤50KB（配置 JSON 里只存压过的小图）；图片与视频首帧共用。
+function encodeAvatarSourceToDataUrl(
+  source: CanvasImageSource,
+  sourceWidth: number,
+  sourceHeight: number
+): string {
+  const encode = (maxSide: number, quality: number): string => {
+    const scale = Math.min(1, maxSide / Math.max(sourceWidth, sourceHeight));
+    const w = Math.max(1, Math.round(sourceWidth * scale));
+    const h = Math.max(1, Math.round(sourceHeight * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("无法处理图片");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(source, 0, 0, w, h);
+    return canvas.toDataURL("image/jpeg", quality);
+  };
+  for (const maxSide of [256, 192, 128]) {
+    for (const quality of [0.85, 0.7, 0.55, 0.4]) {
+      const out = encode(maxSide, quality);
+      if (out.length <= 50_000) return out;
+    }
+  }
+  return encode(128, 0.4);
+}
+
 async function downscaleAvatarImageToDataUrl(file: File): Promise<string> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -2430,27 +2501,53 @@ async function downscaleAvatarImageToDataUrl(file: File): Promise<string> {
     image.onerror = () => reject(new Error("图片无法解码"));
     image.src = dataUrl;
   });
-  const encode = (maxSide: number, quality: number): string => {
-    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
-    const w = Math.max(1, Math.round(img.naturalWidth * scale));
-    const h = Math.max(1, Math.round(img.naturalHeight * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("无法处理图片");
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0, w, h);
-    return canvas.toDataURL("image/jpeg", quality);
-  };
-  for (const maxSide of [256, 192, 128]) {
-    for (const quality of [0.85, 0.7, 0.55, 0.4]) {
-      const out = encode(maxSide, quality);
-      if (out.length <= 50_000) return out;
+  return encodeAvatarSourceToDataUrl(img, img.naturalWidth, img.naturalHeight);
+}
+
+// 静态头像传视频：本地解码取首帧截成静态图，走同一套压图落盘。
+// 只在本机处理，视频本体不保存、不进同步包。
+async function extractVideoFirstFrameToDataUrl(file: File): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(
+        () => reject(new Error("视频解码超时，取不到首帧，请换一个可正常播放的 MP4 / WebM 文件")),
+        15_000
+      );
+      const done = (fn: () => void) => () => {
+        window.clearTimeout(timer);
+        fn();
+      };
+      video.onerror = done(() =>
+        reject(new Error("视频无法解码，取不到首帧，请换一个可正常播放的 MP4 / WebM 文件"))
+      );
+      video.onloadedmetadata = () => {
+        if (!(video.videoWidth > 0 && video.videoHeight > 0)) {
+          done(() => reject(new Error("视频没有可用的画面轨道，取不到首帧")))();
+          return;
+        }
+        // seek 到开头确保首帧已解码呈现，再截帧（个别文件 loadeddata
+        // 时画布还是黑的）。
+        video.onseeked = done(resolve);
+        try {
+          video.currentTime = 0;
+        } catch {
+          done(resolve)();
+        }
+      };
+      video.src = objectUrl;
+    });
+    if (!(video.videoWidth > 0 && video.videoHeight > 0)) {
+      throw new Error("视频没有可用的画面轨道，取不到首帧");
     }
+    return encodeAvatarSourceToDataUrl(video, video.videoWidth, video.videoHeight);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
   }
-  return encode(128, 0.4);
 }
 
 async function readMp4AvatarToDataUrl(file: File): Promise<string> {
@@ -4244,11 +4341,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 : `<div class="avatar ${escapeHtml(currentAcc?.providerId ?? "muse")} avatar-upload-preview">${escapeHtml(currentAcc ? computeAvatarText(currentAcc) : "#")}</div>`}
               <div class="avatar-upload-actions">
                 <button id="modal-still-avatar-upload-btn" class="btn" type="button" ${saving || stillAvatarBusy ? "disabled" : ""}>${stillAvatarBusy ? "处理中..." : "上传静态头像"}</button>
-                <input id="modal-still-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+                <input id="modal-still-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v" hidden />
                 ${hasStillAvatar ? `<button id="modal-still-avatar-reset-btn" class="btn" type="button" ${saving || stillAvatarBusy ? "disabled" : ""}>清除静态头像</button>` : ""}
               </div>
             </div>
-            <div class="modal-hint">左栏用上面的动态头像，置顶条等位置用这张静态图；不传则回退平台头像。图片压到 256px 以内，随 WebDAV 同步（加密）到另一台。</div>
+            <div class="modal-hint">左栏用上面的动态头像，置顶条等位置用这张静态图；不传则回退平台头像。可传图片，或传视频自动取首帧当静态图（视频本体不保存）。压到 256px 以内，随 WebDAV 同步（加密）到另一台。</div>
             ` : ""}
           ` : ""}
           ${supportsProxy ? `
@@ -8773,7 +8870,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ev.preventDefault();
       desktopSplitRatio = 0.5;
       saveDesktopSplitRatio();
-      void invoke("set_split_view", { providerId: null, uuid: null, ratio: 0.5, ratioOnly: true, settle: true }).catch(() => {});
+      pushSplitRatioToBackend(0.5, true);
       rerenderPreservingScroll();
     });
     splitDivider.addEventListener("pointerdown", (ev) => {
@@ -8782,25 +8879,37 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!stageSplit) return;
       ev.preventDefault();
       ev.stopPropagation();
+      // 几何在按下时量一次并缓存：pointermove 里逐帧 querySelector +
+      // getBoundingClientRect 会强制同步布局，是拖动卡顿的一部分。
+      const rect = stageSplit.getBoundingClientRect();
+      const drawerW = stageSplit.querySelector(".wx-detail-drawer")?.getBoundingClientRect().width ?? 0;
+      const usable = rect.width - drawerW - 8;
+      if (usable <= 0) return;
+      const leftHole = stageSplit.querySelector<HTMLElement>(".wx-split-hole-left");
+      const rightHole = stageSplit.querySelector<HTMLElement>(".wx-split-hole-right");
       splitDivider.setPointerCapture(ev.pointerId);
       splitDivider.classList.add("dragging");
       document.body.classList.add("wx-col-resizing");
+      splitDividerDragging = true;
       let rafPending = false;
+      let lastGrow = -1;
+      let lastPushedRatio = desktopSplitRatio;
       const applyRatio = (clientX: number) => {
-        const rect = stageSplit.getBoundingClientRect();
-        const drawerW = stageSplit.querySelector(".wx-detail-drawer")?.getBoundingClientRect().width ?? 0;
-        const usable = rect.width - drawerW - 8;
-        if (usable <= 0) return;
         desktopSplitRatio = Math.max(0.2, Math.min(0.8, (clientX - rect.left) / usable));
-        const leftHole = stageSplit.querySelector<HTMLElement>(".wx-split-hole-left");
-        const rightHole = stageSplit.querySelector<HTMLElement>(".wx-split-hole-right");
-        if (leftHole) leftHole.style.flex = `${Math.round(desktopSplitRatio * 1000)} 1 0`;
-        if (rightHole) rightHole.style.flex = `${1000 - Math.round(desktopSplitRatio * 1000)} 1 0`;
-        if (!rafPending) {
+        const grow = Math.round(desktopSplitRatio * 1000);
+        if (grow !== lastGrow) {
+          lastGrow = grow;
+          if (leftHole) leftHole.style.flex = `${grow} 1 0`;
+          if (rightHole) rightHole.style.flex = `${1000 - grow} 1 0`;
+        }
+        // 后端 bounds 按帧推（rAF 合并 + 在飞合并只留最新），
+        // 位移不足半像素不值得让两个 WebView2 重排一次。
+        if (!rafPending && Math.abs(desktopSplitRatio - lastPushedRatio) * usable >= 0.5) {
           rafPending = true;
           requestAnimationFrame(() => {
             rafPending = false;
-            void invoke("set_split_view", { providerId: null, uuid: null, ratio: desktopSplitRatio, ratioOnly: true, settle: false }).catch(() => {});
+            lastPushedRatio = desktopSplitRatio;
+            pushSplitRatioToBackend(desktopSplitRatio, false);
           });
         }
       };
@@ -8816,8 +8925,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         splitDivider.removeEventListener("pointerup", handleUp);
         splitDivider.removeEventListener("pointercancel", handleUp);
         splitDivider.removeEventListener("lostpointercapture", handleUp);
+        splitDividerDragging = false;
         saveDesktopSplitRatio();
-        void invoke("set_split_view", { providerId: null, uuid: null, ratio: desktopSplitRatio, ratioOnly: true, settle: true }).catch(() => {});
+        pushSplitRatioToBackend(desktopSplitRatio, true);
+        if (pendingRenderAfterSplitDrag) {
+          pendingRenderAfterSplitDrag = false;
+          rerenderPreservingScroll();
+        }
       };
       splitDivider.addEventListener("pointermove", handleMove);
       splitDivider.addEventListener("pointerup", handleUp);
@@ -12046,13 +12160,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       const resolvedMime = await resolveFileMime(file);
-      if (!["image/png", "image/jpeg", "image/webp"].includes(resolvedMime)) {
-        currentModal.error = "静态头像仅支持 PNG / JPG / WebP 图片";
+      const isImage = ["image/png", "image/jpeg", "image/webp"].includes(resolvedMime);
+      const isVideo = resolvedMime.startsWith("video/");
+      if (!isImage && !isVideo) {
+        currentModal.error = "静态头像仅支持 PNG / JPG / WebP 图片，或 MP4 / WebM 视频（自动取首帧）";
         render();
         return;
       }
-      if (file.size > 10 * 1024 * 1024) {
+      if (isImage && file.size > 10 * 1024 * 1024) {
         currentModal.error = "图片太大了（超过 10MB）";
+        render();
+        return;
+      }
+      if (isVideo && file.size > 50 * 1024 * 1024) {
+        currentModal.error = "视频太大了（超过 50MB），取首帧请换个小一点的文件";
         render();
         return;
       }
@@ -12060,7 +12181,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       currentModal.error = undefined;
       render();
       try {
-        const dataUrl = await downscaleAvatarImageToDataUrl(file);
+        const dataUrl = isVideo
+          ? await extractVideoFirstFrameToDataUrl(file)
+          : await downscaleAvatarImageToDataUrl(file);
         if (modal === currentModal) {
           currentModal.customStillAvatarDraft = dataUrl;
         }
@@ -13630,7 +13753,7 @@ async function bootstrap(): Promise<void> {
   render();
   void syncDesktopLeftPaneWidthToBackend(true);
   if (!isMobilePlatform(snapshot.platform)) {
-    void invoke("set_split_view", { providerId: null, uuid: null, ratio: desktopSplitRatio, ratioOnly: true, settle: true }).catch(() => {});
+    pushSplitRatioToBackend(desktopSplitRatio, true);
   }
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
   window.addEventListener("resize", () => {

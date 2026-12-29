@@ -16151,11 +16151,16 @@ impl SessionManager {
     ratio: Option<f64>,
     ratio_only: bool,
     settle: bool,
-  ) -> Result<ManagerSnapshot, String> {
+  ) -> Result<Option<ManagerSnapshot>, String> {
     #[cfg(not(desktop))]
     {
-      let _ = (app, raw_provider, raw_uuid, ratio, ratio_only, settle);
-      return Ok(self.get_snapshot().await);
+      let _ = (app, raw_provider, raw_uuid, ratio, settle);
+      // ratio_only 是拖拽中间帧：不回 snapshot，前端也不用。
+      return Ok(if ratio_only {
+        None
+      } else {
+        Some(self.get_snapshot().await)
+      });
     }
     #[cfg(desktop)]
     {
@@ -16214,6 +16219,12 @@ impl SessionManager {
         locked.drag_frozen = want_frozen;
         Self::apply_desktop_layout_locked_inner(app, &locked, !settle && !flipped);
       }
+      // ratio_only（分隔条拖拽中间帧/松手/启动推比例）：bounds 落完
+      // 直接返回。旧实现每帧 get_snapshot 全量构建+序列化整份
+      // ManagerSnapshot 再被前端丢弃，是拖动卡顿的主因。
+      if ratio_only {
+        return Ok(None);
+      }
       if let Some(acc) = account_to_start {
         let key = AccountKey {
           provider_id: acc.provider_id.clone(),
@@ -16250,7 +16261,7 @@ impl SessionManager {
         let locked = self.inner.lock().await;
         Self::apply_desktop_layout_locked(app, &locked);
       }
-      Ok(self.get_snapshot().await)
+      Ok(Some(self.get_snapshot().await))
     }
   }
 
