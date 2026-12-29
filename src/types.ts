@@ -199,6 +199,8 @@ export interface AccountRecord {
   timezone: string | null;
   avatarUrl: string | null;
   customAvatarUrl: string | null;
+  // 双头像静态图（置顶条等静态场景）；旧快照可能缺失
+  customStillAvatarUrl?: string | null;
   quotaText: string | null;
   quotaPercent: number | null;
   quotaDetail: QuotaDetail | null;

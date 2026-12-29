@@ -8715,6 +8715,8 @@ impl SessionManager {
         timezone,
         avatar_url: None,
         custom_avatar_url: None,
+      custom_still_avatar_url: None,
+      custom_still_avatar_updated_at_ms: 0,
         quota_text: None,
         quota_percent: None,
         quota_detail: None,
@@ -8853,6 +8855,7 @@ impl SessionManager {
     raw_proxy_url: Option<&str>,
     raw_timezone: Option<&str>,
     raw_custom_avatar_url: Option<&str>,
+    raw_custom_still_avatar_url: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -8860,6 +8863,7 @@ impl SessionManager {
     if alias.is_empty()
       && raw_timezone.is_none()
       && raw_custom_avatar_url.is_none()
+      && raw_custom_still_avatar_url.is_none()
       && (raw_proxy_url.is_none() || !platform::SUPPORTS_ACCOUNT_PROXY)
     {
       return Err("账号别名不能为空".to_string());
@@ -8913,6 +8917,21 @@ impl SessionManager {
         return Err("MP4 动态头像仅支持 Muse 账号，且大小不能超过 3MB".to_string());
       } else {
         return Err("自定义头像无效（图片不超过 80KB；Muse 的 MP4 动态头像不超过 3MB）".to_string());
+      }
+    }
+    // 双头像静态图：None = 不动，空串 = 清除，图片 data URL ≤80KB；
+    // 变更打 LWW 时间戳，同步合并靠它传播（含清除）。
+    if let Some(still) = raw_custom_still_avatar_url {
+      let next = if still.is_empty() {
+        None
+      } else if still.starts_with("data:image/") && still.len() <= 80_000 {
+        Some(still.to_string())
+      } else {
+        return Err("静态头像无效（图片不超过 80KB）".to_string());
+      };
+      if next != updated.custom_still_avatar_url {
+        updated.custom_still_avatar_url = next;
+        updated.custom_still_avatar_updated_at_ms = now_ms();
       }
     }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url;
@@ -14312,6 +14331,12 @@ impl SessionManager {
         {
           incoming.custom_avatar_url = None;
         }
+        // 静态头像只认图片 data URL，包里混入的外链/超限值不落盘。
+        if incoming.custom_still_avatar_url.as_deref().is_some_and(|s| {
+          !(s.starts_with("data:image/") && s.len() <= 80_000)
+        }) {
+          incoming.custom_still_avatar_url = None;
+        }
         if locked.store.accounts.iter().any(|existing| {
           existing.uuid == norm_uuid && existing.provider_id != incoming.provider_id
         }) {
@@ -14495,6 +14520,20 @@ impl SessionManager {
               || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms)
           {
             existing.avatar_url = incoming.avatar_url;
+          }
+          // 双头像静态图 LWW：新戳覆盖（含清除传播）；无戳旧包
+          // 只在本地为空时补入，不盖本地已有图。
+          if incoming.custom_still_avatar_updated_at_ms
+            > existing.custom_still_avatar_updated_at_ms
+            || (incoming.custom_still_avatar_updated_at_ms == 0
+              && existing.custom_still_avatar_url.is_none()
+              && incoming.custom_still_avatar_url.is_some())
+          {
+            existing.custom_still_avatar_url = incoming.custom_still_avatar_url.clone();
+            if incoming.custom_still_avatar_updated_at_ms > 0 {
+              existing.custom_still_avatar_updated_at_ms =
+                incoming.custom_still_avatar_updated_at_ms;
+            }
           }
           if incoming.lightweight_chat || existing.provider_id.is_dormant() {
             existing.lightweight_chat = true;
@@ -27524,6 +27563,8 @@ mod tests {
       timezone: None,
       avatar_url: None,
       custom_avatar_url: None,
+        custom_still_avatar_url: None,
+        custom_still_avatar_updated_at_ms: 0,
       quota_text: None,
       quota_percent: None,
       quota_detail: None,

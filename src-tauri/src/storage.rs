@@ -737,6 +737,13 @@ pub struct AccountRecord {
   // 永远不碰这个字段，所以自定义头像不会被同步覆盖。
   #[serde(default)]
   pub custom_avatar_url: Option<String>,
+  // 双头像：静态自定义头像（置顶条等静态场景用），与左栏动态
+  // 头像分开存；图片 data URL，随同步包走（MP4 不进包）。
+  #[serde(default)]
+  pub custom_still_avatar_url: Option<String>,
+  /// 静态头像 LWW 时间戳：同步合并新戳覆盖，清除也靠它传播。
+  #[serde(default)]
+  pub custom_still_avatar_updated_at_ms: u64,
   #[serde(default)]
   pub quota_text: Option<String>,
   #[serde(default)]
@@ -1527,6 +1534,17 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
               && s.starts_with("data:video/mp4;base64,")
               && s.len() <= 4_194_400)
         });
+      let custom_still_avatar_url = item_obj
+        .get("customStillAvatarUrl")
+        .or_else(|| item_obj.get("custom_still_avatar_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| s.starts_with("data:image/") && s.len() <= 80_000);
+      let custom_still_avatar_updated_at_ms = item_obj
+        .get("customStillAvatarUpdatedAtMs")
+        .or_else(|| item_obj.get("custom_still_avatar_updated_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
       let auth_state = item_obj
         .get("authState")
         .or_else(|| item_obj.get("auth_state"))
@@ -1727,6 +1745,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         "avatar_url",
         "customAvatarUrl",
         "custom_avatar_url",
+        "customStillAvatarUrl",
+        "custom_still_avatar_url",
+        "customStillAvatarUpdatedAtMs",
+        "custom_still_avatar_updated_at_ms",
         "quotaText",
         "quota_text",
         "quotaPercent",
@@ -1775,6 +1797,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         timezone,
         avatar_url,
         custom_avatar_url,
+        custom_still_avatar_url,
+        custom_still_avatar_updated_at_ms,
         quota_text,
         quota_percent,
         quota_detail,
@@ -2966,6 +2990,44 @@ mod tests {
     let (store, _) = migrate_from_value(raw).expect("migrate custom avatar should succeed");
     assert_eq!(store.accounts[0].custom_avatar_url.as_deref(), Some(mp4));
     assert_eq!(store.accounts[1].custom_avatar_url, None);
+    // 旧数据无静态头像字段：默认空、不崩
+    assert_eq!(store.accounts[0].custom_still_avatar_url, None);
+    assert_eq!(store.accounts[0].custom_still_avatar_updated_at_ms, 0);
+  }
+
+  #[test]
+  fn migrate_custom_still_avatar_survives_reload() {
+    let still = "data:image/jpeg;base64,AAAA";
+    let raw = json!({
+      "version": 2,
+      "accounts": [
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000007",
+          "alias": "muse_still",
+          "customStillAvatarUrl": still,
+          "customStillAvatarUpdatedAtMs": 12345
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000008",
+          "alias": "muse_still_bad",
+          "customStillAvatarUrl": "https://example.com/a.png"
+        }
+      ]
+    });
+    let (store, _) = migrate_from_value(raw).expect("migrate still avatar should succeed");
+    assert_eq!(
+      store.accounts[0].custom_still_avatar_url.as_deref(),
+      Some(still)
+    );
+    assert_eq!(store.accounts[0].custom_still_avatar_updated_at_ms, 12345);
+    // 外链不认，只收图片 data URL
+    assert_eq!(store.accounts[1].custom_still_avatar_url, None);
+    // 序列化回 camelCase 且不进 preserved_extra 重复
+    let value = serde_json::to_value(&store.accounts[0]).unwrap();
+    assert_eq!(value["customStillAvatarUrl"], still);
+    assert_eq!(value["customStillAvatarUpdatedAtMs"], 12345);
   }
 
   #[test]

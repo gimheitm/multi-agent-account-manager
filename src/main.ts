@@ -61,6 +61,9 @@ type AccountDraft = {
   // 自定义头像草稿（仅账号设置弹窗）：undefined = 未动，"" = 恢复默认，data URL = 新头像
   customAvatarDraft?: string | null;
   customAvatarBusy?: boolean;
+  // 双头像静态图草稿：同上语义（undefined 未动 / "" 清除 / data URL 新图）
+  customStillAvatarDraft?: string | null;
+  customStillAvatarBusy?: boolean;
 };
 
 const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
@@ -2153,8 +2156,12 @@ function isVideoAvatarUrl(url: string | null | undefined): boolean {
   );
 }
 
+// 静态场景（置顶条等）优先级：单独上传的静态图 > 旧的静态自定义
+// 头像（Hark/Today 单头像）> 平台同步头像 > 无（首字母）。
+// 自定义是 MP4 时不拿平台图冒充自定义静态图——没传静态图就只是回退。
 function resolveStillAvatarUrl(acc: AccountRecord | undefined): string | null {
   if (!acc) return null;
+  if (acc.customStillAvatarUrl) return acc.customStillAvatarUrl;
   if (acc.customAvatarUrl && !isVideoAvatarUrl(acc.customAvatarUrl)) {
     return acc.customAvatarUrl;
   }
@@ -4197,13 +4204,23 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         : currentAcc?.customAvatarUrl || currentAcc?.avatarUrl || null;
     const hasCustomAvatar = Boolean(pendingCustomAvatar);
     const avatarBusy = Boolean(modal.customAvatarBusy);
+    const pendingStillAvatar =
+      modal.customStillAvatarDraft !== undefined
+        ? modal.customStillAvatarDraft
+        : currentAcc?.customStillAvatarUrl;
+    const stillPreviewUrl =
+      modal.customStillAvatarDraft !== undefined
+        ? modal.customStillAvatarDraft || currentAcc?.avatarUrl || null
+        : currentAcc?.customStillAvatarUrl || currentAcc?.avatarUrl || null;
+    const hasStillAvatar = Boolean(pendingStillAvatar);
+    const stillAvatarBusy = Boolean(modal.customStillAvatarBusy);
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${title}</div>
           <input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="备注名称" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />
           ${!creating && (currentAcc?.providerId === "muse" || currentAcc?.providerId === "hark" || currentAcc?.providerId === "today") ? `
-            <label class="modal-desc">账号头像（${currentAcc?.providerId === "muse" ? "Muse 可上传图片或 MP4 动态头像" : "Hark / Today 账号可自定义"}）</label>
+            <label class="modal-desc">${currentAcc?.providerId === "muse" ? "主头像（左栏账号列表；可上传图片或 MP4 动态头像）" : "账号头像（Hark / Today 账号可自定义）"}</label>
             <div class="avatar-upload-row">
               ${previewAvatarUrl && currentAcc && isVideoAvatarUrl(previewAvatarUrl)
                 ? (previewAvatarUrl.startsWith("data:video/mp4;base64,")
@@ -4218,7 +4235,21 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ${hasCustomAvatar ? `<button id="modal-avatar-reset-btn" class="btn" type="button" ${saving || avatarBusy ? "disabled" : ""}>恢复默认</button>` : ""}
               </div>
             </div>
-            <div class="modal-hint">${currentAcc?.providerId === "muse" ? "图片会压到 256px 以内；MP4 动态头像不超过 3MB。都只存在本机，不会上传到服务器，也不会进入同步包；恢复默认后用回 Muse 平台头像或首字母。" : "图片会先压到 256px 以内再保存，只存在本机配置里，不会上传到任何服务器；恢复默认后用回平台头像或首字母。"}</div>
+            <div class="modal-hint">${currentAcc?.providerId === "muse" ? "图片会压到 256px 以内；MP4 动态头像不超过 3MB 且只存本机、不进同步包。恢复默认后用回 Muse 平台头像或首字母。" : "图片会先压到 256px 以内再保存，只存在本机配置里，不会上传到任何服务器；恢复默认后用回平台头像或首字母。"}</div>
+            ${currentAcc?.providerId === "muse" ? `
+            <label class="modal-desc">静态头像（顶部置顶条等静态位置，单独上传）</label>
+            <div class="avatar-upload-row">
+              ${stillPreviewUrl
+                ? `<div class="avatar has-photo avatar-upload-preview"><img src="${escapeHtml(stillPreviewUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
+                : `<div class="avatar ${escapeHtml(currentAcc?.providerId ?? "muse")} avatar-upload-preview">${escapeHtml(currentAcc ? computeAvatarText(currentAcc) : "#")}</div>`}
+              <div class="avatar-upload-actions">
+                <button id="modal-still-avatar-upload-btn" class="btn" type="button" ${saving || stillAvatarBusy ? "disabled" : ""}>${stillAvatarBusy ? "处理中..." : "上传静态头像"}</button>
+                <input id="modal-still-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+                ${hasStillAvatar ? `<button id="modal-still-avatar-reset-btn" class="btn" type="button" ${saving || stillAvatarBusy ? "disabled" : ""}>清除静态头像</button>` : ""}
+              </div>
+            </div>
+            <div class="modal-hint">左栏用上面的动态头像，置顶条等位置用这张静态图；不传则回退平台头像。图片压到 256px 以内，随 WebDAV 同步（加密）到另一台。</div>
+            ` : ""}
           ` : ""}
           ${supportsProxy ? `
             <label class="modal-desc" for="modal-proxy-input">独立代理（HTTP / SOCKS5，留空使用系统网络）</label>
@@ -11998,6 +12029,60 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
   });
 
+  document.querySelector("#modal-still-avatar-upload-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "rename" || modal.saving || modal.customStillAvatarBusy) return;
+    document.querySelector<HTMLInputElement>("#modal-still-avatar-file-input")?.click();
+  });
+
+  document
+    .querySelector<HTMLInputElement>("#modal-still-avatar-file-input")
+    ?.addEventListener("change", async (ev) => {
+      const input = ev.currentTarget as HTMLInputElement;
+      const file = input.files?.[0];
+      input.value = "";
+      if (!file) return;
+      const currentModal = modal;
+      if (currentModal.kind !== "rename" || currentModal.saving || currentModal.customStillAvatarBusy) {
+        return;
+      }
+      const resolvedMime = await resolveFileMime(file);
+      if (!["image/png", "image/jpeg", "image/webp"].includes(resolvedMime)) {
+        currentModal.error = "静态头像仅支持 PNG / JPG / WebP 图片";
+        render();
+        return;
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        currentModal.error = "图片太大了（超过 10MB）";
+        render();
+        return;
+      }
+      currentModal.customStillAvatarBusy = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        const dataUrl = await downscaleAvatarImageToDataUrl(file);
+        if (modal === currentModal) {
+          currentModal.customStillAvatarDraft = dataUrl;
+        }
+      } catch (err) {
+        if (modal === currentModal) {
+          currentModal.error = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        if (modal === currentModal) {
+          currentModal.customStillAvatarBusy = false;
+          render();
+        }
+      }
+    });
+
+  document.querySelector("#modal-still-avatar-reset-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "rename" || modal.saving || modal.customStillAvatarBusy) return;
+    modal.customStillAvatarDraft = "";
+    modal.error = undefined;
+    render();
+  });
+
   document.querySelector("#modal-clear-data-btn")?.addEventListener("click", async () => {
     const currentModal = modal;
     if (currentModal.kind !== "rename" || currentModal.saving) return;
@@ -12937,6 +13022,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             timezone,
             // undefined = 未动（不传），"" = 恢复默认，data URL = 新头像
             customAvatarUrl: currentModal.customAvatarDraft ?? undefined,
+            customStillAvatarUrl: currentModal.customStillAvatarDraft ?? undefined,
           });
         if (
           saved &&
@@ -13245,6 +13331,7 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
       a.authState,
       a.avatarUrl,
       a.customAvatarUrl,
+      a.customStillAvatarUrl ? `${a.customStillAvatarUrl.length}:${a.customStillAvatarUrl.slice(-16)}` : null,
       a.cookieExpiresAtMs,
       a.cookieSessionOnly,
     ]),

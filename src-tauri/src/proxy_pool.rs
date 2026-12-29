@@ -1729,6 +1729,8 @@ mod tests {
       timezone: None,
       avatar_url: None,
       custom_avatar_url: None,
+        custom_still_avatar_url: None,
+        custom_still_avatar_updated_at_ms: 0,
       quota_text: None,
       quota_percent: None,
       quota_detail: None,
