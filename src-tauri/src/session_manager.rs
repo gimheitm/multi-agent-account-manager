@@ -1816,7 +1816,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       if (!window.__maamAutoApproveWatcher) {
         window.__maamAutoApproveWatcher = true;
         const DANGER_RE = /删除|移除|注销|清空|退出登录|退出账户|确认退出|支付|付款|购买|订阅|充值|转账|密码|更改邮箱|停用|封禁|delete|remove|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|password|deactivate|reset account/i;
-        const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,24}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
+        const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|允许.{0,24}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|(?:assistant|Muse|hark|agent)\s+(?:wants|would like|asks?)\s+to|needs approval|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
         const SINGLE_APPROVE_BTN_RE = /^(?:允许(?!.*(?:始终|总是))[^，。！？]{0,10}|本次允许|仅允许一次|批准(?!.*(?:始终|总是))[^，。！？]{0,10}|同意(?:并继续)?|确认授权|确认允许|继续执行|allow(?!\s+always)(?:\s+(?:once|this\s+time|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
         const APPROVE_BTN_RE = /^(?:(?:允许|本次允许|仅允许一次|始终允许|总是允许|批准|始终批准)[^，。！？]{0,18}|同意(?:并继续)?|确认授权|确认允许|继续执行|(?:allow|always\s+allow|approve|always\s+approve|authorize|grant)(?:\s+[\w\s'-]{1,28})?)$/i;
         const REJECT_BTN_RE = /^(?:(?:拒绝|不允许|不批准)[^，。！？]{0,12}|取消|暂不|以后再说|(?:deny|decline|reject|don't allow|do not allow)(?:\s+[\w\s'-]{1,20})?|cancel|block|never|not now)$/i;
@@ -1830,7 +1830,10 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         // 空状态面板（暂无待审批之类）不是审批卡，容器直接跳过。
         const EMPTY_PANEL_RE = /暂无|没有(?:任何)?待|无待(?:审批|处理|授权)|no\s+(?:pending|new|outstanding)\b|nothing\s+(?:to\s+)?(?:approve|review|here)|empty\s+(?:panel|state)/i;
         const DIALOG_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog';
-        const EMBEDDED_CARD_SEL = '[class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
+        // consent 不进豁免/内嵌卡选择器：cookie 横幅类名普遍带 consent，
+        // 放进来等于横幅给自己发通行证（#107 尾巴）。
+        const EMBEDDED_CARD_SEL = '[class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
+        const COOKIE_BANNER_SEL = '[class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i], [class*="gdpr" i], [id*="gdpr" i]';
         const MODAL_BOX_SEL = DIALOG_SEL + ', ' + EMBEDDED_CARD_SEL;
         const clickedAt = new WeakMap();
         // 上游 v0.9.5 去重轮换（适配 hybrid 单目标+single 优先语义，
@@ -1861,10 +1864,13 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           if (role === 'tab' || role === 'switch' || role.startsWith('menuitem')) return false;
           if (b.hasAttribute('aria-pressed') || b.hasAttribute('aria-selected')) return false;
           if (b.closest && b.closest('nav, aside, header, [role="tablist"]')) return false;
-          // 上游 v0.9.16：cookie/consent 横幅与消息正文(markdown)
-          // 里的按钮不是审批决定，排除防误点。真审批卡在 dialog/
-          // approval 类容器里，不受影响。
-          if (b.closest && b.closest('[class*="cookie" i], [id*="cookie" i], [class*="consent-banner" i], [class*="gdpr" i], [class*="markdown" i], [class*="message-body" i], [class*="msg-content" i]')) {
+          // cookie/consent/gdpr 横幅里的按钮不是审批决定，无条件排除：
+          // role=dialog 的横幅、类名带 consent 的横幅都不许自豁免，
+          // 容器/祖先只要落在横幅内就不点。消息正文(markdown)里的
+          // 按钮同样排除，除非它真身处 dialog/approval 容器内（该
+          // 容器若在横幅内，已被上一条挡掉）。真审批卡不受影响。
+          if (b.closest && b.closest(COOKIE_BANNER_SEL)) return false;
+          if (b.closest && b.closest('[class*="markdown" i], [class*="message-body" i], [class*="msg-content" i]')) {
             if (!b.closest(DIALOG_SEL + ', ' + EMBEDDED_CARD_SEL)) return false;
           }
           return true;
@@ -3379,8 +3385,9 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
         const hit = window.__maamFindAuthPrompt();
         if (hit) return hit;
       }
-      const containers = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="authorize" i], [class*="consent" i]');
+      const containers = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="authorize" i]');
       for (const box of containers) {
+        if (box.closest && box.closest('[class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i], [class*="gdpr" i], [id*="gdpr" i]')) continue;
         if (!isVisibleEl(box, 120, 60)) continue;
         const txt = (box.innerText || '').trim();
         if (!/授权|允许|始终允许|批准|请求访问|权限|approve|authorize|permission/i.test(txt)) continue;
@@ -3959,9 +3966,9 @@ fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
         const hit = window.__maamFindAuthPrompt();
         if (hit) return hit;
       }
-      const containers = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="authorize" i], [class*="consent" i]');
+      const containers = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="authorize" i]');
       for (const box of containers) {
-        if (box.closest && box.closest('nav, aside')) continue;
+        if (box.closest && box.closest('nav, aside, [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i], [class*="gdpr" i], [id*="gdpr" i]')) continue;
         if (!isVisibleEl(box, 120, 60)) continue;
         const txt = (box.innerText || '').trim();
         if (!/授权|允许|始终允许|批准|请求访问|权限|approve|authorize|permission/i.test(txt)) continue;
@@ -7291,6 +7298,7 @@ impl SessionManager {
       #[cfg(desktop)]
       if locked.active_slot.as_ref().is_none_or(|slot| slot.account_key != key) {
         locked.prewarm_failed.remove(&key);
+        Self::clear_split_if_secondary_closed(locked, &key);
         if let Some(entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, entry);
         }
@@ -7905,6 +7913,18 @@ impl SessionManager {
     if let Some(wv) = app.get_webview(&entry.webview_label) {
       let _ = wv.hide();
       let _ = wv.close();
+    }
+  }
+
+  /// 副账号 warm page 被关掉（reload/清数据/改代理时区/开轻量/
+  /// 同步换节点等）时清分屏状态：不重建——关页多是用户显式动作或
+  /// 登录态已变，自动重建会把刚关的页又拉起来；清掉后顶栏 chip 与
+  /// 挂载洞随 snapshot 一起消失，主窗回全宽，想分屏重新选即可。
+  /// 立即重建同 key 的路径（切号冷建/open_desktop_session）不调用。
+  #[cfg(desktop)]
+  fn clear_split_if_secondary_closed(locked: &mut InnerState, key: &AccountKey) {
+    if locked.split_account.as_ref() == Some(key) {
+      locked.split_account = None;
     }
   }
 
@@ -8934,6 +8954,7 @@ impl SessionManager {
       let native_stage = Self::uses_native_direct_stage(&locked.store.accounts[index]);
       let was_active = locked.active_slot.as_ref().is_some_and(|slot| slot.account_key == key);
       locked.prewarm_failed.remove(&key);
+      Self::clear_split_if_secondary_closed(&mut locked, &key);
       if let Some(entry) = locked.warm_pool.remove(&key) {
         Self::close_warm_entry(app, entry);
       }
@@ -9269,6 +9290,7 @@ impl SessionManager {
       for key in unbound_keys {
         locked.prewarm_failed.remove(&key);
         if locked.active_slot.as_ref().is_none_or(|slot| slot.account_key != key) {
+          Self::clear_split_if_secondary_closed(&mut locked, &key);
           if let Some(entry) = locked.warm_pool.remove(&key) {
             Self::close_warm_entry(app, entry);
           }
@@ -9341,6 +9363,7 @@ impl SessionManager {
     #[cfg(desktop)]
     for key in affected {
       locked.prewarm_failed.remove(&key);
+      Self::clear_split_if_secondary_closed(&mut locked, &key);
       if let Some(entry) = locked.warm_pool.remove(&key) {
         Self::close_warm_entry(app, entry);
       }
@@ -9794,6 +9817,7 @@ impl SessionManager {
           let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
         }
+        Self::clear_split_if_secondary_closed(&mut locked, &key);
         if let Some(entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, entry);
         }
@@ -10593,6 +10617,7 @@ impl SessionManager {
       {
         locked.prewarm_failed.remove(&key);
         locked.cookie_checked_at.remove(&key);
+        Self::clear_split_if_secondary_closed(&mut locked, &key);
         if let Some(warm_entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, warm_entry);
           Self::apply_desktop_layout_locked(app, &locked);
@@ -11461,6 +11486,7 @@ impl SessionManager {
       if enabled {
         #[cfg(desktop)]
         {
+          Self::clear_split_if_secondary_closed(&mut locked, &key);
           if let Some(entry) = locked.warm_pool.remove(&key) {
             if let Some(wv) = app.get_webview(&entry.webview_label) {
               if let Ok(cur_url) = wv.url() {
@@ -13168,6 +13194,7 @@ impl SessionManager {
         locked.account_page_errors.remove(&key);
         locked.account_page_error_summaries.remove(&key);
         locked.prewarm_failed.remove(&key);
+        Self::clear_split_if_secondary_closed(&mut locked, &key);
         if let Some(entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, entry);
         }
@@ -13372,6 +13399,7 @@ impl SessionManager {
         locked.prewarm_failed.remove(&key);
         locked.cookie_checked_at.remove(&key);
         locked.group_context_synced.retain(|(_, k), _| k != &key);
+        Self::clear_split_if_secondary_closed(&mut locked, &key);
         if let Some(entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, entry);
           Self::apply_desktop_layout_locked(app, &locked);
@@ -13504,6 +13532,7 @@ impl SessionManager {
           for (k, _) in entries {
             let group = Self::proxy_group_for_key(&locked, &k);
             if !seen_groups.insert(group)
+              && locked.split_account.as_ref() != Some(&k)
               && locked.in_flight_group_members.get(&k).copied().unwrap_or(0) == 0
               && !needs_auth_members.contains(&k)
             {
@@ -13944,9 +13973,16 @@ impl SessionManager {
   async fn apply_sync_bundle(
     self: &Arc<Self>,
     app: &AppHandle,
-    payload: crate::sync_bundle::SyncBundlePayload,
+    mut payload: crate::sync_bundle::SyncBundlePayload,
     include_proxy: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
+    // 导入 Cookie 语法清洗（解密入口已洗，这里幂等兜底，确保
+    // 接受判定/host 过滤/指纹看到的都是清洗后规格）。
+    let (cookie_before, cookie_after) =
+      crate::sync_bundle::normalize_synced_payload_cookies(&mut payload);
+    if cookie_before != cookie_after {
+      eprintln!("[sync-cookie-import] cleaned {cookie_before} -> {cookie_after}");
+    }
     let mut added_accounts = 0usize;
     let mut updated_accounts = 0usize;
     let mut merged_groups = 0usize;
@@ -14526,6 +14562,7 @@ impl SessionManager {
       #[cfg(desktop)]
       for key in &proxy_changed_keys {
         locked.prewarm_failed.remove(key);
+        Self::clear_split_if_secondary_closed(&mut locked, key);
         if let Some(entry) = locked.warm_pool.remove(key) {
           if locked
             .active_slot
@@ -17745,6 +17782,7 @@ impl SessionManager {
     if !Self::is_view_instance_valid(locked, key, view_instance_id) {
       return false;
     }
+    Self::clear_split_if_secondary_closed(locked, key);
     if let Some(entry) = locked.warm_pool.remove(key) {
       Self::close_warm_entry(app, entry);
     }
@@ -18550,6 +18588,7 @@ impl SessionManager {
     let (snap_opt, start_watcher, probe_notify_opt) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() || locked.store.pending_cleanup.contains(&key) {
+        Self::clear_split_if_secondary_closed(&mut locked, &key);
         if let Some(entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, entry);
         }
@@ -18562,6 +18601,7 @@ impl SessionManager {
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .cloned()
       else {
+        Self::clear_split_if_secondary_closed(&mut locked, &key);
         if let Some(entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, entry);
         }
@@ -26142,6 +26182,7 @@ impl SessionManager {
       .group_context_synced
       .remove(&(group_id.to_string(), key.clone()));
     if locked.active_slot.as_ref().map(|s| &s.account_key) != Some(key) {
+      Self::clear_split_if_secondary_closed(&mut locked, key);
       if let Some(entry) = locked.warm_pool.remove(key) {
         Self::close_warm_entry(app, entry);
       }

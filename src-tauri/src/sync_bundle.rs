@@ -560,8 +560,13 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
     .decrypt(nonce, ciphertext.as_ref())
     .map_err(|_| "同步口令错误或备份文件已损坏".to_string())?;
 
-  serde_json::from_slice::<SyncBundlePayload>(&plaintext)
-    .map_err(|_| "同步备份内容解析失败".to_string())
+  let mut payload = serde_json::from_slice::<SyncBundlePayload>(&plaintext)
+    .map_err(|_| "同步备份内容解析失败".to_string())?;
+  let (before, after) = normalize_synced_payload_cookies(&mut payload);
+  if before != after {
+    eprintln!("[sync-cookie-import] cleaned {before} -> {after}");
+  }
+  Ok(payload)
 }
 
 /// 加解密含 PBKDF2 120k 轮 + 全包序列化，是纯 CPU 活：自动同步
@@ -1037,6 +1042,117 @@ pub(crate) const MUSE_META_SUBDOMAIN_URLS: &[&str] = &[
   "https://m.facebook.com/",
   "https://www.instagram.com/",
 ];
+
+/// 同步导入 Cookie 语法清洗（上游 v0.9.19 同等实现，艾莉丝核边界）：
+/// 放在导入入口对 account_cookies 全量执行，在接受判定/host 过滤/
+/// 指纹之前。重复规格会让指纹永不相等、防重载跳过失效轮轮重写；
+/// 非法规格在 Windows 写路径先删旧再建、抛错时登录态被拆一半，
+/// 非 Windows 模板拼接还有属性注入面。只做语法清洗不做 host 过滤，
+/// 休眠账号同样清洗、数据保留可回滚；只动导入侧，旧版数据仍接受，
+/// 不必两台一起升。明文纪律：日志只记计数，永不记 name/value。
+pub(crate) fn normalize_synced_cookie_specs(
+  specs: Vec<ImportedCookieSpec>,
+) -> Vec<ImportedCookieSpec> {
+  let mut out: Vec<ImportedCookieSpec> = Vec::with_capacity(specs.len());
+  for mut spec in specs {
+    // name：空名/控制符/分号/空白一律丢弃（不 trim 抢救，带空白的
+    // 名字本身就不是合法 Cookie 名）。
+    if spec.name.is_empty()
+      || spec
+        .name
+        .chars()
+        .any(|c| c.is_control() || c == ';' || c.is_whitespace())
+    {
+      continue;
+    }
+    // value：空值保留，含 =/引号合法，不 trim；只拒控制符
+    //（CRLF 注入面），其余原样。
+    if spec.value.chars().any(|c| c.is_control()) {
+      continue;
+    }
+    // domain：去一个前导点后为空、或带分号/空白/控制符丢弃；
+    // 前导点原样保留区分 host-only 与 domain 作用域，尾点/IDN 不改。
+    let domain_core = spec.domain.strip_prefix('.').unwrap_or(&spec.domain);
+    if domain_core.is_empty()
+      || domain_core
+        .chars()
+        .any(|c| c.is_control() || c == ';' || c.is_whitespace())
+    {
+      continue;
+    }
+    // path：空补 /；不以 / 开头或带分号/控制符丢弃（模板拼接注入面）。
+    if spec.path.is_empty() {
+      spec.path = "/".to_string();
+    } else if !spec.path.starts_with('/')
+      || spec.path.chars().any(|c| c.is_control() || c == ';')
+    {
+      continue;
+    }
+    // 已过期规格直接丢弃，不 clamp 复活成 60 秒。
+    if spec.max_age_secs.is_some_and(|age| age <= 0) {
+      continue;
+    }
+    // SameSite 归一；None 强制 Secure（与写前归一同语义，提前到导入侧）。
+    spec.same_site = match spec
+      .same_site
+      .as_deref()
+      .map(|v| v.trim().to_ascii_lowercase())
+      .as_deref()
+    {
+      Some("lax") => Some("lax".to_string()),
+      Some("strict") => Some("strict".to_string()),
+      Some("none") | Some("no_restriction") => {
+        spec.secure = true;
+        Some("none".to_string())
+      }
+      _ => None,
+    };
+    // __Host-/__Secure- 前缀约束（大小写不敏感地认，浏览器同此）：
+    // __Secure- 必须 Secure；__Host- 还须 Path=/ 且 host-only
+    //（无前导点）。不满足的规格浏览器本就会拒，提前丢弃防拆登录态。
+    let lower_name = spec.name.to_ascii_lowercase();
+    if lower_name.starts_with("__secure-") && !spec.secure {
+      continue;
+    }
+    if lower_name.starts_with("__host-")
+      && (!spec.secure || spec.path != "/" || spec.domain.starts_with('.'))
+    {
+      continue;
+    }
+    // 去重：键 = (name, domain 含前导点原样区分作用域但大小写不敏感,
+    // path)，同键最后一条胜，顺序按最后出现位置。
+    let key = (
+      spec.name.clone(),
+      spec.domain.to_ascii_lowercase(),
+      spec.path.clone(),
+    );
+    out.retain(|existing| {
+      (
+        existing.name.clone(),
+        existing.domain.to_ascii_lowercase(),
+        existing.path.clone(),
+      ) != key
+    });
+    out.push(spec);
+  }
+  out
+}
+
+/// 导入入口全量清洗：对 payload.account_cookies 每个账号执行，
+/// 返回 (清洗前总数, 清洗后总数) 供调用方只记计数日志。
+pub(crate) fn normalize_synced_payload_cookies(
+  payload: &mut SyncBundlePayload,
+) -> (usize, usize) {
+  let mut before = 0usize;
+  let mut after = 0usize;
+  for specs in payload.account_cookies.values_mut() {
+    before += specs.len();
+    let cleaned = normalize_synced_cookie_specs(std::mem::take(specs));
+    after += cleaned.len();
+    *specs = cleaned;
+  }
+  (before, after)
+}
 
 fn normalized_cookie_domain(domain: &str) -> String {
   domain.trim().trim_start_matches('.').to_ascii_lowercase()
@@ -1844,8 +1960,13 @@ pub fn decrypt_relay_drop(response_json: &str, key: &[u8; 32]) -> Result<SyncBun
     .decrypt(nonce, ciphertext.as_ref())
     .map_err(|_| "端到端解密失败：密钥不匹配或密文已被篡改".to_string())?;
 
-  serde_json::from_slice::<SyncBundlePayload>(&plaintext)
-    .map_err(|_| "解密后同步数据解析失败".to_string())
+  let mut payload = serde_json::from_slice::<SyncBundlePayload>(&plaintext)
+    .map_err(|_| "解密后同步数据解析失败".to_string())?;
+  let (before, after) = normalize_synced_payload_cookies(&mut payload);
+  if before != after {
+    eprintln!("[sync-cookie-import] cleaned {before} -> {after}");
+  }
+  Ok(payload)
 }
 
 async fn relay_http_request(
@@ -2587,6 +2708,59 @@ mod tests {
       mutual_view_enabled: true,
       member_deliveries: Vec::new(),
     }
+  }
+
+  #[test]
+  fn normalize_synced_cookie_specs_dedupes_and_drops_illegal() {
+    let spec = |name: &str, value: &str, domain: &str, path: &str| ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: path.to_string(),
+      secure: true,
+      http_only: false,
+      same_site: None,
+      max_age_secs: Some(3600),
+    };
+    let mut expired = spec("old", "v", ".muse.ai", "/");
+    expired.max_age_secs = Some(0);
+    let mut insecure_host = spec("__Host-sid", "v", "muse.ai", "/");
+    insecure_host.secure = false;
+    let cleaned = normalize_synced_cookie_specs(vec![
+      spec("sid", "first", ".muse.ai", "/"),
+      // 同键最后胜；空 value 与含 =/引号的值保留、不 trim。
+      spec("sid", "a=b\"c\"", ".MUSE.ai", ""),
+      // 前导点区分作用域：host-only 与 domain 两条都留。
+      spec("sid", "host-only", "muse.ai", "/"),
+      spec("", "v", ".muse.ai", "/"),
+      spec("bad name", "v", ".muse.ai", "/"),
+      spec("bad;name", "v", ".muse.ai", "/"),
+      spec("ok", "v", ".", "/"),
+      spec("ok", "v", "mu se.ai", "/"),
+      spec("ok", "v", ".muse.ai", "relative"),
+      spec("ok", "v", ".muse.ai", "/x;Domain=evil.com"),
+      expired,
+      insecure_host,
+      spec("__Host-good", "v", "muse.ai", "/"),
+      // 尾点不改。
+      spec("tail", "v", ".muse.ai.", "/"),
+    ]);
+    let names: Vec<(&str, &str, &str)> = cleaned
+      .iter()
+      .map(|c| (c.name.as_str(), c.value.as_str(), c.domain.as_str()))
+      .collect();
+    assert_eq!(
+      names,
+      vec![
+        ("sid", "a=b\"c\"", ".MUSE.ai"),
+        ("sid", "host-only", "muse.ai"),
+        ("__Host-good", "v", "muse.ai"),
+        ("tail", "v", ".muse.ai."),
+      ]
+    );
+    assert_eq!(cleaned[0].path, "/");
+    // 幂等：再洗一遍不变。
+    assert_eq!(normalize_synced_cookie_specs(cleaned.clone()), cleaned);
   }
 
   #[test]

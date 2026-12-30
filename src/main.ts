@@ -2520,25 +2520,42 @@ async function extractVideoFirstFrameToDataUrl(file: File): Promise<string> {
         () => reject(new Error("视频解码超时，取不到首帧，请换一个可正常播放的 MP4 / WebM 文件")),
         15_000
       );
+      let settled = false;
       const done = (fn: () => void) => () => {
+        if (settled) return;
+        settled = true;
         window.clearTimeout(timer);
         fn();
       };
       video.onerror = done(() =>
         reject(new Error("视频无法解码，取不到首帧，请换一个可正常播放的 MP4 / WebM 文件"))
       );
+      // 首帧已解码的兜底信号：文件本就在 0 秒时设 currentTime=0
+      // 个别 WebView 不触发 seeked，只等它会干等 15 秒超时。
+      // loadeddata/canplay 到达或 readyState 已够时直接截帧。
+      const frameReady = done(resolve);
+      video.onloadeddata = () => {
+        if (video.readyState >= 2) frameReady();
+      };
+      video.oncanplay = () => {
+        if (video.readyState >= 2) frameReady();
+      };
       video.onloadedmetadata = () => {
         if (!(video.videoWidth > 0 && video.videoHeight > 0)) {
           done(() => reject(new Error("视频没有可用的画面轨道，取不到首帧")))();
           return;
         }
+        if (video.readyState >= 2) {
+          frameReady();
+          return;
+        }
         // seek 到开头确保首帧已解码呈现，再截帧（个别文件 loadeddata
-        // 时画布还是黑的）。
-        video.onseeked = done(resolve);
+        // 时画布还是黑的）；seeked 不来时上面的兜底信号接住。
+        video.onseeked = frameReady;
         try {
           video.currentTime = 0;
         } catch {
-          done(resolve)();
+          frameReady();
         }
       };
       video.src = objectUrl;
@@ -8918,13 +8935,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         applyDesktopSidebarDom();
         void syncDesktopLeftPaneWidthToBackend(false);
       };
+      let finished = false;
       const handleUp = () => {
+        if (finished) return;
+        finished = true;
         window.removeEventListener("blur", handleUp);
+        window.removeEventListener("pointerup", handleUp);
+        window.removeEventListener("pointercancel", handleUp);
         el.classList.remove("dragging");
         document.body.classList.remove("wx-col-resizing");
         el.removeEventListener("pointermove", handleMove);
         el.removeEventListener("pointerup", handleUp);
         el.removeEventListener("pointercancel", handleUp);
+        el.removeEventListener("lostpointercapture", handleUp);
         saveDesktopLeftPaneLayout();
         applyDesktopSidebarDom();
         void syncDesktopLeftPaneWidthToBackend(true);
@@ -8933,7 +8956,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       el.addEventListener("pointermove", handleMove);
       el.addEventListener("pointerup", handleUp);
       el.addEventListener("pointercancel", handleUp);
-      // pointerup 丢失/失焦兜底解冻，防账号页永久 inert。
+      // 拖拽中 snapshot 重渲染换掉手柄时，旧元素收不到 pointerup、
+      // blur 也未必触发，drag_frozen 会残留让账号页 inert（#107
+      // 尾巴）。照分屏 divider：lostpointercapture + window 级
+      // pointerup/cancel 兜底解冻，finished 防重复 settle。
+      el.addEventListener("lostpointercapture", handleUp);
+      window.addEventListener("pointerup", handleUp);
+      window.addEventListener("pointercancel", handleUp);
       window.addEventListener("blur", handleUp);
     });
   };
